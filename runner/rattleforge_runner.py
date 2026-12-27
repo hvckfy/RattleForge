@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""One Linux Actions slot. Run this client on a separately managed runner host."""
+
+import argparse
+import codecs
+import getpass
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import ssl
+import stat
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import urlencode, urlsplit
+
+
+TOKEN = re.compile(r"fat1_[A-Za-z0-9_-]{32}")
+NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
+FIELDS = {"id", "attempt", "owner", "name", "branch", "oid", "label"}
+CHUNK = 8192
+LOG_LIMIT = 65536
+MAX_REPLY = 16384
+HEARTBEAT = 20
+HTTP_TIMEOUT = 8
+
+
+class Failure(Exception):
+    """Only fixed diagnostics and status codes may reach the service log."""
+
+
+class Unavailable(Failure):
+    """The result of the last request may be unknown. Never replay it."""
+
+
+def origin(value):
+    if not value.isascii() or any(ord(c) < 33 or ord(c) > 126 for c in value):
+        raise Failure("Expected an HTTPS origin")
+    try:
+        url = urlsplit(value)
+        host, port = url.hostname, url.port
+    except ValueError:
+        raise Failure("Invalid server address") from None
+    if (url.scheme != "https" or not host or url.path not in ("", "/")
+            or any(c in value for c in "@?#\\%") or url.netloc.endswith(":")
+            or not re.fullmatch(r"[a-z0-9:.-]+", host) or port == 0):
+        raise Failure("Expected an HTTPS origin without credentials or a path")
+    authority = f"[{host}]" if ":" in host else host
+    if url.netloc.lower() != authority + (f":{port}" if port else ""):
+        raise Failure("Invalid HTTPS authority")
+    return host, port or 443
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise Failure("Duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def document(raw):
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise Failure("Invalid JSON document") from None
+    if type(data) is not dict:
+        raise Failure("Expected a JSON object")
+    return data
+
+
+def validate_job(job):
+    if type(job) is not dict or set(job) != FIELDS:
+        raise Failure("Invalid job fields")
+    for field in ("id", "attempt"):
+        if type(job[field]) is not int or not 1 <= job[field] <= 2**63 - 1:
+            raise Failure("Invalid job identifier")
+    for field in FIELDS - {"id", "attempt"}:
+        if type(job[field]) is not str:
+            raise Failure("Invalid job metadata")
+    branch = job["branch"]
+    try:
+        size = len(branch.encode("utf-8"))
+    except UnicodeError:
+        raise Failure("Invalid branch encoding") from None
+    if (not 1 <= size <= 1024 or branch in ("HEAD", "@") or branch.startswith("-")
+            or branch.endswith(".") or ".." in branch or "@{" in branch
+            or any(ord(c) <= 32 or ord(c) == 127 or c in "~^:?*[\\" for c in branch)
+            or any(not p or p.startswith(".") or p.endswith(".lock") for p in branch.split("/"))):
+        raise Failure("Invalid job branch")
+    if (not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,38}", job["owner"])
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,59}", job["name"])
+            or ".." in job["name"] or job["name"].lower().endswith(".git")
+            or not NAME.fullmatch(job["label"])
+            or not re.fullmatch(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", job["oid"])
+            or not job["oid"].strip("0")):
+        raise Failure("Invalid job metadata")
+    return job
+
+
+def alarm(_signum, _frame):
+    raise TimeoutError
+
+
+class Client:
+    def __init__(self, address, ca_file=None):
+        self.host, self.port = origin(address)
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        if ca_file:
+            self.context.load_verify_locations(cafile=ca_file)
+        else:
+            self.context.load_default_certs()
+        self.token = None
+
+    def post(self, operation, params=None, body=b""):
+        if operation not in {"register", "claim", "heartbeat", "log", "finish"}:
+            raise Failure("Unknown runner operation")
+        path = "/_runner/" + operation
+        if params:
+            path += "?" + urlencode(params)
+        headers = {"Accept": "application/json", "Connection": "close"}
+        if operation == "register":
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        else:
+            if not self.token:
+                raise Failure("Missing runner credential")
+            headers["Authorization"] = "Bearer " + self.token
+            if operation == "log":
+                headers["Content-Type"] = "text/plain; charset=utf-8"
+        # Direct HTTPS only. http.client never follows redirects or reads
+        # proxy credentials from the environment. Bound the whole exchange
+        # as well as each individual blocking socket operation.
+        conn = http.client.HTTPSConnection(self.host, self.port, context=self.context, timeout=HTTP_TIMEOUT)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, HTTP_TIMEOUT)
+            conn.request("POST", path, body=body, headers=headers)
+            res = conn.getresponse()
+            if res.status == 204 and operation != "register":
+                return None
+            if res.status == 200 and operation in ("register", "claim"):
+                if res.headers.get_content_type() != "application/json":
+                    raise Failure("Expected a JSON response")
+                raw = res.read(MAX_REPLY + 1)
+                if len(raw) > MAX_REPLY:
+                    raise Failure("Runner response too large")
+                if res.length not in (0, None):
+                    raise Unavailable("Incomplete runner response")
+                return document(raw)
+            if res.status == 429 or res.status >= 500 or (
+                    operation in ("heartbeat", "log", "finish") and res.status in (404, 409, 410)):
+                raise Unavailable(f"{operation} returned HTTP {res.status}")
+            raise Failure(f"{operation} returned HTTP {res.status}")
+        except ssl.SSLCertVerificationError:
+            raise Failure("Server certificate verification failed") from None
+        except (OSError, http.client.HTTPException):
+            raise Unavailable(f"{operation} connection failed") from None
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            conn.close()
+
+
+def credential_path(path):
+    if not path.is_absolute() or path.parent.resolve(strict=True) != path.parent:
+        raise Failure("Use an absolute token path without symlinks")
+    info = path.parent.stat()
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise Failure("Token directory must be owned by this user with mode 0700")
+
+
+def register(client, path, name, code):
+    if not NAME.fullmatch(name) or not TOKEN.fullmatch(code):
+        raise Failure("Invalid runner name or registration code")
+    credential_path(path)
+    # Reserve the destination before consuming a single-use code. Never
+    # replace a registration, including one created by a simultaneous client.
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        raise Failure("Token file already exists") from None
+    try:
+        with os.fdopen(fd, "wb") as target:
+            os.fchmod(fd, 0o600)
+            body = urlencode({"code": code, "name": name}).encode("ascii")
+            result = client.post("register", body=body)
+            if (not isinstance(result, dict) or set(result) != {"token"}
+                    or not isinstance(result["token"], str) or not TOKEN.fullmatch(result["token"])):
+                raise Failure("Invalid registration response")
+            record = {"host": client.host, "port": client.port, "token": result["token"]}
+            target.write(json.dumps(record).encode("ascii") + b"\n")
+            target.flush()
+            os.fsync(fd)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def authenticate(client, path):
+    credential_path(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600 or not 1 <= info.st_size <= 1024):
+            raise Failure("Expected an owned, private regular token file with mode 0600")
+        raw = source.read(1025)
+        if len(raw) != info.st_size:
+            raise Failure("Invalid token file size")
+    record = document(raw)
+    if (set(record) != {"host", "port", "token"} or record["host"] != client.host
+            or record["port"] != client.port or not isinstance(record["token"], str)
+            or not TOKEN.fullmatch(record["token"])):
+        raise Failure("Invalid token file or different server")
+    client.token = record["token"]
+
+
+class JobFailure(Exception):
+    """Fixed public diagnostics for an executor failure."""
+
+
+class Lease:
+    def __init__(self, client, job):
+        self.client = client
+        self.params = {"id": job["id"], "attempt": job["attempt"]}
+        self.next_beat = 0.0
+        self.next_flush = time.monotonic() + 1
+        self.offset = 0
+        self.pending = bytearray()
+
+    def heartbeat(self):
+        now = time.monotonic()
+        if now >= self.next_beat:
+            self.client.post("heartbeat", self.params)
+            self.next_beat = now + HEARTBEAT
+
+    def flush(self, force=False):
+        self.heartbeat()
+        while self.pending and (force or len(self.pending) >= CHUNK or time.monotonic() >= self.next_flush):
+            self.heartbeat()
+            end = min(len(self.pending), CHUNK)
+            while end < len(self.pending) and self.pending[end] & 0xC0 == 0x80:
+                end -= 1
+            self.client.post("log", dict(self.params, offset=self.offset), bytes(self.pending[:end]))
+            self.offset += end
+            del self.pending[:end]
+            self.next_flush = time.monotonic() + 1
+
+    def append(self, text):
+        data = "".join(c if c in "\n\t" or c.isprintable() else " " for c in text).encode("utf-8")
+        # Reserve enough room for the final timeout or truncation diagnostic.
+        free = LOG_LIMIT - 128 - self.offset - len(self.pending)
+        if len(data) > free:
+            self.pending.extend(data[:free].decode("utf-8", "ignore").encode("utf-8"))
+            raise JobFailure("Executor output limit reached")
+        self.pending.extend(data)
+
+    def finish(self, success, reason=""):
+        if reason:
+            self.pending.extend(("\n" + reason + "\n").encode("ascii")[:128])
+        self.flush(force=True)
+        self.heartbeat()
+        self.client.post("finish", dict(self.params, success=int(success)))
+
+
+def executor_path(path):
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise Failure("Executor must be an absolute path without symlinks")
+    meta = path.stat()
+    if (not stat.S_ISREG(meta.st_mode) or not os.access(path, os.X_OK)
+            or meta.st_uid not in (0, os.geteuid()) or meta.st_mode & 0o022):
+        raise Failure("Executor must be trusted, executable and not writable by other users")
+
+
+def kill_group(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def execute(path, job, lease, timeout):
+    # This operator-owned adapter is the entire command line. The adapter,
+    # not this client, provisions and removes the isolated workload.
+    payload = (json.dumps(validate_job(job), ensure_ascii=False) + "\n").encode("utf-8")
+    if len(payload) > 4096:
+        raise JobFailure("Job description too large")
+    executor_path(path)
+    proc = subprocess.Popen(
+        [str(path)], shell=False, env={}, cwd="/", close_fds=True, start_new_session=True,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        bufsize=0, umask=0o077,
+    )
+    # This independent timer also fires while HTTPS is blocked. Do not reap
+    # the group leader until the timer has stopped and the group is closed.
+    timer = threading.Timer(timeout, kill_group, (proc.pid,))
+    end = time.monotonic() + timeout
+    try:
+        timer.start()
+        with proc.stdin:
+            if proc.stdin.write(payload) != len(payload):
+                raise JobFailure("Incomplete executor input")
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            eof = False
+            while True:
+                if time.monotonic() >= end:
+                    raise JobFailure("Executor timed out")
+                lease.flush()
+                if eof:
+                    status = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    if status is not None:
+                        if status.si_code != os.CLD_EXITED or status.si_status != 0:
+                            raise JobFailure("Executor failed")
+                        return
+                if selector.select(0.25):
+                    data = os.read(proc.stdout.fileno(), CHUNK)
+                    lease.append(decoder.decode(data, final=not data))
+                    if not data:
+                        selector.unregister(proc.stdout)
+                        eof = True
+    finally:
+        timer.cancel()
+        if timer.ident is not None:
+            timer.join()
+        kill_group(proc.pid)
+        proc.stdin.close()
+        proc.stdout.close()
+        proc.wait()
+
+
+def once(client, path, timeout):
+    job = client.post("claim")
+    if job is None:
+        return None
+    validate_job(job)
+    lease = Lease(client, job)
+    lease.heartbeat()
+    try:
+        if path is None:
+            if job["label"] != "probe":
+                raise JobFailure("Probe mode requires the probe label")
+            lease.append("Runner channel check passed. No workload executed.\n")
+        else:
+            execute(path, job, lease, timeout)
+    except JobFailure as error:
+        lease.finish(False, str(error))
+        return False
+    except OSError:
+        lease.finish(False, "Executor I/O failed")
+        return False
+    # Protocol errors propagate without a second write. An ambiguous log
+    # append or stale lease must never turn into a reported success.
+    lease.finish(True)
+    return True
+
+
+def work(client, path, timeout, single):
+    if path is not None:
+        executor_path(path)
+    while True:
+        try:
+            result = once(client, path, timeout)
+        except Unavailable as error:
+            if single:
+                raise
+            print(f"{error}. Waiting before the next claim.", file=sys.stderr, flush=True)
+            time.sleep(10)
+            continue
+        if single:
+            print("No job available" if result is None else "Job succeeded" if result else "Job failed")
+            return 1 if result is False else 0
+        if result is None:
+            time.sleep(5)
+
+
+def stop(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--origin", required=True, help="trusted server, e.g. https://forge.example")
+    parser.add_argument("--token-file", required=True, type=Path, help="absolute credential path")
+    parser.add_argument("--ca-file", help="trusted private CA bundle instead of system roots")
+    commands = parser.add_subparsers(dest="command", required=True)
+    setup = commands.add_parser("register", help="read a one-time code from the terminal or stdin")
+    setup.add_argument("--name", required=True)
+    commands.add_parser("probe", help="claim one probe-labelled job and test the channel")
+    run = commands.add_parser("run", help="serve one executor slot")
+    run.add_argument("--executor", type=Path, required=True, help="absolute trusted executable path")
+    run.add_argument("--timeout", type=int, default=600, help="executor deadline in seconds (1..3600)")
+    run.add_argument("--once", action="store_true", help="claim at most one assignment")
+    args = parser.parse_args()
+    if sys.platform != "linux":
+        raise Failure("This runner requires Linux")
+    signal.signal(signal.SIGALRM, alarm)
+    signal.signal(signal.SIGTERM, stop)
+    client = Client(args.origin, args.ca_file)
+    if args.command == "register":
+        if sys.stdin.isatty():
+            code = getpass.getpass("One-time registration code: ")
+        else:
+            code = sys.stdin.buffer.readline(128).decode("ascii").rstrip("\r\n")
+        register(client, args.token_file, args.name, code)
+        print("Runner registered")
+        return 0
+    authenticate(client, args.token_file)
+    if args.command == "probe":
+        return work(client, None, 0, True)
+    if not 1 <= args.timeout <= 3600:
+        raise Failure("Executor timeout must be between 1 and 3600 seconds")
+    return work(client, args.executor, args.timeout, args.once)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Failure as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)
+    except (OSError, EOFError, UnicodeError):
+        print("Runner configuration or local I/O error", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
