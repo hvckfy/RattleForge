@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "forge_pull",
+    deps = [
+        "//forge_git:forge_git",
+        "@fang_sqlite//:fang_sqlite",
+        "@rattle//library/std",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "pull_test",
+    crate = ":forge_pull",
+    cc_deps = [],
+    axioms = ["fang_sqlite::ffi::*", "rattle_process::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+)

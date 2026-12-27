@@ -1,0 +1,130 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::merge::finish;
+
+const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn fixture() -> Connection {
+    let mut db = Connection::memory(0).unwrap();
+    db.execute("CREATE TABLE rf_users(id INTEGER PRIMARY KEY,name TEXT)", &[]).unwrap();
+    db.execute("CREATE TABLE rf_repos(id INTEGER PRIMARY KEY)", &[]).unwrap();
+    db.execute("CREATE TABLE rf_visible(viewer_id INTEGER,id INTEGER,can_write INTEGER,
+        PRIMARY KEY(viewer_id,id))", &[]).unwrap();
+    db.execute("INSERT INTO rf_users VALUES(1,'alex'),(2,'sam'),(3,'lee')", &[]).unwrap();
+    db.execute("INSERT INTO rf_repos VALUES(11),(12)", &[]).unwrap();
+    db.execute("INSERT INTO rf_visible VALUES(1,11,1),(1,12,1),(2,11,1),(3,11,0)", &[]).unwrap();
+    install(&mut db).unwrap();
+    db
+}
+
+fn proposal(db: &mut Connection, viewer: i64, repo: i64) -> Result<i64, Error> {
+    create(db, viewer, repo, "Review 'changes'", "main", BASE, "topic/review", HEAD)
+}
+
+#[test]
+fn changes_and_reads_honor_revocation() {
+    let mut db = fixture();
+    proposal(&mut db, 1, 11).unwrap();
+    assert_eq!(proposal(&mut db, 3, 11), Err(Error::Denied));
+    assert_eq!(comment(&mut db, 3, 11, 1, 0, "Denied"), Err(Error::Denied));
+    assert_eq!(merge(&mut db, 3, 11, 1, "/repos/11.git"), Err(Error::Denied));
+    assert_eq!(merge(&mut db, 2, 11, 1, "/repos/12.git"), Err(Error::Invalid));
+    db.execute("DELETE FROM rf_visible WHERE viewer_id=2", &[]).unwrap();
+    assert_eq!(get(&mut db, 2, 11, 1), Err(Error::Denied));
+    assert_eq!(list(&mut db, 2, 11), Err(Error::Denied));
+    assert_eq!(comments(&mut db, 2, 11, 1), Err(Error::Denied));
+    assert_eq!(comment(&mut db, 2, 11, 1, 0, "Denied"), Err(Error::Denied));
+    assert_eq!(finish(&mut db, 2, 11, 1, |_| panic!("unexpected Git call")), Err(Error::Denied));
+}
+
+#[test]
+fn snapshots_comments_and_repository_boundaries() {
+    let mut db = fixture();
+    assert!(list(&mut db, 1, 11).unwrap().is_empty());
+    assert_eq!(proposal(&mut db, 1, 11), Ok(1));
+    assert_eq!(proposal(&mut db, 1, 12), Ok(1));
+    assert_eq!(proposal(&mut db, 2, 11), Err(Error::Conflict));
+    let p = get(&mut db, 3, 11, 1).unwrap();
+    assert_eq!(p.base_oid, BASE);
+    assert_eq!(p.head_oid, HEAD);
+    assert_eq!(p.author, "alex");
+    assert_eq!(p.title, "Review 'changes'");
+    assert!(!p.merged);
+    assert!(comments(&mut db, 2, 11, 1).unwrap().is_empty());
+    comment(&mut db, 2, 11, 1, 0, "Review").unwrap();
+    comment(&mut db, 1, 11, 1, 12, "first\n<second>").unwrap();
+    comment(&mut db, 1, 12, 1, 12, "Unrelated").unwrap();
+    install(&mut db).unwrap();
+    let notes = comments(&mut db, 3, 11, 1).unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0].author, "sam");
+    assert_eq!(notes[0].line, 0);
+    assert_eq!(notes[1].line, 12);
+    assert_eq!(notes[1].body, "first\n<second>");
+    assert_eq!(get(&mut db, 1, 11, 2), Err(Error::Missing));
+    assert_eq!(comments(&mut db, 1, 11, 2), Err(Error::Missing));
+    assert_eq!(comment(&mut db, 1, 11, 2, 0, "Missing"), Err(Error::Missing));
+}
+
+#[test]
+fn publication_failures_roll_back_and_retries_are_idempotent() {
+    let mut db = fixture();
+    proposal(&mut db, 1, 11).unwrap();
+    assert_eq!(finish(&mut db, 1, 11, 1, |_| Err(Error::Git)), Err(Error::Git));
+    assert!(!get(&mut db, 1, 11, 1).unwrap().merged);
+    // Defer a foreign-key violation to COMMIT, after the Git callback.
+    db.execute("CREATE TABLE failing(user_id INTEGER REFERENCES rf_users(id)
+        DEFERRABLE INITIALLY DEFERRED)", &[]).unwrap();
+    db.execute("CREATE TRIGGER fail_commit AFTER UPDATE OF merged ON rf_pulls
+        BEGIN INSERT INTO failing VALUES(999); END", &[]).unwrap();
+    let mut published = false;
+    let result = finish(&mut db, 1, 11, 1, |p| {
+        assert_eq!(p.head_oid, HEAD);
+        published = true;
+        Ok(())
+    });
+    assert!(result.is_err() && published);
+    assert!(!get(&mut db, 1, 11, 1).unwrap().merged);
+    db.execute("DROP TRIGGER fail_commit", &[]).unwrap();
+    finish(&mut db, 2, 11, 1, |p| {
+        assert!(published && p.base_oid == BASE && p.head_oid == HEAD);
+        Ok(())
+    }).unwrap();
+    assert!(get(&mut db, 1, 11, 1).unwrap().merged);
+    finish(&mut db, 2, 11, 1, |_| panic!("second Git operation")).unwrap();
+    assert_eq!(comment(&mut db, 1, 11, 1, 1, "Late"), Err(Error::Conflict));
+}
+
+#[test]
+fn input_limits_and_multi_page_reads() {
+    let mut db = fixture();
+    for (base, old, head, new) in [
+        ("main", BASE, "main", HEAD), ("main", BASE, "topic", BASE),
+        ("../main", BASE, "topic", HEAD), ("main", "short", "topic", HEAD),
+    ] {
+        assert_eq!(create(&mut db, 1, 11, "Bad", base, old, head, new), Err(Error::Invalid));
+    }
+    for title in ["", " ", "line\nbreak"] {
+        assert_eq!(create(&mut db, 1, 11, title, "main", BASE, "topic", HEAD), Err(Error::Invalid));
+    }
+    for i in 0..PAGE+1 {
+        let branch = format!("topic-{}", i);
+        create(&mut db, 1, 11, "Change", "main", BASE, &branch, HEAD).unwrap();
+        comment(&mut db, 2, 11, 1, i as i64, "Review").unwrap();
+    }
+    let pulls = list(&mut db, 3, 11).unwrap();
+    let thread = comments(&mut db, 3, 11, 1).unwrap();
+    assert_eq!(pulls.len(), PAGE + 1);
+    assert_eq!(pulls[0].number, PAGE as i64 + 1);
+    assert_eq!(pulls[PAGE].number, 1);
+    assert_eq!(thread.len(), PAGE + 1);
+    assert_eq!(thread[0].line, 0);
+    assert_eq!(thread[PAGE].line, PAGE as i64);
+    assert_eq!(comment(&mut db, 1, 11, 1, -1, "Bad line"), Err(Error::Invalid));
+    assert_eq!(comment(&mut db, 1, 11, 1, 0, " \n"), Err(Error::Invalid));
+    assert_eq!(comment(&mut db, 1, 11, 1, 0, &"x".repeat(BODY_BYTES+1)), Err(Error::Invalid));
+    db.execute("UPDATE rf_pull_schema SET version=25", &[]).unwrap();
+    assert_eq!(install(&mut db), Err(Error::Database));
+}

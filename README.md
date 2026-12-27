@@ -26,6 +26,10 @@ point it at existing Forgejo storage.
   The SSH clone URL assumes the web hostname, user `git` and port 22.
 - **Задачи** and **Доска** share issues, discussion and status. Writers can
   comment, close and reopen issues. Simultaneous moves detect stale forms.
+- **Запросы на слияние** compares two branches of one repository. A request
+  records both commit IDs. Discussion can refer to a unified diff row.
+  Fast-forward merges require the reviewed tips. Open another request if
+  either branch changes.
 
 ## First Linux validation
 
@@ -37,6 +41,8 @@ also needs GCC, make, Perl and GnuPG.
 ```sh
 bazel build //:rattleforge //forge_ssh:rattleforge_ssh
 bazel test //forge_access:access_test //forge_work:work_test //forge_git_http:http_test //forge_ssh:ssh_test
+bazel test //forge_pull:pull_test
+python3 tests/smoke.py bazel-bin/rattleforge
 ```
 
 As a dedicated service user, choose a private database and Git storage

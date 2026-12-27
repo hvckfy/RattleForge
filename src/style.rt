@@ -32,6 +32,11 @@ small{font-size:13px}
 code,pre{font:13px/1.65 var(--mono)}
 pre{overflow:auto;background:var(--hover);padding:16px;border-radius:6px;tab-size:4}
 pre code{font:inherit}
+.diff a{display:block;color:var(--ink);width:max-content;min-width:100%}
+.diff a span{display:inline-block;width:8ch;text-align:right;padding-right:2ch;color:var(--sub)}
+.diff .add{background:light-dark(#dcf8e6,#183a28)}
+.diff .del{background:light-dark(#ffe5e2,#432225)}
+.diff .selected,.diff a:hover{background:light-dark(#fff0cc,#514327);text-decoration:none}
 article{margin-top:30px;border-top:1px solid var(--edge);padding:16px 0;overflow-wrap:anywhere}
 article h1{margin-top:20px}
 article p{margin:9px 0}

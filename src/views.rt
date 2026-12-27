@@ -88,7 +88,7 @@ pub fn page(v: &Viewer, repo: Option<&Repo>, title: &str, body: &str) -> Reply {
         let root = base(r);
         crumb = format!(r#"<span class="crumb">/ &nbsp;{} &nbsp;/&nbsp; <a href="{}">{}</a></span>"#, h(&r.owner), root, h(&r.name));
         for (path, label) in [("", "Код"), ("/commits", "Коммиты"), ("/issues", "Задачи"),
-            ("/board", "Доска"), ("/members", "Участники")] {
+            ("/board", "Доска"), ("/pulls", "Запросы на слияние"), ("/members", "Участники")] {
             if path == "/members" && r.owner != v.user.name { continue; }
             let active = if title == label { " aria-current=\"page\"" } else { "" };
             nav.push_str(&format!(r#"<a href="{}{}"{}>{}</a>"#, root, path, active, label));

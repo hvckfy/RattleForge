@@ -140,6 +140,7 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
             _ => Error::NotFound,
         })?;
     if path.ends_with("/members") { return projects::members(&viewer, &repo, req, post); }
+    if path.contains("/pulls") { return crate::pulls::page(&viewer, &repo, req, path, post); }
     if path.contains("/issues") || path.ends_with("/board") {
         return issues::page(&viewer, &repo, req, path, post);
     }
@@ -163,9 +164,10 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     let get = ["/", "/mine", "/register", "/login", "/join", "/users", "/tokens", "/new",
         "/:owner/:project", "/:owner/:project/file", "/:owner/:project/commits",
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/board",
-        "/:owner/:project/issues/:number"];
+        "/:owner/:project/issues/:number", "/:owner/:project/pulls", "/:owner/:project/pulls/:number"];
     let post = ["/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new",
-        "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/issues/:number"];
+        "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/issues/:number",
+        "/:owner/:project/pulls", "/:owner/:project/pulls/:number/comment", "/:owner/:project/pulls/:number/merge"];
     for (method, routes) in [("GET", &get[..]), ("POST", &post[..])] {
         for &path in routes {
             let shared = state.clone();

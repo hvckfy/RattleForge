@@ -8,6 +8,7 @@ rattle_binary(
         "//forge_access:forge_access",
         "//forge_git:forge_git",
         "//forge_git_http:forge_git_http",
+        "//forge_pull:forge_pull",
         "//forge_work:forge_work",
         "@fang//:fang",
         "@rattle//library/std",

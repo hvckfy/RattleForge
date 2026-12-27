@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+
+use crate::{Comment, Error, PAGE, Pull};
+use fang_sqlite::{Connection, Value};
+
+pub(crate) fn pull_row(row: &[Value]) -> Result<Pull, Error> {
+    match row {
+        [Value::Integer(number), Value::Text(title), Value::Text(author),
+         Value::Text(base_ref), Value::Text(base_oid), Value::Text(head_ref),
+         Value::Text(head_oid), Value::Integer(merged)] if *merged == 0 || *merged == 1 => Ok(Pull {
+            number: *number, title: title.clone(), author: author.clone(),
+            base_ref: base_ref.clone(), base_oid: base_oid.clone(),
+            head_ref: head_ref.clone(), head_oid: head_oid.clone(), merged: *merged == 1,
+        }),
+        _ => Err(Error::Database),
+    }
+}
+
+fn range(db: &mut Connection, viewer: i64, repo: i64, low: i64, high: i64) -> Result<Vec<Pull>, Error> {
+    let rows = db.query("SELECT p.number,p.title,u.name,p.base_ref,p.base_oid,p.head_ref,p.head_oid,p.merged
+        FROM rf_visible v LEFT JOIN rf_pulls p ON p.repo_id=v.id AND p.number BETWEEN ? AND ?
+        LEFT JOIN rf_users u ON u.id=p.author_id
+        WHERE v.viewer_id=? AND v.id=? ORDER BY p.number DESC LIMIT ?",
+        &[Value::Integer(low), Value::Integer(high), Value::Integer(viewer),
+          Value::Integer(repo), Value::Integer(PAGE as i64)])?;
+    if rows.is_empty() { return Err(Error::Denied); }
+    let mut pulls = Vec::new();
+    for row in &rows {
+        if matches!(row.first(), Some(Value::Null)) { continue; }
+        pulls.push(pull_row(row)?);
+    }
+    Ok(pulls)
+}
+
+pub fn get(db: &mut Connection, viewer: i64, repo: i64, number: i64) -> Result<Pull, Error> {
+    if number <= 0 { return Err(Error::Invalid); }
+    let mut result = range(db, viewer, repo, number, number)?;
+    result.pop().ok_or(Error::Missing)
+}
+
+pub fn list(db: &mut Connection, viewer: i64, repo: i64) -> Result<Vec<Pull>, Error> {
+    let mut result = Vec::new();
+    let mut high = i64::MAX;
+    loop {
+        let rows = range(db, viewer, repo, 1, high)?;
+        let done = rows.len() < PAGE;
+        for pull in rows {
+            high = pull.number.checked_sub(1).ok_or(Error::Database)?;
+            result.push(pull);
+        }
+        if done || high == 0 { return Ok(result); }
+    }
+}
+
+pub fn comments(db: &mut Connection, viewer: i64, repo: i64, number: i64) -> Result<Vec<Comment>, Error> {
+    if number <= 0 { return Err(Error::Invalid); }
+    let mut result = Vec::new();
+    let mut high = i64::MAX;
+    // Read newest first so appending comments cannot extend a running scan.
+    loop {
+        let rows = db.query("SELECT p.number,c.id,u.name,c.line,c.body FROM rf_visible v
+            LEFT JOIN rf_pulls p ON p.repo_id=v.id AND p.number=?
+            LEFT JOIN rf_pull_comments c ON c.repo_id=p.repo_id AND c.number=p.number AND c.id<=?
+            LEFT JOIN rf_users u ON u.id=c.author_id
+            WHERE v.viewer_id=? AND v.id=? ORDER BY c.id DESC LIMIT ?",
+            &[Value::Integer(number), Value::Integer(high), Value::Integer(viewer),
+              Value::Integer(repo), Value::Integer(PAGE as i64)])?;
+        if rows.is_empty() { return Err(Error::Denied); }
+        for row in &rows {
+            match row.as_slice() {
+                [Value::Null, Value::Null, Value::Null, Value::Null, Value::Null] => return Err(Error::Missing),
+                [Value::Integer(_), Value::Null, Value::Null, Value::Null, Value::Null] => (),
+                [Value::Integer(_), Value::Integer(id), Value::Text(author),
+                 Value::Integer(line), Value::Text(body)] => {
+                    high = id.checked_sub(1).ok_or(Error::Database)?;
+                    result.push(Comment { author: author.clone(), line: *line, body: body.clone() });
+                },
+                _ => return Err(Error::Database),
+            }
+        }
+        if rows.len() < PAGE {
+            result.reverse();
+            return Ok(result);
+        }
+    }
+}

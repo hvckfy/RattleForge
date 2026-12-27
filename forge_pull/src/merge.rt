@@ -1,0 +1,57 @@
+#![dialect(Rust)]
+
+use crate::{Error, Pull, locked_pull};
+use fang_sqlite::{Connection, Value};
+
+// Stage the SQLite change before touching Git. The SQL update is invisible
+// until commit, and rolling back cannot undo a Git transaction.
+pub(crate) fn finish<F: FnOnce(&Pull) -> Result<(), Error>>(
+    db: &mut Connection, viewer: i64, repo: i64, number: i64, publish: F,
+) -> Result<(), Error> {
+    let mut tx = db.transaction()?;
+    let pull = locked_pull(&mut tx, viewer, repo, number)?;
+    if pull.merged {
+        tx.commit()?;
+        return Ok(());
+    }
+    tx.execute("UPDATE rf_pulls SET merged=1 WHERE repo_id=? AND number=? AND merged=0",
+        &[Value::Integer(repo), Value::Integer(number)])?;
+    let rows = tx.query("SELECT changes()", &[])?;
+    if !matches!(rows.first().ok_or(Error::Database)?.as_slice(), [Value::Integer(1)]) {
+        return Err(Error::Conflict);
+    }
+    publish(&pull)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn publish(store: &str, pull: &Pull) -> Result<(), Error> {
+    let tip = forge_git::resolve(store, &pull.base_ref).map_err(|_| Error::Git)?;
+    if tip == pull.base_oid {
+        // The Git ref transaction checks BOTH old tips under the ref locks.
+        return forge_git::merge(store, &pull.base_ref, &pull.base_oid, &pull.head_ref, &pull.head_oid)
+            .map_err(|_| Error::Git);
+    }
+
+    // Retry after Git succeeded but the process died before SQLite commit.
+    // A manual fast-forward has the same observable result. A later push may
+    // have advanced the target again. Never rewind it or merge a newer head.
+    if !forge_git::is_ancestor(store, &pull.base_oid, &pull.head_oid).map_err(|_| Error::Git)? ||
+        !forge_git::is_ancestor(store, &pull.head_oid, &tip).map_err(|_| Error::Git)? {
+        return Err(Error::Conflict);
+    }
+    if forge_git::resolve(store, &pull.base_ref).map_err(|_| Error::Git)? != tip {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+/// Pass the path from forge_git::repo_path, never a request parameter.
+/// A retry is idempotent and rechecks the viewer's current permission.
+pub fn merge(db: &mut Connection, viewer: i64, repo: i64, number: i64, store: &str) -> Result<(), Error> {
+    let suffix = format!("/{}.git", repo);
+    if repo <= 0 || !store.starts_with('/') || !store.ends_with(suffix.as_str()) {
+        return Err(Error::Invalid);
+    }
+    finish(db, viewer, repo, number, |pull| publish(store, pull))
+}

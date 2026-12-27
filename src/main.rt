@@ -4,6 +4,7 @@
 mod web;
 mod views;
 mod projects;
+mod pulls;
 mod issues;
 mod style;
 
@@ -65,6 +66,7 @@ fn main() -> io::Result<()> {
     }
     let mut work = forge_work::open(&db).map_err(|_| invalid("Cannot open database"))?;
     forge_work::install(&mut work).map_err(|_| invalid("Could not initialize issues"))?;
+    forge_pull::install(&mut work).map_err(|_| invalid("Could not initialize pull requests"))?;
     drop(work);
     forge_git::version().map_err(|_| invalid("Cannot run Git"))?;
     let state = Arc::new(State {
