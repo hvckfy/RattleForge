@@ -1,0 +1,10 @@
+/bazel-*
+/data/
+/.env
+/.env.*
+/MODULE.bazel.lock
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+.DS_Store
