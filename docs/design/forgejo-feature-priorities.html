@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>RattleForge · Приоритеты переезда</title>
+<style>
+body{margin:0;font:14px/1.5 system-ui,sans-serif;background:light-dark(white,#191a1c)}
+body{--border:light-dark(#ddd,#484848);margin:2rem auto;max-width:880px;padding:0 16px}
+.text-small{font-size:13px}.text-muted{color:light-dark(#51555c,#b3b5bb)}
+button,textarea{font:inherit;padding:6px 10px;border:1px solid var(--border);border-radius:6px}
+button{cursor:pointer}button[aria-pressed=true],.btn-primary{background:light-dark(#285994,#95c0ed);color:light-dark(white,#111)}
+textarea{box-sizing:border-box;width:100%}
+</style>
+<body>
+<div id="forge-priorities-17" lang="ru">
+  <div class="fp-heading">
+    <h2>Что нужно для переезда с Forgejo?</h2>
+    <span class="text-small text-muted" id="fp-count" aria-live="polite"></span>
+  </div>
+  <div class="fp-parts" role="group" aria-label="Разделы опроса"></div>
+  <div id="fp-choices"></div>
+  <div class="fp-bottom">
+    <span id="fp-total" class="text-small text-muted" aria-live="polite"></span>
+    <div class="viz-row">
+      <button type="button" class="btn" id="fp-prev">Назад</button>
+      <button type="button" class="btn btn-primary" id="fp-next">Дальше</button>
+    </div>
+  </div>
+  <div id="fp-done" hidden>
+    <label class="form-label" for="fp-answer">Мой список для обсуждения</label>
+    <textarea id="fp-answer" readonly class="form-control" rows="8"></textarea>
+    <div class="fp-bottom">
+      <button type="button" class="btn" id="fp-select">Выделить ответ</button>
+      <button type="button" class="btn btn-primary" id="fp-send" hidden>Обсудить выбранные функции</button>
+    </div>
+  </div>
+</div>
+<style>
+#forge-priorities-17{container-type:inline-size}
+#forge-priorities-17 .fp-heading{padding-right:70px;display:grid;gap:3px}
+#forge-priorities-17 .fp-parts{display:flex;flex-wrap:wrap;gap:6px;margin:17px 0 12px}
+#forge-priorities-17 .fp-choice{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;padding:11px 0;gap:14px;border-bottom:1px solid var(--border)}
+#forge-priorities-17 .fp-feature{font-weight:500;overflow-wrap:anywhere}
+#forge-priorities-17 .fp-desc{margin-top:3px;overflow-wrap:anywhere}
+#forge-priorities-17 .fp-bottom{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding-top:14px}
+#forge-priorities-17 #fp-done{padding-top:12px}
+@container (max-width:575px){
+  #forge-priorities-17 .fp-choice{grid-template-columns:minmax(0,1fr);gap:8px}
+  #forge-priorities-17 .fp-heading{padding-right:12px}
+}
+</style>
+<script>
+(()=>{
+const root=document.getElementById("forge-priorities-17")
+const get=s=>root.querySelector(s)
+const groups=[
+ ["Код",[
+  ["Git по SSH","Ключи, адрес клонирования, первый push"],
+  ["Git по HTTPS","Клонирование, push и токены доступа"],
+  ["Просмотр кода","Дерево, README, файл, история, diff, ветки и теги"],
+  ["Навигация по коду","Поиск по коду, blame, сравнение веток, ссылки на строки"],
+  ["Изменения через браузер","Создать, изменить, загрузить или удалить файл, сделать коммит"],
+  ["Git LFS","Хранение больших файлов"]
+ ]],
+ ["Команда",[
+  ["Организации и команды","Участники, приглашения, репозитории организации"],
+  ["Гибкие права","Отдельные права на код, задачи, PR, Wiki и другие разделы"],
+  ["Форки","Внешние участники, синхронизация с исходным репозиторием"],
+  ["Pull requests","Обсуждение, изменения по файлам, комментарии к строкам, слияние"],
+  ["Правила слияния","Обязательное ревью, успешные проверки, защита веток и тегов"],
+  ["Корпоративный вход","Внешний провайдер входа, LDAP или единый вход"]
+ ]],
+ ["Задачи",[
+  ["Issues","Исполнители, метки, этапы, комментарии, вложения"],
+  ["Доски проектов","Колонки, карточки и задачи из нескольких репозиториев"],
+  ["Общий список работы","Мои задачи, ожидающие ревью PR, упоминания и уведомления"],
+  ["Wiki","Страницы документации и история изменений"],
+  ["Поиск по всему серверу","Репозитории, пользователи, задачи и PR"],
+  ["Публичный каталог","Поиск проектов, профили, звёзды и подписки"]
+ ]],
+ ["CI и релизы",[
+  ["Внешний CI","Получать статусы проверок и открывать внешние логи из PR"],
+  ["Встроенные Actions","Запуски, шаги, логи, отмена, перезапуск, артефакты"],
+  ["Управление раннерами","Доступность, метки, задания, привязка к организации или репозиторию"],
+  ["Переменные и секреты","Настройки для автоматизации на разных уровнях"],
+  ["Релизы","Теги, описание версии, файлы для скачивания"],
+  ["Реестр пакетов","Контейнеры, npm, PyPI, Cargo и другие форматы"]
+ ]],
+ ["Сервер",[
+  ["Импорт Git","История, ветки и теги из существующих репозиториев"],
+  ["Перенос обсуждений","Issues, PR, ревью, комментарии, авторы, даты и исходные номера"],
+  ["Перенос структуры","Пользователи, организации, команды и права"],
+  ["Зеркала","Периодическая синхронизация с другим Git-сервером"],
+  ["API и вебхуки","Собственные скрипты, боты и события для внешних сервисов"],
+  ["Панель администратора","Пользователи, квоты, хранилище, фоновые задания и диагностика"]
+ ]]
+]
+const priorities=["Сразу","Позже","Не нужно"]
+const all=groups.flatMap(g=>g[1])
+const items=get("#fp-choices"),nav=get(".fp-parts"),next=get("#fp-next"),prev=get("#fp-prev")
+const done=get("#fp-done"),answer=get("#fp-answer"),send=get("#fp-send")
+const blank=()=>all.map(()=>-1)
+let votes=blank(),page=0
+const element=(tag,cls,label)=>{
+ const e=document.createElement(tag)
+ if(cls)e.className=cls
+ if(label!==undefined)e.textContent=label
+ return e
+}
+const button=(label,action)=>{
+ const b=element("button","btn",label)
+ b.type="button"
+ b.addEventListener("click",action)
+ return b
+}
+const names=val=>all.filter((f,i)=>votes[i]===val).map(f=>f[0])
+const result=()=>[0,1,2,-1].map(n=>({label:priorities[n]||"Пока не решил",items:names(n)})).filter(s=>s.items.length)
+const save=()=>{
+ if(window.openai?.setWidgetState)window.openai.setWidgetState({modelContent:{forgePriorities:result()},privateContent:{version:1,votes:votes.slice(),page}}).catch(()=>{})
+}
+const update=()=>{
+ get("#fp-count").textContent="Выбрано "+votes.filter(n=>n>=0).length+" из "+all.length+" · Можно пропускать"
+ get("#fp-total").textContent=priorities.map((s,i)=>s+" "+names(i).length).join("  ·  ")
+}
+function openPage(i){page=i;render();save()}
+const tabs=groups.map((g,i)=>button(g[0],()=>openPage(i)))
+tabs.push(button("Итог",()=>openPage(groups.length)))
+nav.append(...tabs)
+function render(){
+ const summary=page===groups.length
+ tabs.forEach((b,i)=>b.setAttribute("aria-pressed",String(i===page)))
+ next.hidden=summary
+ next.textContent=page===groups.length-1?"К итогам":"Дальше"
+ prev.disabled=page===0
+ items.replaceChildren()
+ done.hidden=!summary
+ if(summary){
+  answer.value=result().map(s=>s.label+" — "+s.items.join(", ")).join(String.fromCharCode(10,10))
+  answer.rows=Math.min(17,Math.max(7,Math.ceil(answer.value.length/65)+5))
+  send.hidden=!(window.openai?.sendFollowUpMessage&&votes.some(n=>n>=0))
+ }else{
+  for(const item of groups[page][1]){
+   const index=all.indexOf(item)
+   const row=element("div","fp-choice"),info=element("div"),choices=element("div","viz-row")
+   info.append(element("p","fp-feature",item[0]),element("p","text-small text-muted fp-desc",item[1]))
+   choices.setAttribute("role","group")
+   choices.setAttribute("aria-label",item[0])
+   const mark=()=>Array.from(choices.children).forEach((b,j)=>b.setAttribute("aria-pressed",String(votes[index]===j)))
+   priorities.forEach((label,j)=>choices.append(button(label,()=>{
+    votes[index]=votes[index]===j?-1:j
+    mark();update();save()
+   })))
+   mark()
+   row.append(info,choices)
+   items.append(row)
+  }
+ }
+ update()
+}
+function restore(value){
+ const s=value?.privateContent
+ if(s?.version===1&&Array.isArray(s.votes)&&s.votes.length===all.length&&s.votes.every(n=>n>=-1&&n<=2&&Number.isInteger(n))){
+  votes=s.votes.slice()
+  page=Number.isInteger(s.page)&&s.page>=0&&s.page<=groups.length?s.page:0
+ }else{votes=blank();page=0}
+ render()
+}
+next.addEventListener("click",()=>openPage(Math.min(page+1,groups.length)))
+prev.addEventListener("click",()=>openPage(Math.max(page-1,0)))
+get("#fp-select").addEventListener("click",()=>{answer.focus();answer.select()})
+send.addEventListener("click",async()=>{
+ if(!window.openai?.sendFollowUpMessage)return
+ try{await window.openai.sendFollowUpMessage({title:"Обсудить приоритеты Forge",prompt:"Вот мои приоритеты для замены Forgejo. Уточни спорные сценарии и предложи структуру интерфейса."+String.fromCharCode(10)+answer.value})}
+ catch{answer.focus();answer.select()}
+})
+restore(window.openai?.widgetState)
+window.addEventListener("openai:set_globals",e=>{
+ const g=e.detail?.globals
+ if(g&&"widgetState" in g)restore(g.widgetState)
+})
+})()
+</script>
+</body>
+</html>

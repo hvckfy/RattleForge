@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>RattleForge · Главная</title>
+<style>
+body{margin:0;font:14px/1.5 system-ui,sans-serif;background:light-dark(white,#191a1c)}
+button,input{font:inherit}
+</style>
+<body>
+<div id="rf-home" lang="ru" aria-label="Rattle Forge, вариант главной страницы">
+ <div class="rf-window">
+  <aside class="rf-side">
+   <div class="rf-brand"><svg width="26" height="27" viewBox="0 0 26 27" aria-hidden="true"><path fill="currentColor" d="M2 3h23l-5 6H2zm0 9h15l-5 6H2zm0 9h7l-7 6z"/></svg>Rattle Forge</div>
+   <div class="rf-instance"><span></span> forge.home</div>
+   <nav aria-label="Разделы сервера"></nav>
+   <div class="rf-person"><span class="rf-face">H</span><div><b>hvckfy</b><div class="rf-faint">Администратор</div></div></div>
+  </aside>
+  <main class="rf-body">
+   <div class="rf-path"></div>
+   <div class="rf-content" aria-live="polite"></div>
+  </main>
+ </div>
+</div>
+<style>
+#rf-home{container-type:inline-size;--ink:light-dark(#192331,#e9edf4);--paper:light-dark(#fff,#181d26);--dim:light-dark(#5f6b7b,#a3b0c1);--line:light-dark(#dfe4eb,#343d4a);--fog:light-dark(#f6f8fa,#222a36);--tint:light-dark(#fbeade,#4c3328);--key:light-dark(#ae421a,#ffac7c);--bar:light-dark(#202636,#111622);--bar-on:light-dark(#353d51,#293144);--bar-t:light-dark(#f9fafc,#f3f5fd);--bar-d:light-dark(#bec6d8,#adb9cc);--brand:light-dark(#ff9965,#ffa777);--positive:light-dark(#197553,#6ad3a8);--negative:light-dark(#bb3b40,#ff9093);--link:light-dark(#3c54ac,#a4bcff);--heat:light-dark(#317864,#60c9a5);--gap:22px;font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--ink)}
+#rf-home *{box-sizing:border-box}
+#rf-home .rf-window{display:grid;grid-template-columns:182px minmax(0,1fr);background:var(--paper);border:1px solid var(--line);border-radius:13px;overflow:hidden}
+#rf-home .rf-side{background:var(--bar);color:var(--bar-t);padding:19px 12px;display:flex;flex-direction:column;gap:14px;min-width:0}
+#rf-home .rf-brand,#rf-home .rf-instance,#rf-home .rf-person,#rf-home .rf-line,#rf-home .rf-path{display:flex;align-items:center;gap:9px}
+#rf-home .rf-brand{font-weight:680;letter-spacing:-.4px;font-size:17px;padding-left:6px;white-space:nowrap}
+#rf-home .rf-brand svg{color:var(--brand)}
+#rf-home .rf-instance{font:12px ui-monospace,monospace;color:var(--bar-d);padding:0 10px 7px}
+#rf-home .rf-instance span{width:7px;height:7px;border-radius:50%;background:light-dark(#79d6ad,#6ecba1)}
+#rf-home button,#rf-home select{font:inherit;line-height:1.35;color:inherit;background:transparent;border:0;text-align:left;border-radius:6px;padding:0;overflow-wrap:anywhere;max-width:100%}
+#rf-home button:hover{text-decoration:underline;text-underline-offset:3px}
+#rf-home button:focus-visible,#rf-home select:focus-visible{outline:2px solid var(--brand);outline-offset:1px}
+#rf-home .rf-side nav{display:grid;gap:4px}
+#rf-home .rf-side nav button{display:flex;align-items:center;gap:9px;padding:10px 9px;width:100%;font-size:13px;color:var(--bar-d)}
+#rf-home .rf-side nav button:is(:hover,[aria-current=page]){text-decoration:none;background:var(--bar-on);color:var(--bar-t)}
+#rf-home .rf-side nav button[aria-current=page] svg{color:var(--brand)}
+#rf-home .rf-side nav small{color:var(--bar-d);margin-left:auto;font-size:12px}
+#rf-home .rf-area{font-size:10px;letter-spacing:1.25px;text-transform:uppercase;font-weight:600;color:var(--bar-d);margin:18px 9px 5px}
+#rf-home .rf-person{margin-top:auto;padding:17px 5px 0;border-top:1px solid var(--bar-on)}
+#rf-home .rf-faint{font-size:11px;color:var(--bar-d)}
+#rf-home .rf-face{display:inline-grid;place-items:center;flex-shrink:0;width:30px;height:30px;border-radius:50%;background:var(--tint);color:var(--key);font-weight:650}
+#rf-home .rf-body{min-width:0}
+#rf-home .rf-path{flex-wrap:wrap;border-bottom:1px solid var(--line);padding:15px var(--gap);font-size:12px;color:var(--dim)}
+#rf-home .rf-path strong{font-weight:500;color:var(--ink)}
+#rf-home .rf-content{padding:var(--gap);min-height:475px;overflow-wrap:anywhere}
+#rf-home h2,#rf-home h3,#rf-home p{margin:0;color:inherit}
+#rf-home h2{font-size:22px;letter-spacing:-.6px;font-weight:660;line-height:1.22}
+#rf-home h3{font-size:14px;letter-spacing:-.15px;font-weight:620;line-height:1.35}
+#rf-home .rf-line{flex-wrap:wrap;min-width:0}
+#rf-home .rf-between{justify-content:space-between}
+#rf-home .rf-top{margin-bottom:20px}
+#rf-home .rf-primary,#rf-home .rf-outline,#rf-home select{display:inline-flex;align-items:center;gap:6px;min-height:32px;font-size:12px;font-weight:540;padding:6px 11px;border:1px solid var(--line);background:var(--paper)}
+#rf-home .rf-primary{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+#rf-home .rf-cols{display:grid;grid-template-columns:minmax(0,1.68fr) minmax(220px,1fr);gap:var(--gap);align-items:start}
+#rf-home .rf-muted{color:var(--dim);font-size:12px;font-weight:400}
+#rf-home .rf-sub{margin-top:5px}
+#rf-home .rf-actions{display:flex;flex-wrap:wrap;gap:6px;padding-bottom:9px;border-bottom:1px solid var(--line)}
+#rf-home .rf-actions button{padding:5px 10px;font-size:12px;color:var(--dim)}
+#rf-home .rf-actions button[aria-pressed=true]{color:var(--ink);background:var(--fog);font-weight:600;box-shadow:inset 0 0 0 1px var(--line)}
+#rf-home .rf-row{padding:14px 0;border-bottom:1px solid var(--line)}
+#rf-home .rf-row:last-child{border-bottom:0}
+#rf-home .rf-title{font-size:14px;font-weight:600}
+#rf-home .rf-link{color:var(--link);font-weight:550}
+#rf-home .rf-mini{font-size:12px}
+#rf-home .rf-right{display:grid;gap:21px;min-width:0}
+#rf-home .rf-box{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:14px}
+#rf-home .rf-good{color:var(--positive)}
+#rf-home .rf-bad{color:var(--negative)}
+#rf-home .rf-heat{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-template-rows:repeat(7,auto);grid-auto-flow:column;gap:3px;margin:6px 0 11px}
+#rf-home .rf-day{aspect-ratio:1.12;border-radius:2px;background:color-mix(in srgb,var(--heat) var(--strength),var(--fog))}
+#rf-home .rf-month{display:flex;justify-content:space-around;font-size:11px;color:var(--dim);margin-top:11px}
+#rf-home .rf-event{display:flex;align-items:flex-start;gap:10px;padding-top:13px;line-height:1.45}
+#rf-home .rf-event svg{margin-top:2px;flex-shrink:0}
+#rf-home .rf-activity{margin-top:14px;padding-top:18px;border-top:1px solid var(--line)}
+#rf-home .rf-mono,#rf-home pre{font:12px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+#rf-home pre{background:var(--fog);padding:15px;border-radius:8px;margin:14px 0}
+#rf-home .rf-ref{color:var(--link);font-size:12px;line-height:1.4}
+#rf-home .rf-full{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px}
+#rf-home .rf-stack{display:grid;gap:12px}
+#rf-home .rf-board{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(158px,100%),1fr));gap:10px}
+#rf-home .rf-column{min-height:145px;background:var(--fog);padding:11px;border-radius:8px;display:grid;align-content:start;gap:12px}
+#rf-home .rf-column button{width:100%;padding:11px;background:var(--paper);border:1px solid var(--line);display:grid;gap:7px}
+#rf-home .rf-pill{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--dim)}
+#rf-home .rf-stat{font-size:23px;letter-spacing:-.55px;font-weight:620}
+#rf-home .rf-form{max-width:420px;display:grid;gap:14px}
+#rf-home .rf-form label{display:grid;gap:6px}
+#rf-home input{padding:9px 10px;border:1px solid var(--line);border-radius:6px;background:var(--paper);font:inherit;color:inherit;min-width:0;width:100%}
+@container (max-width:860px){#rf-home{--gap:16px}#rf-home .rf-window{grid-template-columns:165px minmax(0,1fr)}#rf-home .rf-cols{grid-template-columns:minmax(0,1fr) 205px;gap:14px}#rf-home .rf-side{padding-inline:7px}#rf-home .rf-box{padding:11px}#rf-home .rf-side nav button{font-size:12px}}
+@container (max-width:715px){#rf-home .rf-window{grid-template-columns:minmax(0,1fr)}#rf-home .rf-side{padding:10px;gap:9px}#rf-home .rf-side nav{display:flex;flex-wrap:wrap}#rf-home .rf-side nav button{width:auto;padding:7px;gap:5px}#rf-home .rf-person,#rf-home .rf-area,#rf-home .rf-instance{display:none}#rf-home .rf-content{padding:15px;min-height:0}}
+@container (max-width:550px){#rf-home .rf-cols{grid-template-columns:minmax(0,1fr)}#rf-home .rf-box{max-width:335px;width:100%;padding:14px}#rf-home h2{font-size:19px}#rf-home .rf-top{margin-bottom:12px}#rf-home .rf-right{gap:16px}}
+@media(pointer:coarse){#rf-home button,#rf-home select{min-height:44px}#rf-home input,#rf-home select{font-size:16px}}
+</style>
+<script>
+(()=>{
+const root=document.getElementById("rf-home")
+const nav=root.querySelector("nav"),area=root.querySelector(".rf-content"),path=root.querySelector(".rf-path")
+const pages={home:"Репозитории",issues:"Мои задачи",prs:"Pull requests",feed:"Активность",runs:"Actions",runners:"Раннеры",repo:"Файлы",pr:"Ревью",log:"Лог задания",create:"Новый репозиторий",init:"Первое подключение",issue:"Задача",file:"Файл",commits:"Мои коммиты",board:"Доска"}
+const repos=[
+ ["hvckfy","Rattle-Forge","Обновить обработку HTTP/2","4 мин",false,"check"],
+ ["hvckfy","demo-api","Обновить проверку ответа","18 мин",true,"fail"],
+ ["mira","infra","Обновить конфигурацию раннера","2 ч",true,"check"],
+ ["hvckfy","notes","Дополнить инструкцию по сборке","вчера",true,"none"]
+]
+const tasks=[["#42","Обработать тайм-аут ответа",1,"В работе"],["#18","Проверить сборку на Linux",2,"К работе"],["#37","Обновить документацию",0,"К работе"]]
+const stages=['К работе','В работе','Готово'];const pulls=[["#16","Проверка ответа API",1,"response-checks"],["#31","Изменить обработку HTTP/2",0,"http2"]]
+const icon=n=>'<i data-lucide="'+n+'" aria-hidden="true"></i>'
+const act=(v,t,c="")=>'<button type="button" class="'+c+'" data-go="'+v+'">'+t+'</button>'
+const cap=(a,b="")=>'<div class="rf-line rf-between rf-top"><h2>'+a+'</h2>'+b+'</div>'
+const row=(a,b="")=>'<div class="rf-row"><div class="rf-line rf-between">'+a+'</div>'+(b?'<div class="rf-muted rf-sub">'+b+'</div>':'')+'</div>'
+const logo=(n,txt)=>'<span class="rf-line">'+icon(n)+txt+'</span>'
+const rn=i=>repos[i][0]+' / '+repos[i][1]
+const vis=i=>'<span class="rf-pill">'+icon(repos[i][4]?'lock-keyhole':'users')+(repos[i][4]?'Закрытый':'Для всех на сервере')+'</span>'
+let state={page:'home',filter:0,repo:0,pr:0,issue:0,ssh:true,kind:0,name:'new-repo',file:0,levels:[1,0,0]}
+const settings={spacing:22,showActivity:true}
+const escape=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+const join=xs=>xs.join(String.fromCharCode(10))
+const status=i=>repos[i][5]==='none'?'':act('log-'+i,logo(i===1?'circle-x':'circle-check',i===1?'Сбой':'Успешно'),'rf-mini '+(i===1?'rf-bad':'rf-good'))
+const pub=(choice)=>'<div class="rf-actions">'+['Все','Мои','Других авторов'].map((l,i)=>'<button type="button" data-go="filter-'+i+'" aria-pressed="'+(choice===i)+'">'+l+'</button>').join('')+'</div>'
+function graph(){
+ const cells=Array.from({length:84},(_,i)=>(i%7===6||i%11===1||i%5===1)?0:((i*71+i*i*17+2)%13)%8)
+ const sum=cells.reduce((a,b)=>a+b,0)
+ const days=cells.filter(x=>x>0).length
+ return '<div class="rf-box"><h3>Мои коммиты</h3><div class="rf-muted rf-sub">12 недель · основные ветки</div><div class="rf-line rf-between rf-sub"><span class="rf-stat">'+sum+'</span><span class="rf-muted">'+days+' дн. с коммитами</span></div><div class="rf-month"><span>окт</span><span>ноя</span><span>дек</span></div><div class="rf-heat" role="img" aria-label="'+sum+' коммитов за 12 недель по всем доступным репозиториям">'+cells.map(n=>'<span class="rf-day" style="--strength:'+(n===0?5:18+n*11)+'%"></span>').join('')+'</div>'+act('commits','Последние коммиты →','rf-ref')+'</div>'
+}
+function eventList(full){
+ const ev=[["git-pull-request","mira запросила ревью","Rattle-Forge · PR #31","pr-1","4 мин"],["circle-x","Проверка завершилась с ошибкой","demo-api · запуск #81","log-1","18 мин"],["circle-dot","Назначена задача #18","infra · сборка на Linux","issue-1","2 ч"],["git-commit-horizontal","hvckfy отправил 3 коммита","notes · master","repo-3","вчера"]]
+ return ev.slice(0,full?4:2).map(([ic,t,d,g,when])=>'<div class="rf-event">'+icon(ic)+'<div>'+act(g,t)+'<p class="rf-muted">'+d+' · '+when+'</p></div></div>').join('')
+}
+function issueList(full){
+ return tasks.map(([id,t,r],i)=>row(act('issue-'+i,t,full?'rf-title':'')+(full?'<span class="rf-muted">'+stages[state.levels[i]]+'</span>':''),repos[r][1]+' '+id)).join('')
+}
+function home(){
+ const list=repos.map((r,i)=>{
+  if((state.filter===1&&r[0]!=='hvckfy')||(state.filter===2&&r[0]==='hvckfy'))return ''
+  return row(act('repo-'+i,'<span class="rf-muted">'+r[0]+' / </span>'+r[1],'rf-title')+vis(i),'<div class="rf-line rf-between"><span>'+r[2]+'</span><span>'+r[3]+'</span></div><div class="rf-line rf-sub">'+status(i)+'</div>')
+ }).join('')
+ const feed=settings.showActivity?'<div class="rf-activity"><div class="rf-line rf-between"><h3>Активность</h3>'+act('feed','Все события →','rf-ref')+'</div>'+eventList(false)+'</div>':''
+ return cap('Репозитории',act('create',logo('plus','Создать'),'rf-primary'))+'<div class="rf-cols"><div>'+pub(state.filter)+list+feed+'</div><div class="rf-right">'+graph()+'<section><div class="rf-line rf-between"><h3>Мои задачи</h3>'+act('issues','Все 3 →','rf-ref')+'</div>'+issueList(false)+'</section></div></div>'
+}
+const choices=()=>'<div class="rf-actions">'+['SSH','HTTPS'].map((t,i)=>'<button type="button" data-go="proto-'+i+'" aria-pressed="'+(state.ssh===(i===0))+'">'+t+'</button>').join('')+'</div>'
+const url=n=>(state.ssh?'git@forge.home:':'https://forge.home/')+n+'.git'
+const files=['README.md','LICENSE','.gitignore']
+function render(){
+ const p=state.page,ri=state.repo,repo=repos[ri]
+ root.style.setProperty('--gap',settings.spacing+'px')
+ const active=({pr:'prs',issue:'issues',log:'runs',repo:'home',init:'home',create:'home',file:'home',commits:'home',board:'issues'})[p]||p
+ nav.innerHTML=[['home','folders',''],['issues','circle-dot','3'],['prs','git-pull-request','2'],['feed','activity',''],['runs','workflow',''],['runners','server','']].map(([key,ic,count],i)=>(i===5?'<div class="rf-area">Управление</div>':'')+'<button type="button" data-go="'+key+'"'+(active===key?' aria-current="page"':'')+'>'+icon(ic)+pages[key]+(count?'<small>'+count+'</small>':'')+'</button>').join('')
+ path.innerHTML=act('home','Сервер')+'<span>/</span>'+(p==='board'||p==='file'||p==='log'||p==='pr'||p==='issue'?act('repo-'+ri,repo[1])+'<span>/</span>':'')+'<strong>'+(p==='repo'?rn(ri):pages[p])+'</strong>'
+ let html=''
+ if(p==='home')html=home()
+ if(p==='feed')html=cap(pages[p])+eventList(true)
+ if(p==='board'){
+  const columns=stages.map((s,col)=>{
+   const cards=tasks.map(([id,title,r],i)=>r===ri&&state.levels[i]===col?act('issue-'+i,'<span class="rf-muted">'+id+'</span>'+title+'<span class="rf-muted">hvckfy</span>'):'').filter(Boolean)
+   return '<section class="rf-column"><h3>'+s+' · '+cards.length+'</h3>'+cards.join('')+'</section>'
+  })
+  html=cap('Доска задач',act('repo-'+ri,'К файлам','rf-outline'))+'<div class="rf-board">'+columns.join('')+'</div>'
+ }
+ if(p==='issues')html=cap(pages[p])+issueList(true)
+ if(p==='prs')html=cap('Ждут моего ревью')+pulls.map(([id,n,r],i)=>row(act('pr-'+i,n,'rf-title')+status(r),rn(r)+' · '+id)).join('')
+ if(p==='runs')html=cap('Actions')+repos.slice(0,3).map((r,i)=>row(act('log-'+i,'#'+(82-i)+' · '+r[1]+' / build','rf-title')+status(i),r[2]+' · '+r[3])).join('')
+ if(p==='runners')html=cap('Раннеры')+'<p class="rf-muted">2 раннера · занято 3 из 5 слотов</p>'+row('<b>linux-01</b><span class="rf-good">Онлайн · 2/4</span>','linux · x86-64 · 4 проекта')+row('<b>build-02</b><span>Все слоты заняты · 1/1</span>','linux · arm64 · infra')+act('runs','Открыть запуски →','rf-ref')
+ if(p==='commits')html=cap('Мои коммиты')+repos.map((r,i)=>row(act('repo-'+i,r[2],'rf-title'),rn(i)+' · master · '+r[3])).join('')
+ if(p==='repo')html=cap(rn(ri),vis(ri))+'<div class="rf-line rf-top">'+act('board','Доска задач','rf-outline')+(ri<2?act('pr-'+(1-ri),'PR '+pulls[1-ri][0],'rf-outline'):'')+(ri<3?act('log-'+ri,'Actions · #'+(82-ri),'rf-outline'):'')+'</div>'+'<div class="rf-line rf-between"><h3>Клонировать</h3>'+choices()+'</div><pre>git clone '+url(repo[0]+'/'+repo[1])+'</pre>'+row(logo('git-branch','master')+status(ri),repo[2])+files.map((f,i)=>row(act('file-'+i,logo('file-text',f)))).join('')+act('home','← Все репозитории','rf-ref')
+ if(p==='file')html=cap(files[state.file])+'<pre>'+['# '+repo[1]+String.fromCharCode(10)+repo[2],'MIT License','build/'][state.file]+'</pre>'+act('repo-'+ri,'← Вернуться к файлам','rf-ref')
+ if(p==='pr')html=cap(pulls[state.pr][0]+' · '+pulls[state.pr][1])+'<p class="rf-muted">'+pulls[state.pr][3]+' → master · ожидает ревью</p>'+row('<b>Проверка сборки</b>'+status(ri),ri===1?'Слияние заблокировано до успешной проверки.':'Проверки пройдены.')+row('<b>Изменения · config.toml</b>','mira · Посмотри, пожалуйста, изменения перед слиянием.')+'<pre>'+join(ri===1?['<span class="rf-bad">− 12  timeout_s = 15</span>','<span class="rf-good">+ 12  timeout_s = 5</span>']:['<span class="rf-bad">− 7  http2 = false</span>','<span class="rf-good">+ 7  http2 = true</span>'])+'</pre>'+row('<b>mira</b><span class="rf-muted">Строка '+(ri===1?12:7)+'</span>',ri===1?'На Linux тест не укладывается в пять секунд. Какой лимит оставим?':'Добавила проверку соединения в CI.')+act('prs','← Все PR','rf-ref')
+ if(p==='issue')html=cap(tasks[state.issue][0]+' · '+tasks[state.issue][1])+row('<b>'+stages[state.levels[state.issue]]+'</b>','Исполнитель · hvckfy')+'<div class="rf-line rf-top">'+stages.map((s,i)=>i===state.levels[state.issue]?'':act('move-'+i,'В «'+s+'»','rf-outline')).join('')+'</div><div class="rf-line">'+act('board','← Доска проекта','rf-ref')+act('issues','Все задачи','rf-ref')+'</div>'
+ if(p==='log')html=cap('Сборка #'+(82-ri))+'<p class="rf-muted">'+repo[1]+' · linux-01 · шаг 3/3</p><pre>'+join(['01  checkout       ok','02  build          ok',ri===1?'03  test           failed':'03  test           ok',ri===1?'<strong class="rf-bad">04  test_response  timeout (5s)</strong>':'04  exit           0'])+'</pre><div class="rf-line">'+(ri<2?act('pr-'+(1-ri),'← К PR '+pulls[1-ri][0],'rf-outline'):'')+act('runs','Все запуски','rf-outline')+'</div>'
+ if(p==='create')html=cap('Новый репозиторий')+'<form class="rf-form"><label>Имя проекта<input required name="repo" maxlength="60" pattern="[a-zA-Z0-9._]+(-[a-zA-Z0-9._]+)*" value="'+escape(state.name)+'"></label><label>Видимость<select name="kind"><option value="0">Только приглашённые</option><option value="1">Все пользователи сервера</option></select></label><div class="rf-line"><button class="rf-primary" type="submit">Создать</button>'+act('home','Отмена','rf-outline')+'</div></form>'
+ if(p==='init')html=cap('hvckfy / '+escape(state.name))+'<p class="rf-muted">'+(state.kind?'Для всех на сервере':'Только приглашённые')+'</p>'+row('<h3>Первый push из локального проекта</h3>'+choices())+'<pre>'+join(['git remote add origin '+url('hvckfy/'+escape(state.name)),'git push -u origin HEAD'])+'</pre>'+act('home','← Все репозитории','rf-ref')
+ area.innerHTML=html
+ if(globalThis.lucide)lucide.createIcons({attrs:{width:15,height:15}})
+}
+const save=()=>{if(window.openai?.setWidgetState)window.openai.setWidgetState({modelContent:{screen:pages[state.page]},privateContent:{rf:{...state,name:"new-repo"}}}).catch(()=>{})}
+root.addEventListener("click",event=>{
+ const b=event.target.closest("[data-go]")
+ if(!b||!root.contains(b))return
+ const [key,id]=b.dataset.go.split('-'),n=Number(id)
+ if(key==='move'){state.levels[state.issue]=n;state.page='board'}else if(key==='filter')state.filter=n
+ else if(key==='proto')state.ssh=n===0
+ else if(Object.hasOwn(pages,key)){
+  if(key==='repo'||key==='log')state.repo=n
+  if(key==='file')state.file=n
+  if(key==='pr'){state.pr=n;state.repo=pulls[n][2]}
+  if(key==='issue'){state.issue=n;state.repo=tasks[n][2]}
+  state.page=key
+ }
+ render();save()
+})
+root.addEventListener('submit',e=>{
+ e.preventDefault()
+ const data=new FormData(e.target)
+ state.name=String(data.get('repo')).slice(0,60)
+ state.kind=Number(data.get('kind'))===1?1:0
+ state.page='init';save()
+ render()
+})
+function restore(s){
+ const v=s?.privateContent?.rf
+ if(v&&Object.hasOwn(pages,v.page)&&[v.repo,v.file,v.issue,v.pr,v.filter].every((n,i)=>Number.isInteger(n)&&n>=0&&n<[4,3,3,2,3][i]))state={...state,page:v.page,repo:v.repo,file:v.file,issue:v.issue,pr:v.pr,filter:v.filter,ssh:v.ssh!==false,kind:v.kind===1?1:0,levels:Array.isArray(v.levels)&&v.levels.length===3&&v.levels.every(n=>[0,1,2].includes(n))?v.levels.slice():[1,0,0]}
+ render()
+}
+restore(window.openai?.widgetState)
+window.addEventListener('openai:set_globals',e=>{const g=e.detail?.globals;if(g&&"widgetState" in g)restore(g.widgetState)})
+if(globalThis.Tweak){
+ const t=new Tweak({container:root,onChange:render})
+ t.addSlider(settings,'spacing',{label:'Отступы',min:14,max:30,step:2,unit:'px'})
+ t.addToggle(settings,'showActivity',{label:'Лента на главной'})
+}
+})()
+</script>
+</body>
+</html>

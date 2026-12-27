@@ -1,0 +1,738 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>RattleForge · Репозиторий</title>
+<style>
+body{margin:0;font:14px/1.5 system-ui,sans-serif;background:light-dark(white,#191a1c)}
+#layout-picker{display:flex;align-items:center;justify-content:center;gap:14px;padding:8px;font-size:13px}
+#layout-picker select{font:inherit;padding:3px}
+</style>
+<body>
+<label id="layout-picker">Навигация
+  <select id="layout-select"><option>Меню слева</option><option>Вкладки сверху</option></select>
+</label>
+<div id="rf-repo" class="viz-carousel" aria-label="RattleForge, навигация репозитория" data-previous-label="Предыдущий вариант" data-next-label="Следующий вариант">
+  <section data-variant="Меню слева" aria-label="Меню слева" id="rf-rail"></section>
+  <section data-variant="Вкладки сверху" aria-label="Вкладки сверху" id="rf-tabs" hidden></section>
+</div>
+<style>
+#rf-repo {
+ --sheet:light-dark(#ffffff,#191a1c);
+ --text:light-dark(#202124,#ececef);
+ --mid:light-dark(#51555c,#b3b5bb);
+ --sub:light-dark(#686d75,#a3a6ae);
+ --rule:light-dark(#e4e6e9,#343639);
+ --faint:light-dark(#eff0f2,#2b2d30);
+ --edge:light-dark(#d5d8dc,#45474b);
+ --hover:light-dark(#f5f6f7,#25272b);
+ --accent:light-dark(#c34a23,#f69062);
+ --folder:light-dark(#647995,#99afcc);
+ --link:light-dark(#285994,#95c0ed);
+ --ok:light-dark(#20704a,#75c895);
+ --shade:light-dark(#141b2a1c,#00000073);
+ --mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+}
+#rf-repo *{box-sizing:border-box}
+#rf-repo section[data-variant]{container:rfview / inline-size}
+#rf-repo .screen{
+ font:13px/1.48 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
+ -webkit-font-smoothing:antialiased;background:var(--sheet);color:var(--text);min-height:var(--height,650px);
+ padding:0 clamp(16px,3cqw,32px) 25px;--rail:172px;--pad:28px;--cell:37px;
+ overflow-wrap:anywhere;letter-spacing:0;text-align:left;
+}
+#rf-repo :is(button,input){font:inherit;letter-spacing:inherit;text-align:inherit;color:inherit;max-width:100%;margin:0}
+#rf-repo button{display:inline-flex;align-items:center;justify-content:flex-start;gap:6px;min-width:0;border:0;border-radius:0;background:transparent;padding:0;line-height:1.45;overflow-wrap:anywhere}
+#rf-repo button:hover{color:var(--text);text-decoration:underline;text-underline-offset:3px}
+#rf-repo :is(input,button):focus-visible{outline:2px solid var(--link);outline-offset:2px}
+#rf-repo :is(h1,h2,h3,p,pre){margin:0;color:inherit}
+#rf-repo h1{font-size:21px;letter-spacing:-.7px;line-height:1.22;font-weight:640}
+#rf-repo h2{font-size:17px;font-weight:620;letter-spacing:-.25px}
+#rf-repo h3{font-size:14px;font-weight:600;letter-spacing:-.15px}
+#rf-repo .row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+#rf-repo .between{justify-content:space-between}
+#rf-repo .muted{color:var(--sub)}
+#rf-repo .tiny{font-size:12px}
+#rf-repo .mono{font:12px/1.5 var(--mono);letter-spacing:-.18px}
+#rf-repo .link{color:var(--link)}
+#rf-repo .em{font-weight:600}
+#rf-repo svg{display:inline-block;flex:none;vertical-align:middle}
+#rf-repo .shell{display:grid;grid-template-columns:var(--rail) minmax(0,1fr);column-gap:var(--pad)}
+#rf-repo .topview .shell{grid-template-columns:minmax(0,1fr)}
+#rf-repo .head{height:auto;min-height:71px;padding:17px 0;align-items:center}
+#rf-repo .topview .head{grid-template-columns:var(--rail) minmax(0,1fr)}
+#rf-repo .brand{display:flex;gap:8px;align-items:center;letter-spacing:-.57px;font-size:17px;font-weight:680;white-space:nowrap;line-height:1.3}
+#rf-repo .brand svg{color:var(--accent);height:23px;width:23px}
+#rf-repo .identity{display:flex;align-items:baseline;gap:9px;min-width:0;flex-wrap:wrap}
+#rf-repo .owner{font-size:18px;font-weight:400;letter-spacing:-.4px;color:var(--mid)}
+#rf-repo .slash{color:var(--sub);font-size:17px;opacity:.72}
+#rf-repo .scope{font-size:12px;color:var(--sub);padding-left:6px}
+#rf-repo .work{padding-top:8px;align-items:start}
+#rf-repo .contents{min-width:0;container:rfcode / inline-size}
+#rf-repo .sidebar{padding:0 12px 0 0}
+#rf-repo .sidegroup{display:grid;gap:1px;margin-bottom:23px}
+#rf-repo .sectionlink{position:relative;display:flex;gap:7px;align-items:baseline;color:var(--mid);font-size:13.5px}
+#rf-repo .sidebar .sectionlink{justify-content:space-between;min-height:32px;align-items:center;width:100%}
+#rf-repo .sectionlink small{font:11.5px/1.4 var(--mono);color:var(--sub)}
+#rf-repo .sectionlink[aria-current=page]{font-weight:620;color:var(--text)}
+#rf-repo .sectionlink[aria-current=page]:before{content:"";position:absolute;background:var(--accent);left:-11px;width:2px;top:8px;bottom:8px}
+#rf-repo .sectionlink:hover{color:var(--text);text-decoration:none}
+#rf-repo .tabs{display:flex;align-items:center;flex-wrap:wrap;gap:0 25px;border-bottom:1px solid var(--rule);margin:0 0 14px}
+#rf-repo .tabs .sectionlink{padding:5px 0 10px}
+#rf-repo .tabs .sectionlink[aria-current=page]:before{left:0;right:0;top:auto;width:auto;height:2px;bottom:-1px}
+#rf-repo .smallnav{display:none}
+#rf-repo .toolbar{position:relative;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:9px 14px;margin-bottom:16px}
+#rf-repo .toolbar .cluster{gap:16px;color:var(--mid)}
+#rf-repo .control{display:inline-flex;justify-content:center;min-height:31px;gap:7px;padding:5px 11px;font-size:12.5px;line-height:1.4;font-weight:510;background:var(--sheet);border-radius:5px;border:1px solid var(--edge);color:var(--text)}
+#rf-repo .control:is(:hover,[aria-expanded=true]){text-decoration:none;background:var(--hover);border-color:var(--sub)}
+#rf-repo .solid{color:var(--sheet);background:var(--text);border-color:var(--text)}
+#rf-repo .solid:is(:hover,[aria-expanded=true]){background:color-mix(in srgb,var(--text) 88%,var(--sheet));color:var(--sheet);border-color:transparent}
+#rf-repo .branch{font:500 12.5px/1.4 var(--mono);letter-spacing:-.2px}
+#rf-repo .countlink{font-size:12.5px;color:var(--mid);gap:4px}
+#rf-repo .countlink b{font-weight:600;color:var(--text);font-variant-numeric:tabular-nums}
+#rf-repo .panel{position:absolute;top:calc(100% + 6px);left:0;background:var(--sheet);border:1px solid var(--edge);border-radius:7px;width:min(315px,100%);box-shadow:0 7px 25px var(--shade);padding:13px 15px;z-index:4}
+#rf-repo .panel.end{left:auto;right:0;width:min(415px,100%)}
+#rf-repo .choicebar{display:flex;align-items:center;gap:18px;padding:0 0 10px;border-bottom:1px solid var(--rule);color:var(--sub)}
+#rf-repo .choicebar button[aria-pressed=true]{color:var(--text);font-weight:620;text-decoration:underline;text-underline-offset:7px;text-decoration-color:var(--accent);text-decoration-thickness:2px}
+#rf-repo .panel .pick{width:100%;padding:10px 0;justify-content:space-between}
+#rf-repo .panel .pick+.pick{border-top:1px solid var(--faint)}
+#rf-repo .addr{display:flex;gap:9px;align-items:center;margin-top:12px}
+#rf-repo .searchbox{display:flex;gap:10px;align-items:center;padding:0 0 9px}
+#rf-repo input{min-width:0;flex:1;background:var(--sheet);border:1px solid var(--edge);padding:7px 9px;border-radius:4px}
+#rf-repo .addr input{font:12px/1.5 var(--mono);color:var(--mid)}
+#rf-repo .latest{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;background:var(--hover);padding:10px 12px;font-size:12.5px;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule)}
+#rf-repo .author{font-weight:610}
+#rf-repo .latest .summary{flex:1 1 175px;min-width:0;display:block}
+#rf-repo .success{color:var(--ok);font-weight:550;gap:4px;font-size:12px}
+#rf-repo .age{color:var(--sub);font-variant-numeric:tabular-nums;font-size:12px;white-space:nowrap;text-align:right}
+#rf-repo .latest .age{min-width:75px}
+#rf-repo .files{border-bottom:1px solid var(--rule)}
+#rf-repo .entry{display:grid;grid-template-columns:minmax(170px,29%) minmax(0,1fr) 83px;gap:16px;align-items:center;padding:2px 12px;min-height:var(--cell)}
+#rf-repo .entry+.entry{border-top:1px solid var(--faint)}
+#rf-repo .entry:hover{background:var(--hover)}
+#rf-repo .filename{width:100%;padding-left:calc(var(--level,0) * 17px);gap:8px;min-height:calc(var(--cell) - 5px);color:var(--text);font:13px/1.45 var(--mono);letter-spacing:-.22px}
+#rf-repo .filename .symbol{width:16px;flex-shrink:0;display:flex;align-items:center;color:var(--sub)}
+#rf-repo .folder .symbol{color:var(--folder)}
+#rf-repo .filename .fold{width:10px;margin-left:-3px;display:inline-flex;color:var(--sub)}
+#rf-repo .filename[aria-expanded=true] .fold{transform:rotate(90deg)}
+#rf-repo .filename[aria-current=page]{color:var(--link);font-weight:600}
+#rf-repo .entry .note{font-size:13px;color:var(--mid);white-space:nowrap;text-overflow:ellipsis;overflow:hidden;display:block}
+#rf-repo .entry .note:hover{color:var(--text)}
+#rf-repo .doc{margin-top:24px}
+#rf-repo .dochead{border-bottom:1px solid var(--rule);padding:0 0 10px;min-height:30px}
+#rf-repo .docname{font:560 12px/1.5 var(--mono)}
+#rf-repo .prose{padding:18px 0 2px;max-width:67ch;font-size:14px;line-height:1.62}
+#rf-repo .prose h2{font-size:25px;letter-spacing:-.8px;line-height:1.2;font-weight:650;margin-bottom:9px}
+#rf-repo .prose h3{font-size:16px;line-height:1.25;margin:18px 0 9px}
+#rf-repo .prose p{color:var(--mid)}
+#rf-repo .prose pre{padding:11px 14px;margin:9px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--hover);border-left:2px solid var(--edge);font:12px/1.7 var(--mono)}
+#rf-repo .subhead{min-height:31px;display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:10px;margin-bottom:16px}
+#rf-repo .listing{border-top:1px solid var(--rule)}
+#rf-repo .lineitem{display:flex;gap:9px 18px;align-items:center;flex-wrap:wrap;justify-content:space-between;border-bottom:1px solid var(--faint);padding:13px 1px}
+#rf-repo .lineitem .title{flex:1 1 185px;min-width:0;font-size:13.5px}
+#rf-repo .lineitem p{margin-top:4px;color:var(--sub);font-size:12px}
+#rf-repo .stages{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:18px}
+#rf-repo .stages h3{border-bottom:1px solid var(--rule);padding:0 0 12px}
+#rf-repo .two{display:grid;align-items:start;grid-template-columns:minmax(150px,22%) minmax(0,1fr);gap:24px}
+#rf-repo .plainTree{min-width:0;display:grid;gap:2px}
+#rf-repo .plainTree .filename{font-size:12px;min-height:28px;gap:6px;padding-left:calc(var(--level,0) * 13px)}
+#rf-repo .plainTree .filename:hover{background:var(--hover)}
+#rf-repo .pathbar{padding:5px 0 12px;gap:6px}
+#rf-repo .source{min-width:0}
+#rf-repo .source .dochead{margin-top:13px}
+#rf-repo .lines{padding:12px 0;font:12.5px/1.75 var(--mono)}
+#rf-repo .codeLine{display:grid;grid-template-columns:34px minmax(0,1fr);gap:13px;padding:0 7px 0 0;min-height:22px}
+#rf-repo .codeLine button{justify-content:end;color:var(--sub);font-size:11.5px;align-self:start;line-height:1.95}
+#rf-repo .codeLine code{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;background:transparent;color:inherit;border:0;padding:0}
+#rf-repo .codeLine.chosen{background:color-mix(in srgb,var(--accent) 10%,var(--sheet));box-shadow:inset 2px 0 0 var(--accent)}
+#rf-repo .syntax{color:var(--link)}
+#rf-repo .syntax2{color:var(--ok)}
+#rf-repo .notice{font-size:12px;margin:0 0 15px;color:var(--mid);border-left:2px solid var(--accent);padding-left:9px}
+#rf-repo .backtree{display:block;color:var(--sub);font-size:12.5px;margin:5px 0 15px}
+#rf-repo .result{padding:9px 0;border-bottom:1px solid var(--faint);display:flex;width:100%;font:13px/1.46 var(--mono)}
+#rf-repo .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+@container rfview (max-width:860px){
+ #rf-repo .screen{--rail:143px;--pad:19px}
+ #rf-repo .sidebar{padding:0 8px 0 0}
+ #rf-repo .brand{font-size:16px}
+ #rf-repo .sectionlink{font-size:13px}
+ #rf-repo .tabs{column-gap:21px}
+}
+@container rfview (max-width:704px){
+ #rf-repo .screen{--pad:16px}
+ #rf-repo .topview .head,#rf-repo .shell{grid-template-columns:minmax(0,1fr)}
+ #rf-repo .head{gap:16px;padding:15px 0}
+ #rf-repo .identity{gap:6px}
+ #rf-repo .scope{font-size:11.5px}
+ #rf-repo .sidebar{display:none}
+ #rf-repo .tabs{gap:0 18px;margin-bottom:12px}
+ #rf-repo .work{padding-top:4px}
+ #rf-repo .smallnav{display:block}
+ #rf-repo .smallnav nav{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:0 20px;margin:0 0 11px;padding:10px 0;border-bottom:1px solid var(--rule)}
+ #rf-repo .smallnav nav .sectionlink{min-height:35px;align-items:center}
+ #rf-repo .railview .plainTree{display:none}
+}
+@container rfcode (max-width:665px){
+ #rf-repo .entry{grid-template-columns:minmax(142px,32%) minmax(0,1fr) 73px;gap:8px;padding-inline:7px}
+ #rf-repo .toolbar .cluster{gap:10px}
+ #rf-repo .control{padding-inline:9px}
+ #rf-repo .latest{gap:5px 9px;padding-inline:7px}
+ #rf-repo .latest .age{min-width:73px}
+ #rf-repo .latest .summary{flex-basis:144px}
+ #rf-repo .filename{font-size:12.5px;gap:6px}
+ #rf-repo .two{grid-template-columns:minmax(0,1fr)}
+ #rf-repo .two .plainTree{display:none}
+}
+@container rfcode (max-width:505px){
+ #rf-repo .entry{grid-template-columns:minmax(0,1fr) auto;gap:8px}
+ #rf-repo .entry .note{display:none}
+ #rf-repo .latest .summary{flex-basis:65%}
+ #rf-repo .latest .age{margin-left:auto}
+ #rf-repo .toolbar .cluster{gap:9px}
+ #rf-repo .control{min-height:33px}
+ #rf-repo .toolbar{margin-bottom:13px}
+ #rf-repo .countlink{font-size:12px}
+ #rf-repo .prose{font-size:13.5px}
+ #rf-repo .prose h2{font-size:22px}
+}
+@media(pointer:coarse){
+ #rf-repo .screen button,#rf-repo .screen .filename,#rf-repo .screen .sectionlink{min-height:44px}
+ #rf-repo .screen input{font-size:16px}
+}
+</style>
+<style>
+#rf-repo .project{flex:1;min-width:0}
+#rf-repo .inHead{display:flex;align-items:center;gap:21px;justify-content:space-between;flex-wrap:wrap}
+#rf-repo .serverlinks{display:flex;align-items:center;gap:16px;color:var(--mid);font-size:12.5px}
+#rf-repo .serverlinks [aria-current=page]{font-weight:620;color:var(--text)}
+#rf-repo .menuOpen{display:none}
+#rf-repo .members{max-width:730px}
+#rf-repo .members h2{font-size:21px;letter-spacing:-.55px}
+#rf-repo .members .intro{color:var(--sub);margin:7px 0 23px;font-size:13px;max-width:65ch}
+#rf-repo .members h3{margin:28px 0 10px}
+#rf-repo .members .formline{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:16px 0;border-bottom:1px solid var(--rule)}
+#rf-repo .members select{font:inherit;background:var(--sheet);color:var(--text);border-radius:4px;padding:7px 10px;max-width:100%;border:1px solid var(--edge)}
+#rf-repo .members .formline input{flex:0 1 246px;font-size:13px}
+#rf-repo .members .error{color:var(--accent);margin-top:7px}
+#rf-repo .members .foot{margin-top:23px}
+#rf-repo .members .guest{margin-top:25px;border-top:1px solid var(--rule);padding:19px 0}
+#rf-repo .members .guest h3{margin:0 0 6px}
+#rf-repo .members .guest p{color:var(--mid);margin:0 0 10px}
+#rf-repo .welcome{max-width:460px;margin:0 auto;padding:32px 0}
+#rf-repo .welcome .brand{margin-bottom:26px}
+#rf-repo .choicebar{flex-wrap:wrap}
+#rf-repo .serverlinks{flex-wrap:wrap}
+#rf-repo .identity{min-width:0}
+#rf-repo .dochead .row{gap:16px}
+#rf-repo button.brand:hover,#rf-repo .nick:hover{color:var(--link);text-decoration:underline;text-underline-offset:3px}
+#rf-repo .directory .topline{margin:2px 0 15px}
+#rf-repo .projectName{font-weight:600;letter-spacing:-.15px;font-size:15px}
+#rf-repo .projectRow{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:7px 18px;padding:17px 0;border-bottom:1px solid var(--rule)}
+#rf-repo .projectRow p{margin:4px 0 8px;color:var(--mid);font-size:13px}
+#rf-repo .projectRow .details{color:var(--sub);font-size:12px}
+#rf-repo .projectRow .age{align-self:start;padding-top:2px}
+#rf-repo .dirgrid{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(185px,1fr);column-gap:clamp(20px,4cqw,40px);row-gap:24px;align-items:start}
+#rf-repo .dirgrid>*{min-width:0}
+#rf-repo .dirgrid .detailtitle{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-bottom:10px;border-bottom:1px solid var(--rule)}
+#rf-repo .dirgrid .extra .title{font-size:13px}
+#rf-repo .dirgrid .extra section+section{margin-top:27px}
+#rf-repo .dirgrid .heat{display:grid;grid-template-rows:repeat(7,auto);grid-template-columns:repeat(12,minmax(0,1fr));gap:3px;grid-auto-flow:column;margin:12px 0;max-width:225px}
+#rf-repo .dirgrid .heat span{aspect-ratio:1.04;background:color-mix(in srgb,var(--ok) var(--amount),var(--faint));border-radius:1.5px}
+#rf-repo .dirgrid .subfeed{margin-top:27px}
+#rf-repo .directory .tools{gap:16px;font-size:12.5px;color:var(--mid)}
+#rf-repo .directory .tools .nick{font-weight:600;color:var(--text)}
+@container rfcode (max-width:585px){
+ #rf-repo .dirgrid{grid-template-columns:minmax(0,1fr)}
+ #rf-repo .projectRow{gap:6px 12px}
+}
+#rf-repo .prose pre{max-width:100%}
+#rf-repo .members .back{margin:5px 0 23px;color:var(--sub)}
+#rf-repo .mini{font-size:12px;font-weight:450;color:var(--mid)}
+#rf-repo .topview .head{min-height:62px;padding-bottom:9px}
+@container rfview (max-width:820px){
+ #rf-repo .scope{display:none}
+ #rf-repo .serverlinks{gap:12px}
+ #rf-repo .inHead{gap:10px}
+}
+@container rfview (max-width:704px){
+ #rf-repo .identity{min-width:215px}
+ #rf-repo .menuOpen{display:inline-flex;font-size:12px;color:var(--mid)}
+ #rf-repo .topview .head{padding-bottom:14px}
+ #rf-repo .members .formline input{flex:1 1 190px}
+}
+@media(pointer:coarse){
+ #rf-repo .members .formline :is(input,select){font-size:16px;min-height:44px}
+}
+</style>
+<script>
+(()=>{
+const host=document.getElementById('rf-repo')
+const slots=[document.getElementById('rf-rail'),document.getElementById('rf-tabs')]
+const br=String.fromCharCode(10)
+const safe=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;')
+const b=(act,label,c='',attr='')=>'<button type="button" class="cursor-interaction '+c+'" data-do="'+safe(act)+'" '+attr+'>'+label+'</button>'
+const svg=(d,w=16)=>'<svg width="'+w+'" height="'+w+'" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+d+'</svg>'
+const down=svg('<path d="m3.7 6 4.3 4 4.3-4"/>',13)
+const turn=svg('<path d="m5 3 5 5-5 5"/>',10)
+const ok=svg('<path d="m2.8 8.2 3.1 3.2 7.3-7.3" stroke-width="1.9"/>',13)
+const branchIcon=svg('<circle cx="4" cy="3" r="1.7"/><circle cx="12" cy="4" r="1.7"/><circle cx="4" cy="13" r="1.7"/><path d="M4 5v6M12 6c0 3-5.3 1-7.7 5"/>',14)
+const paper=svg('<path d="M3 1.7h6l4 4v8.5H3zM9 2v4h3.5" stroke-width="1.15"/>',15)
+const folder=svg('<path d="M1 3.2a1 1 0 0 1 1-1h4L8 4h6a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1z" fill="currentColor" stroke="none"/>')
+const opened=svg('<path d="M1 12V3h5l2 1.8h5.5V6"/><path d="M2.8 6.4h13l-2 7h-13z" fill="currentColor" stroke="none"/>')
+const brand=b('page:home','<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M2 2h21l-4.1 5H2zm0 7.4h15.1l-4 5H2zm0 7.4h9L5.1 23H2z"/></svg>RattleForge','brand','aria-label="RattleForge — главная сервера" data-tooltip="На главную"')
+const refs=['master','feat/file-search','docs/ssh','v0.2.0','v0.1.0']
+const changes=[
+ ['b7e91ca','Сохранить путь при смене ветки','12 мин','hvckfy'],
+ ['2ad1f63','Добавить команды для запуска','вчера','mira'],
+ ['fd20841','Проверить пустой репозиторий','2 дня','hvckfy'],
+ ['34c9d0e','Обновить зависимости Fang','4 дня','hvckfy'],
+ ['83d160f','Описать импорт из Forgejo','6 дней','mira'],
+ ['6e38b72','Исключить артефакты сборки','9 дней','hvckfy'],
+ ['5fc52ae','Добавить поиск по пути файла','5 мин','mira'],
+ ['87ba92d','Описать подключение по SSH','37 мин','hvckfy']
+]
+const heads=[0,6,7,3,5]
+const filters=[[0,1,2,3,4,5],[6,0,1,2,3,4,5],[7,0,1,2,3,4,5],[3,4,5],[5]]
+const groups=[[['code','Код'],['history','Коммиты'],['refs','Ветки и теги']],[['issues','Задачи',3],['board','Доска'],['pr','Pull requests',2],['ci','Actions']],[['settings','Настройки']]]
+const flat=groups.flat()
+const tabs=flat.filter(x=>!['board','history','refs'].includes(x[0]))
+const tasks=['Добавить поиск файлов по имени','Показать подсказку для первого push','Сохранять позицию в истории коммитов']
+const labels=['К работе','В работе','Готово']
+const descriptions=[
+ 'Git-сервер для локальной сети. Веб-интерфейс написан на Rattle и Fang. Для работы с репозиториями используется системный Git.',
+ 'Поиск по имени файла и полному пути в выбранной ветке. Список обновляется по мере ввода.',
+ 'Чтобы отправлять изменения по SSH, добавьте открытый ключ в настройках своего профиля.',
+ 'Сервер Git для локальной сети с просмотром файлов и истории коммитов.',
+ 'Первый прототип локального Git-сервера.'
+]
+function docs(ref){
+ const shot=ref===2?'git clone git@forge.test:hvckfy/RattleForge.git':ref===4?'git --version':'bazel run //src:server'
+ return ['# RattleForge','',descriptions[ref],'','## '+(ref===2?'Клонирование по SSH':ref===4?'Проверка Git':'Локальный запуск'),'','~~~sh',shot,'~~~']
+}
+function inventory(ref){
+ const meta=[
+ ['docs/import.md',4,['# Импорт проекта','','Укажите адрес исходного репозитория.','После импорта проверьте основную ветку и теги.']],
+ ['src/git/refs.txt',3,['refs/heads/master','refs/tags/v0.1.0']],
+ ['src/web/tree.js',0,['export function switchBranch(files, path) {','  if (files.includes(path)) {','    return path','  }','  return "/"','}']],
+ ['src/web/tree.css',3,['.file-list {','  display: grid;','  row-gap: 0;','  font-variant-numeric: tabular-nums;','}']],
+ ['tests/empty-repo.sh',2,['#!/bin/sh','set -eu','repo=$(mktemp -d)','git init --quiet "$repo"','git -C "$repo" status --short']],
+ ['.gitignore',5,['bazel-*','.DS_Store','*.log','/data/']],
+ ['MODULE.bazel',3,['module(','    name = "rattle_forge",','    version = "0.2.0",',')']],
+ ['README.md',1,docs(ref)]
+ ].filter(f=>!((ref===3||ref===4)&&[0,2].includes(f[1]))&&!(ref===4&&f[0]!=='README.md'&&f[1]!==5))
+ if(ref===1)meta.push(['src/web/search.js',6,['export function findFile(paths, name) {','  const key = name.toLowerCase()','  return paths.filter(path =>','    path.toLowerCase().includes(key)','  )','}']])
+ if(ref===2)meta.push(['docs/ssh.md',7,['# Подключение по SSH','','Добавьте открытый ключ в профиле.','','~~~sh','git clone git@forge.test:hvckfy/RattleForge.git','~~~']])
+ const files={}
+ for(const [path,id,lines] of meta){
+  const c=path==='README.md'&&ref!==0?heads[ref]:id
+  files[path]={c,lines}
+  const bits=path.split('/')
+  for(let n=1;n<bits.length;n++){
+   const k=bits.slice(0,n).join('/')
+   if(!files[k]||filters[ref].indexOf(files[k].c)>filters[ref].indexOf(c))files[k]={c,dir:true}
+  }
+ }
+ return files
+}
+const trees=refs.map((_,i)=>inventory(i))
+const start=()=>({page:'code',ref:0,path:'',open:[],raw:false,ssh:true,commit:0,line:0,tag:false,task:0,board:false})
+const states=[start(),start()]
+const settings=[{row:37,readme:true},{row:37,readme:true}]
+const ephemeral=()=>({pop:'',query:'',notice:'',menu:false,note:'',error:'',access:'Чтение',duration:'24 часа',username:'',mode:'link'})
+const misc=[ephemeral(),ephemeral()]
+const access=['Чтение','Запись','Без доступа к проекту']
+const duration=['24 часа','7 дней','1 час']
+const accounts=['hvckfy','mira','alex']
+const projects=[
+ ['hvckfy','RattleForge','Git-сервер для локальной сети на Rattle и Fang.','По приглашению','12 мин','master'],
+ ['hvckfy','Rattle-Fang','Веб-фреймворк для Rattle.','Всем на сервере','38 мин','master'],
+ ['mira','infra','Конфигурация локального сервера и раннеров.','По приглашению','2 ч','main'],
+ ['hvckfy','rattle-process','Запуск внешних процессов и обмен данными через стандартные потоки.','Всем на сервере','вчера','main']
+]
+const profile=(name,c='')=>b('account:'+name,safe(name),'nick '+c,'data-tooltip="Репозитории '+safe(name)+'"')
+const invites=[]
+const newUsers=[]
+const localId=String(Date.now())
+const url=(ssh)=>ssh?'git@forge.test:hvckfy/RattleForge.git':'https://forge.test/hvckfy/RattleForge.git'
+const names=path=>path.split('/').pop()
+function visible(s,dir='',level=0){
+ const tree=trees[s.ref]
+ const all=Object.keys(tree).filter(k=>k.split('/').slice(0,-1).join('/')===dir)
+ all.sort((a,b)=>Number(!!tree[b].dir)-Number(!!tree[a].dir)||a.localeCompare(b))
+ return all.flatMap(k=>[[k,level],...(tree[k].dir&&s.open.includes(k)?visible(s,k,level+1):[])])
+}
+function treeView(s,small){
+ const html=visible(s).map(([k,depth])=>{
+  const obj=trees[s.ref][k],isOpen=s.open.includes(k),c=changes[obj.c]
+  const mark='<span class="fold">'+(obj.dir?turn:'')+'</span><span class="symbol">'+(obj.dir?(isOpen?opened:folder):paper)+'</span>'
+  const attr='style="--level:'+depth+'" '+(obj.dir?'aria-expanded="'+isOpen+'"':s.path===k?'aria-current="page"':'')
+  const name=b((obj.dir?'expand:':'file:')+k,mark+'<span>'+safe(names(k))+'</span>','filename'+(obj.dir?' folder':''),attr)
+  if(small)return name
+  return '<div class="entry">'+name+b('commit:'+obj.c,safe(c[1]),'note','data-tooltip="'+safe(c[1])+'"')+'<span class="age">'+c[2]+'</span></div>'
+ }).join('')
+ return '<div class="'+(small?'plainTree':'files')+'" aria-label="Дерево файлов">'+html+'</div>'
+}
+function nav(s,top){
+ const key=({commit:'history',issue:'issues',pull:'pr',job:'ci',people:'',invite:'',link:'',join:''})[s.page]??s.page
+ const active=top?({history:'code',refs:'code',board:'issues'})[key]||key:key
+ const item=([k,title,n])=>b('page:'+k,title+(n?'<small>'+n+'</small>':''),'sectionlink',active===k?'aria-current="page"':'')
+ if(top)return '<nav class="tabs" aria-label="Разделы проекта">'+tabs.map(item).join('')+'</nav>'
+ return groups.map(g=>'<div class="sidegroup">'+g.map(item).join('')+'</div>').join('')
+}
+function header(i){
+ const s=states[i],m=misc[i],inUsers=['invite','people','link','join'].includes(s.page)
+ const admin='<div class="serverlinks">'+b('page:people','Пользователи','',inUsers?'aria-current="page"':'')+b('invite:link','Пригласить','control')+'</div>'
+ return '<div class="head shell"><div class="row between">'+brand+(i?'':b('menu','Разделы '+down,'menuOpen','aria-expanded="'+m.menu+'"'))+'</div><div class="inHead"><div class="identity">'+profile('hvckfy','owner')+'<span class="slash">/</span><h1>'+b('root','RattleForge','','aria-label="RattleForge — корень репозитория" data-tooltip="К файлам проекта"')+'</h1><span class="scope">По приглашению</span></div>'+admin+'</div></div>'
+}
+function readme(s){
+ const a=docs(s.ref)
+ return '<article class="prose"><h2>RattleForge</h2><p>'+safe(a[2])+'</p><h3>'+safe(a[4].slice(3))+'</h3><pre>'+safe(a[7])+'</pre></article>'
+}
+function latest(n){
+ const [sha,title,age,user]=changes[n]
+ return '<div class="latest">'+profile(user,'author')+b('commit:'+n,safe(title),'summary')+b('job:'+n,ok+'CI','success','aria-label="Проверки пройдены, открыть лог"')+b('commit:'+n,sha,'mono muted')+'<span class="age">'+age+'</span></div>'
+}
+function refItems(s,tag,full){
+ return refs.map((r,j)=>{
+  if((j>2)!==tag)return ''
+  const name='<span class="mono">'+safe(r)+'</span>'
+  const label=(s.ref===j?ok:'')+(j===0?'Основная':s.ref===j?'Выбрано':'')
+  const info='<span class="row muted tiny">'+label+'</span>'
+  if(!full)return b('ref:'+j,name+info,'pick')
+  const c=changes[heads[j]]
+  return '<div class="lineitem"><div class="title">'+b('ref:'+j,name,'link')+'<p>'+safe(c[1])+'</p></div>'+info+b('commit:'+heads[j],c[0],'mono muted')+'<span class="age">'+c[2]+'</span></div>'
+ }).join('')
+}
+const bar=(arr,current)=>'<div class="choicebar">'+arr.map(([k,a],i)=>b(k,a,'','aria-pressed="'+(current===i)+'"')).join('')+'</div>'
+function popup(s,m){
+ if(m.pop==='branch')return '<div class="panel">'+bar([['group:0','Ветки'],['group:1','Теги']],+s.tag)+refItems(s,s.tag,false)+'</div>'
+ if(m.pop==='clone')return '<div class="panel end">'+bar([['proto:0','SSH'],['proto:1','HTTPS']],s.ssh?0:1)+address(url(s.ssh),'Адрес репозитория')+'</div>'
+ return ''
+}
+const address=(v,title)=>'<div class="addr"><input aria-label="'+title+'" readonly value="'+safe(v)+'">'+b('copy','Копировать','control')+'</div><div class="feedback tiny muted" role="status"></div>'
+function toolsRow(s,m){
+ const ref=b('pop:branch',(s.ref<3?branchIcon:'')+safe(refs[s.ref])+down,'control branch','aria-expanded="'+(m.pop==='branch')+'"')
+ const counts=(s.top?b('page:history','Коммиты','countlink'):'')+b('page:refs','<b>3</b> ветки','countlink')+b('tags','<b>2</b> тега','countlink')
+ const right=b('pop:search','Найти файл','control')+b('pop:clone','Клонировать '+down,'control solid','aria-expanded="'+(m.pop==='clone')+'"')
+ return '<div class="toolbar"><div class="row cluster">'+ref+(s.path?b('page:code','Все файлы','countlink'):counts)+'</div><div class="row">'+right+'</div>'+popup(s,m)+'</div>'
+}
+function searchResults(s,m){
+ const tree=trees[s.ref]
+ const a=Object.keys(tree).filter(k=>!tree[k].dir&&k.toLowerCase().includes(m.query.trim().toLowerCase()))
+ return a.map(k=>b('file:'+k,safe(k),'result')).join('')||'<p class="muted">Файлы не найдены</p>'
+}
+function source(s,top){
+ const file=trees[s.ref][s.path],md=s.path==='README.md'
+ const high=line=>safe(line).replace(/\b(export|function|return|if|const|module|set)\b/g,'<span class="syntax">$1</span>').replace(/&quot;[^&]*?&quot;/g,'<span class="syntax2">$&</span>')
+ const code='<div class="lines">'+file.lines.map((l,i)=>'<div class="codeLine '+(s.line===i+1?'chosen':'')+'">'+b('line:'+(i+1),String(i+1),'','aria-label="Строка '+(i+1)+'"')+'<code>'+high(l)+'</code></div>').join('')+'</div>'
+ const text=md&&!s.raw?readme(s):code
+ const path='<div class="row pathbar mono">'+b('page:code','RattleForge','link')+' / '+safe(s.path).split('/').join(' / ')+'</div>'
+ const strip='<div class="dochead row between"><span class="muted tiny">'+file.lines.length+' стр. · UTF-8</span><div class="row tiny">'+(md?b('raw',s.raw?'Просмотр':'Исходник'):'')+b('filehistory','История')+'</div></div>'
+ const body='<div class="source">'+path+latest(file.c)+strip+text+'</div>'
+ return top?'<div class="two">'+treeView(s,true)+body+'</div>':body
+}
+function codeView(s,m,top,design){
+ if(m.pop==='search')return '<div class="searchbox"><input type="search" aria-label="Поиск по имени файла" placeholder="Имя или путь в '+safe(refs[s.ref])+'" value="'+safe(m.query)+'">'+b('close','Отмена','control')+'</div><div class="matches" aria-live="polite">'+searchResults(s,m)+'</div>'
+ const head=toolsRow({...s,top},m)+(m.notice?'<div class="notice" role="status">'+safe(m.notice)+'</div>':'')
+ if(s.path)return head+source(s,top)
+ const doc='<div class="doc"><div class="dochead row between">'+b('file:README.md','README.md','docname')+'<div class="row tiny muted">'+b('rawfile','Исходник')+b('readme',design.readme?'Свернуть':'Развернуть')+'</div></div>'+(design.readme?readme(s):'')+'</div>'
+ return head+latest(heads[s.ref])+treeView(s,false)+doc
+}
+const titleBar=(l,r='')=>'<div class="subhead"><h2>'+l+'</h2><div class="row">'+r+'</div></div>'
+const item=(title,desc,action='')=>'<div class="lineitem"><div class="title">'+title+(desc?'<p>'+desc+'</p>':'')+'</div><div class="row">'+action+'</div></div>'
+const items=body=>'<div class="listing">'+body+'</div>'
+const back=(where,title)=>b(where,'← '+title,'backtree')
+const intro=t=>'<p class="intro">'+t+'</p>'
+function people(m){
+ const top=titleBar('Пользователи сервера',b('invite:direct','Создать пользователя','control')+b('invite:link','Пригласить по ссылке','control solid'))
+ const data=accounts.concat(newUsers.map(u=>u.name)).map((a,i)=>item(profile(a,'em'),i===0?'Администратор сервера':'Пользователь',i===0?'Владелец':i===1?'Запись':i===2?(granted.alex?'Приглашён · '+granted.alex.toLowerCase():b('invite:existing','Пригласить в проект','link')):safe(newUsers[i-3].access))).join('')
+ const list=invites.map((v,j)=>item(b('showlink:'+j,v.name?safe(v.name):'Приглашение №'+(j+1),'link'),safe(v.access)+' · '+v.duration,v.status==='Ожидает'?'<span class="muted tiny">Ожидает</span>'+b('cancel:'+j,'Отозвать','control'):v.status)).reverse().join('')
+ return back('page:code','К проекту')+top+intro('Регистрация по приглашениям. Права на RattleForge задаются отдельно.')+(m.note?'<div role="status" class="notice">'+safe(m.note)+'</div>':'')+items(data)+'<h3>Ссылки для регистрации</h3>'+(list?items(list):'<p class="muted">Активных ссылок нет.</p>')
+}
+const select=(key,label,options,chosen)=>'<label class="formline">'+label+'<select data-field="'+key+'">'+options.map(o=>'<option '+(o===chosen?'selected':'')+'>'+safe(o)+'</option>').join('')+'</select></label>'
+const nameInput=(m,hint)=>'<label class="formline">Имя пользователя<input data-field="username" maxlength="30" autocomplete="off" placeholder="'+hint+'" value="'+safe(m.username)+'"></label>'
+function invite(m){
+ const isDirect=m.mode==='direct',exists=m.mode==='existing'
+ const tab=bar([['invite:link','По ссылке'],['invite:direct','С заданным логином'],['invite:existing','Уже на сервере']],isDirect?1:exists?2:0)
+ const details=exists?'Выберите пользователя и роль. Доступ появится после принятия приглашения.':isDirect?'Заранее задайте логин. Пользователь завершит регистрацию по одноразовой ссылке.':'Получатель сам выберет логин при регистрации. Ссылку можно использовать один раз.'
+ const name=exists?select('user','Пользователь',['alex'],'alex'):isDirect?nameInput(m,'Например, nikita'):''
+ return back('page:people','Пользователи сервера')+'<h2>'+(exists?'Доступ к проекту':isDirect?'Создать пользователя':'Пригласить на сервер')+'</h2>'+intro(details)+tab+name+
+ select('access','Доступ к hvckfy / RattleForge',exists?access.slice(0,2):access,m.access)+(exists?'':select('duration','Срок действия ссылки',duration,m.duration))+
+ '<div class="error" role="alert">'+safe(m.error)+'</div><div class="row foot">'+b('generate',exists?'Пригласить в проект':'Создать ссылку','control solid')+b('page:people','Отмена','control')+'</div>'
+}
+function linkView(s,m){
+ const record=invites[m.selected]
+ if(!record)return people(m)
+ const isGuest=s.page==='join',waiting=record.status==='Ожидает'
+ const url='https://forge.test/invite/demo-'+String(m.selected+1).padStart(3,'0')
+ const accessText=record.access===access[2]?'Только аккаунт на сервере':'hvckfy / RattleForge · '+record.access.toLowerCase()
+ const top=back(isGuest?'showlink:'+m.selected:'page:people',isGuest?'Вернуться к приглашению':'Все пользователи')
+ if(!waiting)return top+'<h2>'+(record.status==='Использована'?'Пользователь создан':'Приглашение отозвано')+'</h2>'+intro((record.name?safe(record.name)+' · ':'')+accessText)+b('page:people','К списку пользователей','control')
+ if(isGuest)return top+'<h2>Регистрация на forge.test</h2>'+intro('Вас приглашает hvckfy. '+accessText+'.')+(record.name?items(item('Имя пользователя',safe(record.name))):nameInput(m,'Выберите логин'))+
+ '<div class="error" role="alert">'+safe(m.error)+'</div><div class="row foot">'+b('accept','Принять приглашение','control solid')+'</div><div class="guest"><p class="tiny">Демо регистрации без ввода пароля.</p></div>'
+ return top+'<h2>Ссылка для регистрации</h2>'+intro((record.name?safe(record.name)+' · ':'')+accessText)+address(url,'Ссылка для регистрации')+
+ '<div class="row between foot"><span class="muted">Одно использование · '+record.duration+'</span>'+b('cancel:'+m.selected,'Отозвать ссылку','mini')+'</div><div class="guest"><h3>Что увидит получатель</h3><p>Демонстрационная ссылка работает только в этом макете.</p>'+b('join','Открыть приглашение','control')+'</div>'
+}
+function other(s,m){
+ const p=s.page,n=s.commit,c=changes[n]
+ const showIssue=j=>item(b('issue:'+j,'#'+(21-j)+'  '+tasks[j]),labels[j===0?1:0])
+ if(['people','invite','link','join'].includes(p))return '<div class="members">'+(p==='people'?people(m):p==='invite'?invite(m):linkView(s,m))+'</div>'
+ if(p==='refs')return titleBar('Ветки и теги',b('page:code','К файлам','control'))+bar([['listgroup:0','Ветки 3'],['listgroup:1','Теги 2']],+s.tag)+refItems(s,s.tag,true)
+ if(p==='history'){
+  const keys=s.path?[trees[s.ref][s.path].c]:filters[s.ref]
+  return titleBar('Коммиты',b(s.path?'file:'+s.path:'page:code','К файлам','control'))+'<div class="pathbar mono">'+safe(refs[s.ref])+(s.path?' / '+safe(s.path):'')+'</div>'+items(keys.map(k=>item(b('commit:'+k,changes[k][1]),profile(changes[k][3])+' · '+changes[k][2],b('commit:'+k,changes[k][0],'mono link')+b('job:'+k,ok+' CI','success'))).join(''))
+ }
+ if(p==='commit'){
+  const t=trees[s.ref],files=Object.keys(t).filter(k=>t[k].c===s.commit&&!t[k].dir)
+  return back('page:history','Коммиты')+titleBar(c[1],b('job:'+n,ok+' Все проверки пройдены','success'))+intro(profile(c[3])+' · '+c[0]+' · '+c[2])+'<h3>Изменённые файлы</h3>'+items(files.map(k=>item(b('file:'+k,safe(k),'mono link'),'',b('file:'+k,'Открыть','mini'))).join('')||item('README.md','Ранее изменённая версия',b('file:README.md','Текущая версия','mini')))
+ }
+ if(p==='issues')return titleBar('Задачи',b('page:board','Доска','control'))+items(tasks.map((_,j)=>showIssue(j)).join(''))
+ if(p==='board')return titleBar('Доска',b('page:issues','Список','control'))+'<div class="stages">'+labels.map((l,i)=>'<div><h3>'+l+'</h3>'+(i===0?showIssue(1)+showIssue(2):i===1?showIssue(0):item('Задач нет',''))+'</div>').join('')+'</div>'
+ if(p==='issue')return back(s.board?'page:board':'page:issues',s.board?'Доска':'Задачи')+titleBar('#'+(21-s.task)+' · '+tasks[s.task])+intro(labels[s.task===0?1:0]+' · '+profile('hvckfy'))+items(item(['Найти файл по имени в любой папке текущей ветки.','Показывать адрес и команды SSH и HTTPS для пустого репозитория.','После просмотра коммита возвращаться к тому же месту списка.'][s.task],'',s.task===0?b('pull:6','PR #15','link'):''))
+ if(p==='pr')return titleBar('Pull requests')+items([6,7].map(k=>item(b('pull:'+k,'#'+(21-k)+'  '+changes[k][1]),refs[k-5]+' → master · '+profile(changes[k][3]),b('job:'+k,ok+' CI','success'))).join(''))
+ if(p==='pull')return back('page:pr','Pull requests')+titleBar('#'+(21-n)+' · '+c[1])+intro(refs[n-5]+' → master · '+profile(c[3]))+items(item('Проверки',c[0],b('job:'+n,ok+' Пройдены','success'))+item(b('openpr:'+n,n===6?'src/web/search.js':'docs/ssh.md','mono link'),'Файл в исходной ветке'))
+ if(p==='ci')return titleBar('Actions')+items([6,0,7,1,2].map(k=>item(b('job:'+k,'#'+(100+k)+'  '+changes[k][1]),'build · '+changes[k][0]+' · '+changes[k][2],b('job:'+k,ok+' Успешно','success'))).join(''))
+ if(p==='job')return back('page:ci','Actions')+titleBar('Сборка #'+(100+n),'<span class="success">Проверки пройдены</span>')+intro(c[1]+' · '+c[0])+'<div class="prose"><pre>'+['01   checkout    '+c[0],'02   build       ok','03   test        ok','04   exit        0'].join(br)+'</pre></div>'
+ return titleBar('Настройки проекта')+items(item('Видимость','По приглашению',b('invite:link','Пригласить','control'))+item('Основная ветка','master',b('page:refs','Ветки и теги','mini'))+item('Владелец',profile('hvckfy'),b('page:people','Пользователи','mini')))
+}
+function projectList(who){
+ const result=projects.map(([owner,name,desc,access,age,branch],index)=>{
+  if(who&&owner!==who)return ''
+  const prefix=who?'':profile(owner,'muted')+'<span class="muted">/</span>'
+  return '<div class="projectRow"><div><div class="row">'+prefix+b(index?'sample:'+index:'root',name,'projectName')+'</div><p>'+desc+'</p><div class="details">'+access+' · '+branch+'</div></div><span class="age">'+age+'</span></div>'
+ }).join('')
+ return result||'<div class="lineitem muted">Нет доступных репозиториев этого пользователя.</div>'
+}
+const projectFeed=(n=3)=>[item(b('pull:6','Найти файл по пути · PR #15'),profile('mira')+' · RattleForge · 5 мин'),item(b('commit:0','Сохранить путь при смене ветки'),profile('hvckfy')+' · RattleForge · 12 мин'),item(b('sample:2','Обновить конфигурацию раннера'),profile('mira')+' · infra · 2 ч')].slice(0,n).join('')
+const assignedList=()=>tasks.slice(0,2).map((t,j)=>item(b('issue:'+j,t),'RattleForge #'+(21-j)+' · '+labels[1-j])).join('')
+function heat(){
+ const cells=Array.from({length:84},(_,n)=>n%7===6||n%11===1||n%5===1?0:((n*71+n*n*17+2)%13)%8)
+ const sum=cells.reduce((a,x)=>a+x,0)
+ return '<section><div class="detailtitle"><h3>Мои коммиты</h3><span class="mono">'+sum+'</span></div><div class="heat" role="img" aria-label="'+sum+' коммитов за 12 недель">'+cells.map(v=>'<span style="--amount:'+(v?16+v*12:0)+'%"></span>').join('')+'</div><div class="tiny muted">12 недель · основные ветки</div></section>'
+}
+function directory(i){
+ const s=states[i],m=misc[i],p=s.page
+ const who=p==='account'?s.owner:'',sample=p==='sample'?projects[s.project]:null
+ const entries=[['page:home','Репозитории'],['account:hvckfy','Мои репозитории'],['page:assigned','Мои задачи'],['page:activity','Активность']]
+ const picked=who?'account:'+who:'page:'+p
+ const links=entries.map(([key,name])=>b(key,name,'sectionlink',picked===key?'aria-current="page"':'')).join('')
+ const small=i?'':b('menu','Разделы '+down,'menuOpen','aria-expanded="'+m.menu+'"')
+ const sidebar=i?'':'<nav class="sidebar" aria-label="Сервер"><div class="sidegroup">'+links+'</div></nav>'
+ const top=i?'<nav class="tabs" aria-label="Сервер">'+links+'</nav>':m.menu?'<div class="smallnav"><nav aria-label="Сервер">'+links+'</nav></div>':''
+ const heading=sample?profile(sample[0],'owner')+'<span class="slash">/</span><h1>'+b('sample:'+s.project,sample[1])+'</h1>':'<h1>'+safe(who||({home:'Главная',activity:'Активность',assigned:'Мои задачи'})[p])+'</h1>'
+ const head='<div class="shell head"><div class="row between">'+brand+small+'</div><div class="inHead"><div class="identity">'+heading+'</div><div class="row tools">'+b('page:people','Пользователи')+profile('hvckfy')+'</div></div></div>'
+ const detail=(label,link='')=>'<div class="detailtitle"><h3>'+label+'</h3>'+link+'</div>'
+ let body=''
+ if(who){
+  const total=projects.filter(pr=>pr[0]===who).length
+  body=titleBar((who==='hvckfy'?'Мои репозитории':'Репозитории')+' <span class="mono muted">'+total+'</span>',b('page:home','Все доступные','mini'))+items(projectList(who))
+ }else if(sample){
+  const clone=(s.ssh?'git@forge.test:':'https://forge.test/')+sample[0]+'/'+sample[1]+'.git'
+  body=back('account:'+sample[0],'Репозитории '+sample[0])+titleBar(sample[5],'<span class="muted tiny">'+sample[3]+'</span>')+items(item(b('sampleRaw',paper+' README.md','mono'),'','<span class="age">'+sample[4]+'</span>'))+'<article class="prose">'+(s.raw?'<pre># '+sample[1]+br+br+sample[2]+'</pre>':'<h2>'+sample[1]+'</h2><p>'+sample[2]+'</p>')+'<h3>Клонировать</h3>'+bar([['protocol:0','SSH'],['protocol:1','HTTPS']],s.ssh?0:1)+address(clone,'Адрес репозитория')+'</article>'
+ }else if(p==='assigned'||p==='activity'){
+  body=back('page:home','На главную')+items(p==='assigned'?assignedList():projectFeed())
+ }else{
+  body='<div class="dirgrid"><div>'+detail('Репозитории',b('account:hvckfy','Только мои','mini'))+projectList('')+'<section class="subfeed">'+detail('Активность',b('page:activity','Все события','mini'))+projectFeed(2)+'</section></div><div class="extra">'+heat()+'<section>'+detail('Мои задачи',b('page:assigned','Все','mini'))+assignedList()+'</section></div></div>'
+ }
+ return '<div class="screen directory '+(i?'topview':'railview')+'">'+head+top+'<div class="work shell">'+sidebar+'<div class="contents">'+body+'</div></div></div>'
+}
+function render(i){
+ const s=states[i],m=misc[i],design=settings[i]
+ if(['home','account','sample','activity','assigned'].includes(s.page)){
+  slots[i].innerHTML=directory(i)
+  return
+ }
+ if(s.page==='join'){
+  slots[i].innerHTML='<div class="screen"><div class="members welcome">'+brand+linkView(s,m)+'</div></div>'
+  return
+ }
+ const side=s.page==='code'&&s.path&&m.pop!=='search'?b('page:code','← Все файлы','backtree')+treeView(s,true):nav(s,false)
+ const menu=i?nav(s,true):'<div class="smallnav">'+(m.menu?'<nav aria-label="Разделы проекта">'+flat.map(([k,a])=>b('page:'+k,a,'sectionlink')).join('')+'</nav>':'')+'</div>'
+ const body=s.page==='code'?codeView(s,m,i,design):other(s,m)
+ slots[i].innerHTML='<div class="screen '+(i?'topview':'railview')+'" style="--cell:'+design.row+'px">'+header(i)+menu+'<div class="work shell">'+(i?'':'<nav class="sidebar" aria-label="Проект">'+side+'</nav>')+'<div class="contents">'+body+'</div></div></div>'
+}
+function setHeights(){
+ const a=slots.findIndex(el=>!el.hidden&&el.clientWidth>0)
+ if(a<0)return
+ const el=slots[a],width=el.clientWidth
+ if(states[a].page!=='code'||states[a].path||misc[a].pop==='search'||states[a].open.length>0)return
+ const box=el.querySelector('.work')
+ if(!box)return
+ const h=box.offsetTop+box.offsetHeight+25
+ const estimate=width>704?50:60
+ const target=Math.ceil(h+(a?0:estimate))
+ if(target>400&&target<1800)host.style.setProperty('--height',target+'px')
+}
+function save(){
+ if(!window.openai?.setWidgetState)return
+ const pages=states.map(s=>({...s,owner:accounts.includes(s.owner)?s.owner:null,page:['link','join','invite'].includes(s.page)?'people':s.page}))
+ window.openai.setWidgetState({modelContent:{views:pages.map(s=>({page:s.page,owner:s.owner,branch:refs[s.ref],file:s.path}))},privateContent:{repoViews:pages,localId}}).catch(()=>{})
+}
+function restore(saved){
+ const views=saved?.privateContent?.repoViews
+ for(let i=0;i<2;i++){
+  const v=views?.[i]
+  if(v&&Number.isInteger(v.ref)&&trees[v.ref]&&[...flat.map(x=>x[0]),'people','commit','job','issue','pull','home','account','sample','activity','assigned'].includes(v.page)){
+   const t=trees[v.ref],s=start()
+   s.ref=v.ref;s.page=v.page
+   if(s.page==='account')s.owner=accounts.includes(v.owner)?v.owner:'hvckfy'
+   if(s.page==='sample')s.project=Number.isInteger(v.project)&&v.project>0&&projects[v.project]?v.project:1
+   if(typeof v.path==='string'&&Object.hasOwn(t,v.path)&&!t[v.path].dir)s.path=v.path
+   if(Array.isArray(v.open))s.open=v.open.filter(k=>typeof k==='string'&&t[k]?.dir)
+   if(Number.isInteger(v.commit)&&changes[v.commit])s.commit=v.commit
+   if(s.page==='pull'&&s.commit<6)s.page='pr'
+   if(Number.isInteger(v.task)&&tasks[v.task])s.task=v.task
+   for(const k of ['raw','ssh','tag','board'])s[k]=!!v[k]
+   if(Number.isInteger(v.line)&&v.line>0)s.line=v.line
+   states[i]=s
+  }
+  render(i)
+ }
+ setHeights()
+}
+function openFile(s,k){
+ s.page='code';s.path=k;s.raw=false;s.line=0
+ const parts=k.split('/')
+ for(let j=1;j<parts.length;j++){
+  const key=parts.slice(0,j).join('/')
+  if(!s.open.includes(key))s.open.push(key)
+ }
+}
+function switchRef(s,m,n){
+ s.ref=n;s.page='code';s.tag=n>=3;s.line=0
+ const t=trees[n]
+ if(s.path&&!t[s.path]){
+  m.notice='В '+refs[n]+' нет файла '+s.path+'. Открыт корневой каталог.'
+  s.path=''
+ }
+ s.open=s.open.filter(k=>t[k]?.dir)
+}
+function validName(m){
+ const name=m.username.trim()
+ if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{1,29}$/.test(name)){m.error='Введите от 2 до 30 символов. Подойдут латинские буквы и цифры, внутри имени допустимы дефис и подчёркивание.';return false}
+ const list=accounts.concat(newUsers.map(u=>u.name),invites.filter(v=>v.status==='Ожидает').map(v=>v.name))
+ if(list.some(x=>x.toLowerCase()===name.toLowerCase())){m.error='Имя уже занято. Выберите другое.';return false}
+ return true
+}
+async function copyText(button){
+ const wrap=button.closest('.addr'),inp=wrap.querySelector('input'),note=wrap.nextElementSibling
+ inp.select()
+ try{await navigator.clipboard.writeText(inp.value);note.textContent='Скопировано'}catch{note.textContent='Адрес выделен. Нажмите ⌘C или Ctrl+C.'}
+}
+const granted={alex:false}
+function run(i,action,button){
+ const s=states[i],m=misc[i],design=settings[i]
+ const [key,arg]=action.split(':'),n=Number(arg),before=m.pop
+ if(key==='copy'){copyText(button);return}
+ m.pop='';m.notice='';m.note='';m.error=''
+ if(key!=='menu')m.menu=false
+ if(key==='menu')m.menu=!m.menu
+ if(['root','account','sample'].includes(key)||key==='page'&&['home','activity','assigned'].includes(arg)){
+  const ssh=s.ssh
+  Object.assign(s,start(),{ssh})
+  delete s.owner;delete s.project
+  if(key==='account'){s.page='account';s.owner=arg}
+  if(key==='sample'){s.page='sample';s.project=n}
+ }
+ if(key==='sampleRaw')s.raw=!s.raw
+ if(key==='protocol')s.ssh=n===0
+ if(key==='page'){
+  s.page=arg;s.path='';s.line=0;s.tag=false
+  if(arg==='code')s.tag=s.ref>2
+ }
+ if(key==='pop'){
+  m.pop=before===arg?'':arg;m.query=''
+  if(arg==='branch')s.tag=s.ref>2
+ }
+ if(key==='tags'){s.tag=true;s.page='refs';s.path=''}
+ if(key==='group'){m.pop='branch';s.tag=!!n}
+ if(key==='listgroup')s.tag=!!n
+ if(key==='proto'){m.pop='clone';s.ssh=n===0}
+ if(key==='expand')s.open=s.open.includes(arg)?s.open.filter(k=>k!==arg):s.open.concat(arg)
+ if(key==='ref')switchRef(s,m,n)
+ if(key==='file')openFile(s,arg)
+ if(key==='rawfile'){openFile(s,'README.md');s.raw=true}
+ if(key==='raw')s.raw=!s.raw
+ if(key==='readme')design.readme=!design.readme
+ if(key==='line')s.line=s.line===n?0:n
+ if(key==='filehistory')s.page='history'
+ if(['job','commit','pull'].includes(key)){s.commit=n;s.page=key}
+ if(key==='openpr'){switchRef(s,m,n-5);openFile(s,n===6?'src/web/search.js':'docs/ssh.md')}
+ if(key==='issue'){s.board=s.page==='board';s.task=n;s.page='issue'}
+ if(key==='invite'){
+  if(s.page!=='invite'){m.access=access[0];m.duration=duration[0]}
+  s.page='invite';m.mode=arg;m.username=''
+  if(arg==='existing'&&m.access===access[2])m.access=access[0]
+ }
+ if(key==='generate'){
+  if(m.mode==='existing'){granted.alex=m.access;m.note='Пользователь alex приглашён в RattleForge. Ожидается подтверждение.';s.page='people'}
+  else if(m.mode!=='direct'||validName(m)){
+   m.selected=invites.push({status:'Ожидает',name:m.mode==='direct'?m.username.trim():'',access:m.access,duration:m.duration})-1
+   s.page='link'
+  }
+ }
+ if(key==='showlink'){m.selected=n;s.page='link'}
+ if(key==='join'){m.username='';s.page='join'}
+ if(key==='accept'&&invites[m.selected]?.status==='Ожидает'){
+  const inv=invites[m.selected]
+  if(inv.name||validName(m)){
+   inv.name=inv.name||m.username.trim();inv.status='Использована'
+   newUsers.push({name:inv.name,access:inv.access});s.page='link'
+  }
+ }
+ if(key==='cancel'){invites[n].status='Отозвана';m.selected=n;s.page='link'}
+ render(i)
+ if(['generate','accept','cancel'].includes(key))render(1-i)
+ const root=slots[i]
+ if(m.pop==='search')root.querySelector('input[type=search]')?.focus({preventScroll:true})
+ else if(m.error)root.querySelector('input[data-field=username]')?.focus({preventScroll:true})
+ else if(button&&['expand','line','proto','group','readme','listgroup','raw','menu'].includes(key)){
+  const same=Array.from(root.querySelectorAll('button[data-do]')).find(el=>el.dataset.do===action)
+  same?.focus({preventScroll:true})
+ }
+ save()
+}
+slots.forEach((root,i)=>{
+ root.addEventListener('click',e=>{
+  const btn=e.target.closest('button[data-do]')
+  if(btn&&root.contains(btn))run(i,btn.dataset.do,btn)
+  else if(misc[i].pop&&misc[i].pop!=='search'&&!e.target.closest('.panel'))run(i,'close')
+ })
+ root.addEventListener('input',e=>{
+  const m=misc[i],t=e.target
+  if(t.type==='search'){m.query=t.value;root.querySelector('.matches').innerHTML=searchResults(states[i],m)}
+  if(t.dataset.field==='username')m.username=t.value
+ })
+ root.addEventListener('change',e=>{
+  const k=e.target.dataset.field
+  if(k==='duration'||k==='access')misc[i][k]=e.target.value
+ })
+ root.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&misc[i].pop){e.preventDefault();run(i,'close')}
+  if(e.key==='Enter'&&e.target.type==='search'){const el=root.querySelector('.matches button');if(el){e.preventDefault();run(i,el.dataset.do)}}
+  if(e.key==='Enter'&&e.target.dataset.field==='username'){e.preventDefault();run(i,states[i].page==='join'?'accept':'generate')}
+ })
+ if(globalThis.Tweak){
+  const t=new Tweak({container:root,onChange:()=>{render(i);setHeights()}})
+  t.addSlider(settings[i],'row',{label:'Высота строки файла',min:31,max:45,step:2,unit:'px'})
+  t.addToggle(settings[i],'readme',{label:'Раскрыть README'})
+ }
+})
+restore(window.openai?.widgetState)
+document.getElementById('layout-select').addEventListener('change',event=>{
+ const selected=event.target.selectedIndex
+ slots.forEach((slot,index)=>{slot.hidden=index!==selected})
+ render(selected)
+ setHeights()
+})
+window.addEventListener('openai:set_globals',e=>{const g=e.detail?.globals;if(g&&'widgetState' in g&&g.widgetState?.privateContent?.localId!==localId)restore(g.widgetState)})
+if(globalThis.ResizeObserver){
+ let prev=0
+ const observer=new ResizeObserver(()=>{const w=host.clientWidth;if(w!==prev){prev=w;setHeights()}})
+ observer.observe(host)
+}
+})()
+</script>
+</body>
+</html>
