@@ -1,0 +1,25 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "forge_access",
+    deps = [
+        "@fang_api_auth//:fang_api_auth",
+        "@fang_password//:fang_password",
+        "@fang_sqlite//:fang_sqlite",
+        "@rattle//library/std",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "access_test",
+    crate = ":forge_access",
+    cc_deps = [],
+    axioms = [
+        "fang_password::ffi::fang_password_argon2id_atuin",
+        "fang_sqlite::ffi::*",
+        "fang_tls_openssl::ffi::*",
+    ],
+    foreign_stack = 524288,
+    fallback = False,
+)

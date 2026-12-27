@@ -1,0 +1,82 @@
+#![dialect(Rust)]
+
+use crate::Error;
+use fang_sqlite::{Connection, Value};
+
+// The application DB can have other modules' migrations. Only version this
+// module's tables here. Fang rejects PRAGMAs and multi-statement strings.
+pub(crate) fn migrate(db: &mut Connection) -> Result<(), Error> {
+    let mut tx = db.transaction()?;
+    tx.execute("CREATE TABLE IF NOT EXISTS rf_access_schema(version INTEGER PRIMARY KEY) STRICT", &[])?;
+    let versions = tx.query("SELECT version FROM rf_access_schema", &[])?;
+    if let Some(row) = versions.first() {
+        if versions.len() != 1 || !matches!(row.as_slice(), [Value::Integer(1)]) {
+            return Err(Error::Unavailable);
+        }
+        tx.commit()?;
+        return Ok(());
+    }
+
+    tx.execute("CREATE TABLE rf_users(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        password_hash BLOB NOT NULL CHECK(length(password_hash)=97),
+        admin INTEGER NOT NULL CHECK(admin IN (0,1))
+    ) STRICT", &[])?;
+    tx.execute("CREATE TABLE rf_sessions(
+        digest BLOB PRIMARY KEY CHECK(length(digest)=32),
+        user_id INTEGER NOT NULL REFERENCES rf_users(id) ON DELETE CASCADE,
+        expires INTEGER NOT NULL
+    ) STRICT", &[])?;
+    tx.execute("CREATE INDEX rf_sessions_expiry ON rf_sessions(expires)", &[])?;
+    tx.execute("CREATE TABLE rf_git_tokens(
+        user_id INTEGER PRIMARY KEY REFERENCES rf_users(id) ON DELETE CASCADE,
+        digest BLOB NOT NULL UNIQUE CHECK(length(digest)=32)
+    ) STRICT", &[])?;
+
+    // AUTOINCREMENT prevents the reuse of an old Git directory after deletion.
+    tx.execute("CREATE TABLE rf_repos(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_id INTEGER NOT NULL REFERENCES rf_users(id),
+        name TEXT NOT NULL,
+        private INTEGER NOT NULL CHECK(private IN (0,1)),
+        ready INTEGER NOT NULL DEFAULT 0 CHECK(ready IN (0,1)),
+        UNIQUE(owner_id,name)
+    ) STRICT", &[])?;
+    tx.execute("CREATE TABLE rf_members(
+        repo_id INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES rf_users(id) ON DELETE CASCADE,
+        can_write INTEGER NOT NULL CHECK(can_write IN (0,1)),
+        PRIMARY KEY(repo_id,user_id)
+    ) STRICT", &[])?;
+    tx.execute("CREATE TABLE rf_invites(
+        digest BLOB PRIMARY KEY CHECK(length(digest)=32),
+        issuer_id INTEGER NOT NULL REFERENCES rf_users(id) ON DELETE CASCADE,
+        expires INTEGER NOT NULL,
+        repo_id INTEGER REFERENCES rf_repos(id) ON DELETE CASCADE,
+        can_write INTEGER NOT NULL CHECK(can_write IN (0,1)),
+        CHECK(repo_id IS NOT NULL OR can_write=0)
+    ) STRICT", &[])?;
+    tx.execute("CREATE INDEX rf_invites_expiry ON rf_invites(expires)", &[])?;
+
+    // NULL repo_id denotes account creation. Recheck the issuer's current
+    // authority on redemption, even when the recipient passed a preflight.
+    tx.execute("CREATE VIEW rf_live_invites AS
+        SELECT i.digest,i.repo_id,i.can_write
+        FROM rf_invites i JOIN rf_users u ON u.id=i.issuer_id
+        LEFT JOIN rf_repos r ON r.id=i.repo_id
+        WHERE i.expires>unixepoch() AND
+            ((i.repo_id IS NULL AND u.admin=1) OR (r.ready=1 AND r.owner_id=u.id))", &[])?;
+    // Every consumer binds viewer_id. Server administration by itself grants
+    // no private repository visibility or Git write access.
+    tx.execute("CREATE VIEW rf_visible AS
+        SELECT v.id AS viewer_id,r.id,o.name AS owner,r.name,r.private,
+            (v.id=r.owner_id OR coalesce(m.can_write,0)=1) AS can_write
+        FROM rf_users v CROSS JOIN rf_repos r
+        JOIN rf_users o ON o.id=r.owner_id
+        LEFT JOIN rf_members m ON m.repo_id=r.id AND m.user_id=v.id
+        WHERE r.ready=1 AND (v.id=r.owner_id OR r.private=0 OR m.user_id IS NOT NULL)", &[])?;
+    tx.execute("INSERT INTO rf_access_schema(version) VALUES(1)", &[])?;
+    tx.commit()?;
+    Ok(())
+}

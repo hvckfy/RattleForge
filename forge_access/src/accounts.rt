@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+
+use crate::{Access, Error, User, bit, digest, issue, one, text, user_row};
+use fang_password::MAX_PASSWORD_BYTES;
+use fang_sqlite::{Transaction, Value};
+
+pub(crate) fn valid_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 39 { return false; }
+    for (i, b) in name.as_bytes().iter().enumerate() {
+        if b.is_ascii_lowercase() || b.is_ascii_digit() { continue; }
+        if i == 0 || (*b != b'_' && *b != b'-') { return false; }
+    }
+    true
+}
+
+fn valid_credentials(name: &str, password: &str) -> bool {
+    valid_name(name) && password.len() >= 12 && password.len() <= MAX_PASSWORD_BYTES
+}
+
+pub(crate) fn store_invite(
+    tx: &mut Transaction<'_>, tag: Value, issuer_id: i64, repo: Value, write: bool,
+) -> Result<(), Error> {
+    tx.execute("DELETE FROM rf_invites WHERE digest IN
+        (SELECT digest FROM rf_invites WHERE expires<=unixepoch() LIMIT 128)", &[])?;
+    tx.execute("INSERT INTO rf_invites(digest,issuer_id,expires,repo_id,can_write)
+        VALUES(?,?,unixepoch()+86400,?,?)", &[tag, Value::Integer(issuer_id), repo, bit(write)])?;
+    Ok(())
+}
+
+const ACCOUNT_INVITE: &str = "SELECT 1 FROM rf_live_invites WHERE digest=? AND repo_id IS NULL";
+const INSERT_USER: &str = "INSERT INTO rf_users(name,password_hash,admin) VALUES(?,?,?)";
+
+impl Access {
+    /// Local setup only. Serialize the empty-store check with the first insert.
+    pub fn bootstrap(&self, name: &str, password: &str) -> Result<(), Error> {
+        if !valid_credentials(name, password) { return Err(Error::Invalid); }
+        let hash = self.passwords.hash(password.as_bytes()).map_err(|_| Error::Unavailable)?;
+        self.transaction(|tx| {
+            if !tx.query("SELECT 1 FROM rf_users LIMIT 1", &[])?.is_empty() {
+                return Err(Error::Conflict);
+            }
+            tx.execute(INSERT_USER, &[text(name), Value::Blob(hash.as_bytes().to_vec()), bit(true)])?;
+            Ok(())
+        })
+    }
+
+    pub fn invite(&self, session: &str) -> Result<String, Error> {
+        self.as_user(session, |tx, user| {
+            if !user.admin { return Err(Error::Denied); }
+            let (wire, tag) = issue(&self.invites)?;
+            store_invite(tx, tag, user.id, Value::Null, false)?;
+            Ok(wire)
+        })
+    }
+
+    pub fn register(&self, invite: &str, name: &str, password: &str) -> Result<(), Error> {
+        if !valid_credentials(name, password) { return Err(Error::Invalid); }
+        let tag = digest(&self.invites, invite)?;
+        // Reject unissued links before spending a password slot. The second
+        // lookup under BEGIN IMMEDIATE decides which redemption wins.
+        one(&self.query(ACCOUNT_INVITE, &[tag.clone()])?)?;
+        let hash = self.passwords.hash(password.as_bytes()).map_err(|_| Error::Unavailable)?;
+        self.transaction(|tx| {
+            one(&tx.query(ACCOUNT_INVITE, &[tag.clone()])?)?;
+            tx.execute(INSERT_USER, &[text(name), Value::Blob(hash.as_bytes().to_vec()), bit(false)])?;
+            tx.execute("DELETE FROM rf_invites WHERE digest=?", &[tag])?;
+            Ok(())
+        })
+    }
+
+    pub fn login(&self, name: &str, password: &str) -> Result<String, Error> {
+        if !valid_credentials(name, password) { return Err(Error::Denied); }
+        let rows = self.query("SELECT id,password_hash FROM rf_users WHERE name=?", &[text(name)])?;
+        let (user_id, verifier) = match rows.first() {
+            Some(row) => match row.as_slice() {
+                [Value::Integer(id), Value::Blob(hash)] => (Some(*id), hash.as_slice()),
+                _ => return Err(Error::Unavailable),
+            },
+            None => (None, &self.missing_account.as_bytes()[..]),
+        };
+        let matches = self.passwords.verify(password.as_bytes(), verifier).map_err(|_| Error::Unavailable)?;
+        if !matches { return Err(Error::Denied); }
+        let id = user_id.ok_or(Error::Denied)?;
+        let (wire, tag) = issue(&self.sessions)?;
+        self.transaction(|tx| {
+            // A concurrent credential replacement must invalidate this login.
+            one(&tx.query("SELECT 1 FROM rf_users WHERE id=? AND name=? AND password_hash=?",
+                &[Value::Integer(id), text(name), Value::Blob(verifier.to_vec())])?)?;
+            tx.execute("DELETE FROM rf_sessions WHERE digest IN
+                (SELECT digest FROM rf_sessions WHERE expires<=unixepoch() LIMIT 128)", &[])?;
+            tx.execute("INSERT INTO rf_sessions(digest,user_id,expires) VALUES(?,?,unixepoch()+604800)",
+                &[tag, Value::Integer(id)])?;
+            Ok(wire)
+        })
+    }
+
+    pub fn logout(&self, session: &str) -> Result<(), Error> {
+        let tag = digest(&self.sessions, session)?;
+        let mut db = self.db.lock().map_err(|_| Error::Unavailable)?;
+        db.execute("DELETE FROM rf_sessions WHERE digest=?", &[tag])?;
+        Ok(())
+    }
+
+    pub fn users(&self, session: &str) -> Result<Vec<User>, Error> {
+        self.as_user(session, |tx, actor| {
+            if !actor.admin { return Err(Error::Denied); }
+            let mut users = Vec::new();
+            let mut after = 0i64;
+            loop {
+                let rows = tx.query("SELECT id,name,admin FROM rf_users WHERE id>? ORDER BY id LIMIT 256",
+                    &[Value::Integer(after)])?;
+                for row in &rows {
+                    let user = user_row(row)?;
+                    after = user.id;
+                    users.push(user);
+                }
+                if rows.len() < 256 { return Ok(users); }
+            }
+        })
+    }
+
+    pub fn issue_git_token(&self, session: &str) -> Result<String, Error> {
+        self.as_user(session, |tx, user| {
+            let (wire, tag) = issue(&self.git)?;
+            tx.execute("INSERT INTO rf_git_tokens(user_id,digest) VALUES(?,?)
+                ON CONFLICT(user_id) DO UPDATE SET digest=excluded.digest",
+                &[Value::Integer(user.id), tag])?;
+            Ok(wire)
+        })
+    }
+
+    pub fn revoke_git_token(&self, session: &str) -> Result<(), Error> {
+        self.as_user(session, |tx, user| {
+            tx.execute("DELETE FROM rf_git_tokens WHERE user_id=?", &[Value::Integer(user.id)])?;
+            Ok(())
+        })
+    }
+}

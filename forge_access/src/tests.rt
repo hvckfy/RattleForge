@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::thread;
+
+const PASSWORD: &str = "test-fixture";
+
+fn server() -> (Access, String) {
+    let access = Access::open(Connection::memory(0).unwrap(), &[1; 32], &[2; 32], &[3; 32]).unwrap();
+    access.bootstrap("admin", PASSWORD).unwrap();
+    let session = access.login("admin", PASSWORD).unwrap();
+    (access, session)
+}
+
+#[test]
+fn configuration_and_schema_fail_closed() {
+    assert!(matches!(Access::open(Connection::memory(0).unwrap(), &[1; 31], &[2; 32], &[3; 32]),
+        Err(Error::Invalid)));
+    assert!(matches!(Access::open(Connection::memory(0).unwrap(), &[1; 32], &[2; 32], &[1; 32]),
+        Err(Error::Invalid)));
+    let mut db = Connection::memory(0).unwrap();
+    schema::migrate(&mut db).unwrap();
+    schema::migrate(&mut db).unwrap();
+    db.execute("UPDATE rf_access_schema SET version=999", &[]).unwrap();
+    assert_eq!(schema::migrate(&mut db), Err(Error::Unavailable));
+}
+
+#[test]
+fn account_invites_are_independent_single_use_and_atomic() {
+    let (a, admin) = server();
+    assert_eq!(a.bootstrap("another", PASSWORD), Err(Error::Conflict));
+    assert!(matches!(a.login("admin", "wrong password"), Err(Error::Denied)));
+    assert!(matches!(a.login("unknown", "unassigned account"), Err(Error::Denied)));
+    assert!(a.user(&admin).unwrap().admin);
+    let link = a.invite(&admin).unwrap();
+    assert_eq!(a.user(&link), Err(Error::Denied));
+    assert_eq!(a.register(&admin, "sam", PASSWORD), Err(Error::Denied));
+    for bad in ["", "-sam", "_sam", "SAM", "a.b", "a/b", "a b", "a\0b"] {
+        assert_eq!(a.register(&link, bad, PASSWORD), Err(Error::Invalid));
+    }
+    assert_eq!(a.register(&link, &"s".repeat(40), PASSWORD), Err(Error::Invalid));
+    assert_eq!(a.register(&link, "sam", "short"), Err(Error::Invalid));
+    assert_eq!(a.register(&link, "sam", &"p".repeat(1025)), Err(Error::Invalid));
+    assert_eq!(a.register(&link, "admin", PASSWORD), Err(Error::Conflict));
+    let max_name = "s".repeat(39);
+    let max_pass = "p".repeat(1024);
+    a.register(&link, &max_name, &max_pass).unwrap();
+    assert_eq!(a.register(&link, "other", PASSWORD), Err(Error::Denied));
+    let session = a.login(&max_name, &max_pass).unwrap();
+    assert!(!a.user(&session).unwrap().admin);
+    assert!(matches!(a.invite(&session), Err(Error::Denied)));
+    assert_eq!(a.users(&session), Err(Error::Denied));
+    let once = a.invite(&admin).unwrap();
+    thread::scope(|scope| {
+        let first = scope.spawn(|| a.register(&once, "first", PASSWORD));
+        let other = a.register(&once, "second", PASSWORD);
+        let result = first.join().unwrap();
+        assert!(matches!((result, other), (Ok(()), Err(Error::Denied)) | (Err(Error::Denied), Ok(()))));
+    });
+    assert_eq!(a.users(&admin).unwrap().len(), 3);
+    a.logout(&session).unwrap();
+    assert_eq!(a.user(&session), Err(Error::Denied));
+    let expired = a.invite(&admin).unwrap();
+    let demoted = a.invite(&admin).unwrap();
+    {
+        let mut db = a.db.lock().unwrap();
+        db.execute("UPDATE rf_invites SET expires=unixepoch() WHERE digest=?", &[digest(&a.invites, &expired).unwrap()]).unwrap();
+        db.execute("UPDATE rf_sessions SET expires=unixepoch()", &[]).unwrap();
+    }
+    assert_eq!(a.register(&expired, "late", PASSWORD), Err(Error::Denied));
+    assert_eq!(a.user(&admin), Err(Error::Denied));
+    a.db.lock().unwrap().execute("UPDATE rf_users SET admin=0", &[]).unwrap();
+    assert_eq!(a.register(&demoted, "guest", PASSWORD), Err(Error::Denied));
+}
+
+#[test]
+fn reservations_visibility_membership_and_git_share_the_same_rules() {
+    let (a, admin) = server();
+    a.register(&a.invite(&admin).unwrap(), "dev-1", PASSWORD).unwrap();
+    let owner = a.login("dev-1", PASSWORD).unwrap();
+    let git = a.issue_git_token(&admin).unwrap();
+    let owner_git = a.issue_git_token(&owner).unwrap();
+    let name = "RattleForge";
+    for bad in ["", ".", "..", "repo..name", ".git", "repo.Git", "a/b", "a\\b", "a\0b", "-a", "a b"] {
+        assert_eq!(a.create_repo(&owner, bad, true), Err(Error::Invalid));
+    }
+    let reserved = a.create_repo(&owner, name, true).unwrap();
+    assert_eq!(a.create_repo(&owner, name, true).unwrap().id, reserved.id);
+    assert_eq!(a.create_repo(&owner, name, false), Err(Error::Conflict));
+    assert!(a.repos(&owner).unwrap().is_empty());
+    assert_eq!(a.repo(&owner, "dev-1", name), Err(Error::Denied));
+    assert_eq!(a.git_repo("dev-1", &owner_git, "dev-1", name), Err(Error::Denied));
+    assert!(matches!(a.invite_repo(&owner, "dev-1", name, true), Err(Error::Denied)));
+    assert_eq!(a.publish_repo(&admin, reserved.id), Err(Error::Denied));
+    a.publish_repo(&owner, reserved.id).unwrap();
+    assert_eq!(a.create_repo(&owner, name, true), Err(Error::Conflict));
+    assert_eq!(a.git_repo("dev-1", &owner_git, "dev-1", name).unwrap(), reserved);
+    assert_eq!(a.repo(&admin, "dev-1", name), Err(Error::Denied));
+    assert_eq!(a.git_repo("admin", &git, "dev-1", name), Err(Error::Denied));
+    assert!(a.repos(&admin).unwrap().is_empty());
+    let read = a.invite_repo(&owner, "dev-1", name, false).unwrap();
+    assert_eq!(a.register(&read, "guest", PASSWORD), Err(Error::Denied));
+    assert_eq!(a.join_repo(&owner, &read), Err(Error::Denied));
+    assert_eq!(a.join_repo(&admin, &a.invite(&admin).unwrap()), Err(Error::Denied));
+    let reader = a.join_repo(&admin, &read).unwrap();
+    assert!(!reader.write && reader.private);
+    assert_eq!(a.join_repo(&admin, &read), Err(Error::Denied));
+    assert_eq!(a.git_repo("admin", &git, "dev-1", name).unwrap(), reader);
+    assert_eq!(a.members(&admin, "dev-1", name), Err(Error::Denied));
+    let write = a.invite_repo(&owner, "dev-1", name, true).unwrap();
+    assert!(a.join_repo(&admin, &write).unwrap().write);
+    assert!(a.git_repo("admin", &git, "dev-1", name).unwrap().write);
+    assert!(matches!(a.invite_repo(&admin, "dev-1", name, true), Err(Error::Denied)));
+    assert_eq!(a.members(&owner, "dev-1", name).unwrap(),
+        vec![Member { name: String::from("admin"), write: true }]);
+    a.remove_member(&owner, "dev-1", name, "admin").unwrap();
+    assert_eq!(a.repo(&admin, "dev-1", name), Err(Error::Denied));
+    assert_eq!(a.git_repo("admin", &git, "dev-1", name), Err(Error::Denied));
+
+    let shared = a.create_repo(&owner, "Shared.v1", false).unwrap();
+    a.publish_repo(&owner, shared.id).unwrap();
+    assert_eq!(a.repos(""), Err(Error::Denied));
+    assert_eq!(a.repos(&admin).unwrap().len(), 1);
+    assert!(!a.repo(&admin, "dev-1", "Shared.v1").unwrap().write);
+    assert_eq!(a.user(&git), Err(Error::Denied));
+    assert_eq!(a.git_repo("admin", &admin, "dev-1", "Shared.v1"), Err(Error::Denied));
+    assert_eq!(a.git_repo("dev-1", &git, "dev-1", "Shared.v1"), Err(Error::Denied));
+    let fresh = a.issue_git_token(&admin).unwrap();
+    assert_eq!(a.git_repo("admin", &git, "dev-1", "Shared.v1"), Err(Error::Denied));
+    assert!(!a.git_repo("admin", &fresh, "dev-1", "Shared.v1").unwrap().write);
+    a.revoke_git_token(&admin).unwrap();
+    assert_eq!(a.git_repo("admin", &fresh, "dev-1", "Shared.v1"), Err(Error::Denied));
+    let stale = a.invite_repo(&owner, "dev-1", name, true).unwrap();
+    let new_owner = a.user(&admin).unwrap().id;
+    a.db.lock().unwrap().execute("UPDATE rf_repos SET owner_id=? WHERE id=?",
+        &[Value::Integer(new_owner), Value::Integer(reserved.id)]).unwrap();
+    assert_eq!(a.join_repo(&owner, &stale), Err(Error::Denied));
+}

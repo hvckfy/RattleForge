@@ -1,0 +1,151 @@
+#![dialect(Rust)]
+
+//! Closed-server accounts and repository access. Share one Access per server.
+//! SQLite owns the clock. Only keyed digests of bearer tokens enter the DB.
+//! The three list methods collect all rows in memory under BEGIN IMMEDIATE.
+//! Queries page to stay below Fang's row limit. Budget for the whole list
+//! when sizing a server and keep one Access shared across requests.
+mod accounts;
+mod projects;
+mod schema;
+#[cfg(test)]
+mod tests;
+
+use fang_api_auth::{ApiToken, TokenKey};
+use fang_password::{PasswordGate, PasswordHash, MEMORY_KIB};
+use fang_sqlite::{Connection, Transaction, Value};
+use std::sync::Mutex;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { Invalid, Denied, Conflict, Unavailable }
+
+impl From<fang_sqlite::Error> for Error {
+    fn from(error: fang_sqlite::Error) -> Self {
+        match error {
+            fang_sqlite::Error::Constraint => Error::Conflict,
+            _ => Error::Unavailable,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct User { pub id: i64, pub name: String, pub admin: bool }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repo {
+    pub id: i64,
+    pub owner: String,
+    pub name: String,
+    pub private: bool,
+    pub write: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member { pub name: String, pub write: bool }
+
+pub struct Access {
+    db: Mutex<Connection>,
+    passwords: PasswordGate,
+    missing_account: PasswordHash,
+    sessions: TokenKey,
+    invites: TokenKey,
+    git: TokenKey,
+}
+
+fn text(value: &str) -> Value { Value::Text(String::from(value)) }
+fn bit(value: bool) -> Value { Value::Integer(if value { 1 } else { 0 }) }
+
+fn flag(value: i64) -> Result<bool, Error> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::Unavailable),
+    }
+}
+
+fn one(rows: &[Vec<Value>]) -> Result<&[Value], Error> {
+    match rows {
+        [] => Err(Error::Denied),
+        [row] => Ok(row.as_slice()),
+        _ => Err(Error::Unavailable),
+    }
+}
+
+fn user_row(row: &[Value]) -> Result<User, Error> {
+    match row {
+        [Value::Integer(id), Value::Text(name), Value::Integer(admin)] =>
+            Ok(User { id: *id, name: name.clone(), admin: flag(*admin)? }),
+        _ => Err(Error::Unavailable),
+    }
+}
+
+fn token_digest(key: &TokenKey, token: &ApiToken) -> Result<Value, Error> {
+    let tag = key.digest(token).map_err(|_| Error::Unavailable)?;
+    Ok(Value::Blob(tag.as_bytes().to_vec()))
+}
+
+fn digest(key: &TokenKey, wire: &str) -> Result<Value, Error> {
+    let token = ApiToken::parse(wire.as_bytes()).map_err(|_| Error::Denied)?;
+    token_digest(key, &token)
+}
+
+fn issue(key: &TokenKey) -> Result<(String, Value), Error> {
+    let token = ApiToken::generate().map_err(|_| Error::Unavailable)?;
+    let wire = std::str::from_utf8(token.as_bytes()).map_err(|_| Error::Unavailable)?;
+    Ok((String::from(wire), token_digest(key, &token)?))
+}
+
+const SESSION_USER: &str = "SELECT u.id,u.name,u.admin FROM rf_sessions s
+    JOIN rf_users u ON u.id=s.user_id WHERE s.digest=? AND s.expires>unixepoch()";
+
+impl Access {
+    pub fn new(path: &str, session_key: &[u8], invite_key: &[u8], git_key: &[u8]) -> Result<Self, Error> {
+        let db = Connection::file(path, 1500)?;
+        Self::open(db, session_key, invite_key, git_key)
+    }
+
+    fn open(mut db: Connection, session_key: &[u8], invite_key: &[u8], git_key: &[u8]) -> Result<Self, Error> {
+        if session_key == invite_key || session_key == git_key || invite_key == git_key {
+            return Err(Error::Invalid);
+        }
+        let sessions = TokenKey::import(session_key).map_err(|_| Error::Invalid)?;
+        let invites = TokenKey::import(invite_key).map_err(|_| Error::Invalid)?;
+        let git = TokenKey::import(git_key).map_err(|_| Error::Invalid)?;
+        let passwords = PasswordGate::new(2, 2 * MEMORY_KIB).map_err(|_| Error::Unavailable)?;
+        // Check the provider at startup and do the same KDF work for missing
+        // account names. This verifier never authorizes a session.
+        let missing_account = passwords.hash(b"unassigned account").map_err(|_| Error::Unavailable)?;
+        schema::migrate(&mut db)?;
+        Ok(Self { db: Mutex::new(db), passwords, missing_account, sessions, invites, git })
+    }
+
+    fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Vec<Value>>, Error> {
+        let mut db = self.db.lock().map_err(|_| Error::Unavailable)?;
+        Ok(db.query(sql, args)?)
+    }
+
+    fn transaction<T, F: FnOnce(&mut Transaction<'_>) -> Result<T, Error>>(&self, operation: F) -> Result<T, Error> {
+        let mut db = self.db.lock().map_err(|_| Error::Unavailable)?;
+        let mut tx = db.transaction()?;
+        let result = operation(&mut tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    // Keep the session check and its dependent operation in the same DB
+    // snapshot, including when another process shares the database file.
+    fn as_user<T, F: FnOnce(&mut Transaction<'_>, User) -> Result<T, Error>>(
+        &self, session: &str, operation: F,
+    ) -> Result<T, Error> {
+        let tag = digest(&self.sessions, session)?;
+        self.transaction(|tx| {
+            let rows = tx.query(SESSION_USER, &[tag])?;
+            operation(tx, user_row(one(&rows)?)?)
+        })
+    }
+
+    pub fn user(&self, session: &str) -> Result<User, Error> {
+        let rows = self.query(SESSION_USER, &[digest(&self.sessions, session)?])?;
+        user_row(one(&rows)?)
+    }
+}

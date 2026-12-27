@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+
+use crate::{Access, Error, Member, Repo, User, bit, digest, flag, issue, one, text};
+use crate::accounts::{store_invite, valid_name};
+use fang_sqlite::{Transaction, Value};
+
+fn valid_repo(name: &str) -> bool {
+    if name.is_empty() || name.len() > 60 || !name.as_bytes()[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    for b in name.as_bytes() {
+        if !b.is_ascii_alphanumeric() && !b"._-".contains(b) { return false; }
+    }
+    !name.contains("..") && !name.to_ascii_lowercase().ends_with(".git")
+}
+
+fn repo_row(row: &[Value]) -> Result<Repo, Error> {
+    match row {
+        [Value::Integer(id), Value::Text(owner), Value::Text(name),
+         Value::Integer(private), Value::Integer(write)] => Ok(Repo {
+            id: *id, owner: owner.clone(), name: name.clone(),
+            private: flag(*private)?, write: flag(*write)?,
+        }),
+        _ => Err(Error::Unavailable),
+    }
+}
+
+fn owned(tx: &mut Transaction<'_>, actor: &User, owner: &str, name: &str) -> Result<i64, Error> {
+    if actor.name != owner || !valid_repo(name) { return Err(Error::Denied); }
+    let rows = tx.query("SELECT id FROM rf_repos WHERE owner_id=? AND name=? AND ready=1",
+        &[Value::Integer(actor.id), text(name)])?;
+    match one(&rows)? {
+        [Value::Integer(id)] => Ok(*id),
+        _ => Err(Error::Unavailable),
+    }
+}
+
+impl Access {
+    /// Reserve an ID for external bare-repository initialization. A retry of
+    /// exactly the same unfinished operation must get the same disk path.
+    pub fn create_repo(&self, session: &str, name: &str, private: bool) -> Result<Repo, Error> {
+        if !valid_repo(name) { return Err(Error::Invalid); }
+        self.as_user(session, |tx, user| {
+            tx.execute("INSERT INTO rf_repos(owner_id,name,private) VALUES(?,?,?)
+                ON CONFLICT(owner_id,name) DO NOTHING", &[Value::Integer(user.id), text(name), bit(private)])?;
+            let rows = tx.query("SELECT id FROM rf_repos WHERE owner_id=? AND name=? AND private=? AND ready=0",
+                &[Value::Integer(user.id), text(name), bit(private)])?;
+            if rows.is_empty() { return Err(Error::Conflict); }
+            match one(&rows)? {
+                [Value::Integer(id)] => Ok(Repo {
+                    id: *id, owner: user.name, name: String::from(name), private, write: true,
+                }),
+                _ => Err(Error::Unavailable),
+            }
+        })
+    }
+
+    /// Only call after successful Git initialization. No other operation
+    /// publishes a reservation, including repeated create_repo calls.
+    pub fn publish_repo(&self, session: &str, id: i64) -> Result<(), Error> {
+        self.as_user(session, |tx, user| {
+            tx.execute("UPDATE rf_repos SET ready=1 WHERE id=? AND owner_id=? AND ready=0",
+                &[Value::Integer(id), Value::Integer(user.id)])?;
+            let rows = tx.query("SELECT changes()", &[])?;
+            if !matches!(one(&rows)?, [Value::Integer(1)]) { return Err(Error::Denied); }
+            Ok(())
+        })
+    }
+
+    pub fn repos(&self, session: &str) -> Result<Vec<Repo>, Error> {
+        self.as_user(session, |tx, user| {
+            let mut repos = Vec::new();
+            let mut after = 0i64;
+            loop {
+                let rows = tx.query("SELECT id,owner,name,private,can_write FROM rf_visible
+                    WHERE viewer_id=? AND id>? ORDER BY id LIMIT 256",
+                    &[Value::Integer(user.id), Value::Integer(after)])?;
+                for row in &rows {
+                    let repo = repo_row(row)?;
+                    after = repo.id;
+                    repos.push(repo);
+                }
+                if rows.len() < 256 { return Ok(repos); }
+            }
+        })
+    }
+
+    pub fn repo(&self, session: &str, owner: &str, name: &str) -> Result<Repo, Error> {
+        if !valid_name(owner) || !valid_repo(name) { return Err(Error::Denied); }
+        self.as_user(session, |tx, user| {
+            let rows = tx.query("SELECT id,owner,name,private,can_write FROM rf_visible
+                WHERE viewer_id=? AND owner=? AND name=?", &[Value::Integer(user.id), text(owner), text(name)])?;
+            repo_row(one(&rows)?)
+        })
+    }
+
+    pub fn git_repo(&self, login: &str, token: &str, owner: &str, name: &str) -> Result<Repo, Error> {
+        if !valid_name(login) || !valid_name(owner) || !valid_repo(name) { return Err(Error::Denied); }
+        let rows = self.query("SELECT v.id,v.owner,v.name,v.private,v.can_write
+            FROM rf_visible v JOIN rf_git_tokens t ON t.user_id=v.viewer_id
+            JOIN rf_users u ON u.id=t.user_id
+            WHERE u.name=? AND t.digest=? AND v.owner=? AND v.name=?",
+            &[text(login), digest(&self.git, token)?, text(owner), text(name)])?;
+        repo_row(one(&rows)?)
+    }
+
+    pub fn invite_repo(&self, session: &str, owner: &str, name: &str, write: bool) -> Result<String, Error> {
+        self.as_user(session, |tx, user| {
+            let id = owned(tx, &user, owner, name)?;
+            let (wire, tag) = issue(&self.invites)?;
+            store_invite(tx, tag, user.id, Value::Integer(id), write)?;
+            Ok(wire)
+        })
+    }
+
+    pub fn join_repo(&self, session: &str, invitation: &str) -> Result<Repo, Error> {
+        let tag = digest(&self.invites, invitation)?;
+        self.as_user(session, |tx, user| {
+            let rows = tx.query("SELECT i.repo_id,i.can_write FROM rf_live_invites i
+                JOIN rf_repos r ON r.id=i.repo_id WHERE i.digest=? AND r.owner_id<>?",
+                &[tag.clone(), Value::Integer(user.id)])?;
+            let (repo_id, write) = match one(&rows)? {
+                [Value::Integer(id), Value::Integer(allowed)] => (*id, flag(*allowed)?),
+                _ => return Err(Error::Unavailable),
+            };
+            // A new invitation may upgrade a reader. A read link must never
+            // accidentally downgrade an existing writer.
+            tx.execute("INSERT INTO rf_members(repo_id,user_id,can_write) VALUES(?,?,?)
+                ON CONFLICT(repo_id,user_id) DO UPDATE SET can_write=max(can_write,excluded.can_write)",
+                &[Value::Integer(repo_id), Value::Integer(user.id), bit(write)])?;
+            tx.execute("DELETE FROM rf_invites WHERE digest=?", &[tag])?;
+            let visible = tx.query("SELECT id,owner,name,private,can_write FROM rf_visible WHERE viewer_id=? AND id=?",
+                &[Value::Integer(user.id), Value::Integer(repo_id)])?;
+            repo_row(one(&visible)?)
+        })
+    }
+
+    /// Explicit memberships only. The owner is implicit and cannot be removed.
+    pub fn members(&self, session: &str, owner: &str, name: &str) -> Result<Vec<Member>, Error> {
+        self.as_user(session, |tx, user| {
+            let id = owned(tx, &user, owner, name)?;
+            let mut members = Vec::new();
+            let mut after = 0i64;
+            loop {
+                let rows = tx.query("SELECT m.user_id,u.name,m.can_write FROM rf_members m
+                    JOIN rf_users u ON u.id=m.user_id WHERE m.repo_id=? AND m.user_id>?
+                    ORDER BY m.user_id LIMIT 256", &[Value::Integer(id), Value::Integer(after)])?;
+                for row in &rows {
+                    match row.as_slice() {
+                        [Value::Integer(uid), Value::Text(login), Value::Integer(write)] => {
+                            after = *uid;
+                            members.push(Member { name: login.clone(), write: flag(*write)? });
+                        },
+                        _ => return Err(Error::Unavailable),
+                    }
+                }
+                if rows.len() < 256 { return Ok(members); }
+            }
+        })
+    }
+
+    pub fn remove_member(&self, session: &str, owner: &str, name: &str, member: &str) -> Result<(), Error> {
+        if !valid_name(member) || member == owner { return Err(Error::Invalid); }
+        self.as_user(session, |tx, user| {
+            let id = owned(tx, &user, owner, name)?;
+            tx.execute("DELETE FROM rf_members WHERE repo_id=? AND user_id=(SELECT id FROM rf_users WHERE name=?)",
+                &[Value::Integer(id), text(member)])?;
+            Ok(())
+        })
+    }
+}
