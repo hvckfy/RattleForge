@@ -1,0 +1,62 @@
+#![dialect(Rust)]
+
+//! Disposable loopback fixture for test_http.py. The parent supplies a new
+//! private temporary directory and owns both ends of the control pipes.
+
+use fang::{App, ConcurrentConfig, ServerConfig};
+use forge_access::Access;
+use std::io::{self, Read, Write};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::thread;
+use std::time::Duration;
+
+const PASSWORD: &str = "local-probe-only";
+
+fn main() -> io::Result<()> {
+    let root = std::env::args().nth(1).unwrap();
+    let repos = format!("{}/repos", root);
+    std::fs::create_dir(&repos)?;
+    let db = format!("{}/db", root);
+    let access = Arc::new(Access::new(&db, &[1; 32], &[2; 32], &[3; 32]).unwrap());
+    access.bootstrap("owner", PASSWORD).unwrap();
+    let owner = access.login("owner", PASSWORD).unwrap();
+    access.register(&access.invite(&owner).unwrap(), "reader", PASSWORD).unwrap();
+    let reader = access.login("reader", PASSWORD).unwrap();
+    let repo = access.create_repo(&owner, "demo", true).unwrap();
+    forge_git::init_bare(&forge_git::repo_path(&repos, repo.id).unwrap(), "main").unwrap();
+    access.publish_repo(&owner, repo.id).unwrap();
+    let invitation = access.invite_repo(&owner, "owner", "demo", false).unwrap();
+    access.join_repo(&reader, &invitation).unwrap();
+    let writer_token = access.issue_git_token(&owner).unwrap();
+    let reader_token = access.issue_git_token(&reader).unwrap();
+
+    let mut app = App::new();
+    app.configure(ServerConfig {
+        response_body_limit: forge_git_http::MAX_RESPONSE_BYTES,
+        ..ServerConfig::default()
+    });
+    forge_git_http::mount(&mut app, access.clone(), &repos)?;
+    let listener = app.bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            // Only temporary test credentials travel on this private pipe.
+            println!("{} {} {}", port, writer_token, reader_token);
+            io::stdout().flush().unwrap();
+            let mut action = [0u8; 1];
+            while let Ok(1) = io::stdin().read(&mut action) {
+                if action[0] != b'r' { break; }
+                access.revoke_git_token(&reader).unwrap();
+                println!("revoked");
+                io::stdout().flush().unwrap();
+            }
+            stop.store(true, Ordering::Release);
+        });
+        let result = listener.run_concurrent(&stop, ConcurrentConfig {
+            workers: 4, queue_capacity: 8, drain_timeout: Duration::from_secs(2),
+        });
+        control.join().unwrap();
+        result
+    })
+}

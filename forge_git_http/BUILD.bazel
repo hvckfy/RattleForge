@@ -1,0 +1,43 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "forge_git_http",
+    deps = [
+        "//forge_access:forge_access",
+        "//forge_git:forge_git",
+        "@fang//:fang",
+        "@fang_tls_openssl//:fang_tls_openssl",
+        "@rattle//library/std",
+        "@rattle_process//:rattle_process",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "http_test",
+    crate = ":forge_git_http",
+    cc_deps = [],
+    axioms = [
+        "fang_password::ffi::fang_password_argon2id_atuin",
+        "fang_sqlite::ffi::*",
+        "fang_tls_openssl::ffi::*",
+        "rattle_process::ffi::*",
+    ],
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+rattle_binary(
+    name = "http_probe",
+    root = "tests/probe.rt",
+    srcs = ["tests/probe.rt"],
+    deps = [
+        ":forge_git_http",
+        "//forge_access:forge_access",
+        "//forge_git:forge_git",
+        "@fang//:fang",
+        "@rattle//library/std",
+    ],
+    cc_deps = [],
+    proved = False,
+)

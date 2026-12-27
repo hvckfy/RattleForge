@@ -1,0 +1,94 @@
+use crate::{Endpoint, Grant, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, cgi};
+use fang::{Request, Status};
+use rattle_process::{Buffer, Child, Command, Group, Keep, Progress, Stdio, signal, status};
+use std::time::{Duration, Instant};
+
+const CAPTURE: usize = MAX_RESPONSE_BYTES + cgi::MAX_HEADERS;
+
+fn cancel(child: &mut Child) {
+    drop(child.take_stdin());
+    if child.signal_group(signal::SIGKILL).is_err() {
+        let _ = child.signal(signal::SIGKILL);
+    }
+    drop(child.take_stdout());
+    drop(child.take_stderr());
+    let _ = child.wait();
+}
+
+fn capture(req: &Request, cmd: &Command, input: &[u8]) -> Result<Vec<u8>, Status> {
+    if req.interruption().is_some() { return Err(Status::ServiceUnavailable); }
+    let now = Instant::try_now().map_err(|_| Status::ServiceUnavailable)?;
+    let end = now.checked_add(Duration::from_secs(30)).ok_or(Status::ServiceUnavailable)?;
+    let mut child = cmd.spawn().map_err(|_| Status::ServiceUnavailable)?;
+    let mut out = Buffer::new(Keep::Head(CAPTURE));
+    let mut err = Buffer::new(Keep::Nothing);
+    let mut remaining = input;
+    loop {
+        let now = match Instant::try_now() {
+            Ok(value) if value < end && req.interruption().is_none() => value,
+            _ => {
+                cancel(&mut child);
+                return Err(Status::ServiceUnavailable);
+            }
+        };
+        // Resume with the exact unsent suffix after each cancellation check.
+        // The overall deadline never moves.
+        let next = now.checked_add(Duration::from_millis(250)).unwrap_or(end);
+        let deadline = if next < end { next } else { end };
+        match child.communicate_with_input(&mut remaining, &mut out, &mut err, Some(deadline)) {
+            Ok(Progress::TimedOut) if out.total() <= CAPTURE as u64 => continue,
+            Ok(Progress::Exited(code)) => {
+                if !status::success(code) || out.total() != out.bytes().len() as u64 {
+                    return Err(Status::BadGateway);
+                }
+                return Ok(out.into_bytes());
+            }
+            _ => {
+                cancel(&mut child);
+                return Err(Status::BadGateway);
+            }
+        }
+    }
+}
+
+pub(crate) fn execute(req: &Request, root: &str, grant: &Grant, endpoint: Endpoint,
+    protocol: Option<&[u8]>, body: &[u8]) -> Result<Vec<u8>, Status> {
+    let repo = forge_git::repo_path(root, grant.id).map_err(|_| Status::ServiceUnavailable)?;
+    forge_git::check_repo_path(&repo).map_err(|_| Status::ServiceUnavailable)?;
+    // The path below root comes only from the authorized numeric ID.
+    let mut path = String::from(&repo.as_str()[root.len()..]);
+    path.push_str(endpoint.suffix());
+    let method: &[u8] = if endpoint.discovery() { b"GET" } else { b"POST" };
+    let mut cmd = Command::new(b"git");
+    cmd.cwd(b"/")
+        .env(b"PATH", b"/usr/bin:/bin")
+        .env(b"LC_ALL", b"C")
+        .env(b"GIT_CONFIG_GLOBAL", b"/dev/null")
+        .env(b"GIT_CONFIG_NOSYSTEM", b"1")
+        .env(b"GIT_TERMINAL_PROMPT", b"0")
+        .env(b"GIT_NO_REPLACE_OBJECTS", b"1")
+        .env(b"GIT_HTTP_EXPORT_ALL", b"1")
+        .env(b"GIT_HTTP_MAX_REQUEST_BUFFER", MAX_REQUEST_BYTES.to_string().as_bytes())
+        .env(b"GIT_PROJECT_ROOT", root.as_bytes())
+        .env(b"PATH_INFO", path.as_bytes())
+        .env(b"REQUEST_METHOD", method)
+        .env(b"QUERY_STRING", endpoint.query())
+        .env(b"REMOTE_USER", grant.user.as_bytes())
+        .env(b"CONTENT_LENGTH", body.len().to_string().as_bytes());
+    if !endpoint.discovery() { cmd.env(b"CONTENT_TYPE", endpoint.request_type()); }
+    if let Some(value) = protocol { cmd.env(b"HTTP_GIT_PROTOCOL", value); }
+    let receive: &[u8] = if endpoint.writes() { b"http.receivepack=true" } else { b"http.receivepack=false" };
+    cmd.arg(b"-c").arg(b"core.hooksPath=/dev/null")
+        .arg(b"-c").arg(b"http.getanyfile=false")
+        .arg(b"-c").arg(receive)
+        .arg(b"-c").arg(b"receive.fsckObjects=true")
+        .arg(b"-c").arg(b"receive.autoGC=false")
+        .arg(b"-c").arg(b"receive.maxInputSize=8388608")
+        .arg(b"http-backend")
+        .stdin(Stdio::Pipe)
+        .stdout(Stdio::Pipe)
+        .stderr(Stdio::Pipe)
+        .group(Group::NewGroup);
+    let output = capture(req, &cmd, body)?;
+    cgi::parse(&output, endpoint.response_type())
+}
