@@ -19,6 +19,8 @@ pub fn create(v: &Viewer, req: &Request, post: bool) -> Reply {
 <h1>Создать репозиторий</h1><form class="stack" method="post" action="/new">
 <label>Владелец<input value="{}" readonly></label>
 <label>Название<input name="name" maxlength="60" placeholder="RattleForge" required autofocus></label>
+<label>Основная ветка<input name="initial" value="main" maxlength="200" required></label>
+<small>При переезде из Forgejo укажите имя основной ветки исходного проекта.</small>
 <label>Доступ<select name="visibility"><option value="private">Закрытый · только по приглашению</option>
 <option value="internal">Внутренний · виден всем после входа</option></select></label>
 <button class="primary">Создать</button></form>"#, h(&v.user.name)));
@@ -27,10 +29,16 @@ pub fn create(v: &Viewer, req: &Request, post: bool) -> Reply {
     let private = match value(&form, "visibility")?.as_str() {
         "private" => true, "internal" => false, _ => return Err(Error::BadRequest),
     };
+    let initial = optional(&form, "initial")?;
+    let initial = if initial.is_empty() { "main" } else { initial.as_str() };
+    if initial.len() > 200 || !git::valid_branch(initial) ||
+        !initial.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) {
+        return Err(Error::UnprocessableContent);
+    }
     let _guard = v.state.creation.lock().map_err(|_| Error::ServiceUnavailable)?;
     let repo = v.state.access.create_repo(v.token, &value(&form, "name")?, private).map_err(access)?;
     let path = git::repo_path(&v.state.root, repo.id).map_err(failure)?;
-    git::init_bare(&path, "main").map_err(failure)?;
+    git::init_bare(&path, initial).map_err(failure)?;
     v.state.access.publish_repo(v.token, repo.id).map_err(access)?;
     go(&base(&repo))
 }
@@ -155,16 +163,24 @@ pub fn browse(v: &Viewer, repo: &Repo, req: &Request, route: &str) -> Reply {
         h(v.state.origin[8..].split(':').next().ok_or(Error::Internal)?), &root[1..]);
 
     let branches = git::branches(&store).map_err(failure)?;
+    let default = git::default_branch(&store).map_err(failure)?;
     if branches.is_empty() {
         body.push_str("<h2>Пока нет веток</h2>");
         if repo.write {
-            body.push_str(&format!("<p>Отправьте первый коммит из локального проекта.</p><pre>git remote add origin {}{}.git\ngit push -u origin HEAD:main</pre>",
-                h(&v.state.origin), root));
+            let remote = format!("{}{}.git", h(&v.state.origin), root);
+            body.push_str(&format!("<p>Отправьте первый коммит из локального проекта.</p><pre>git remote add origin {}\ngit push -u origin HEAD:{}</pre>",
+                remote, h(&default)));
+            body.push_str(&format!(r#"<h2>Переезд из Forgejo</h2>
+<p>В пустой папке склонируйте исходный проект. Замените адрес в первой строке на свой.
+Перенесутся ветки, теги и история Git. Задачи и учётные записи останутся на прежнем сервере.</p>
+<pre>git clone --bare https://forgejo.example/owner/project.git import.git
+git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'</pre>
+<p>Для пакетов крупнее 8 МиБ замените адрес назначения на SSH из меню «Клонировать».</p>"#, remote));
         }
         return page(v, Some(repo), title, &body);
     }
     let current = if requested.is_empty() {
-        branches.iter().find(|b| b.name == "main").unwrap_or(&branches[0])
+        branches.iter().find(|b| b.name == default).unwrap_or(&branches[0])
     } else {
         branches.iter().find(|b| b.name == requested).ok_or(Error::NotFound)?
     };

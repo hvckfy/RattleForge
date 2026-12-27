@@ -127,6 +127,16 @@ fn repository(repo: &str) -> Result<Command, Error> {
     Ok(cmd)
 }
 
+/// Read even the unborn branch. This is the branch cloned by default.
+pub fn default_branch(repo: &str) -> Result<String, Error> {
+    let mut cmd = repository(repo)?;
+    cmd.arg(b"symbolic-ref").arg(b"HEAD");
+    let raw = run(&cmd, 2048)?;
+    let name = parse::line(&raw)?.strip_prefix("refs/heads/").ok_or(Error::InvalidData)?;
+    if !valid_branch(name) { return Err(Error::InvalidData); }
+    Ok(name.to_string())
+}
+
 pub fn branches(repo: &str) -> Result<Vec<Branch>, Error> {
     let mut cmd = repository(repo)?;
     let mut count = String::from("--count=");
