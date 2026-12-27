@@ -3,6 +3,7 @@ use std::fs;
 
 pub(crate) fn oid(value: &[u8]) -> bool {
     (value.len() == 40 || value.len() == 64) && value.iter().all(|b| b.is_ascii_hexdigit())
+        && value.iter().any(|b| *b != b'0')
 }
 
 // Use branch names literally under refs/heads/. Reject Git's revision

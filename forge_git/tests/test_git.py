@@ -35,6 +35,61 @@ def probe(*args):
     subprocess.run([PROBE, *args], check=True, timeout=60, env=env)
 
 
+def pull_fixture(base, algorithm):
+    root = base / algorithm
+    root.mkdir()
+    repo = root / "7.git"
+    git(root, "init", "--bare", "--template=", "--initial-branch=main",
+        f"--object-format={algorithm}", repo)
+
+    def commit(branch, contents, parent=None):
+        blob = git(repo, "hash-object", "-w", "--stdin", data=contents)
+        tree = git(repo, "mktree", "-z", data=f"100644 blob {blob}\tfile\0".encode())
+        ancestry = ["-p", parent] if parent else []
+        oid = git(repo, "commit-tree", tree, "-m", branch, *ancestry)
+        git(repo, "update-ref", "refs/heads/" + branch, oid)
+        return oid
+
+    first = commit("main", b"one\n")
+    head = commit("feature/saved", b"two\n", first)
+    commit("next", b"three\n", head)
+    commit("other", b"other\n", first)
+    commit("empty", b"one\n", first)
+    commit("large", b"x" * (1 << 20), first)
+    probe("pull", root)
+    assert git(repo, "rev-parse", "refs/heads/main") == head
+    assert git(repo, "rev-parse", "refs/heads/feature/saved") == head
+
+
+def activity_fixture(base):
+    root = base / "activity"
+    root.mkdir()
+    repo = root / "7.git"
+    probe("init", root)
+    email = "dev+work@example.invalid"
+    today = 20000 * 86400
+
+    def record(ref, i, timestamp, address=email):
+        message = str(i)
+        return (f"commit {ref}\n"
+                f"author Developer <{address}> {timestamp} -0800\n"
+                f"committer Other <other@example.invalid> {1000000000 + i} +0000\n"
+                f"data {len(message)}\n{message}\n\n")
+
+    first = today - 83 * 86400
+    data = "".join(record("refs/heads/main", i, timestamp)
+                   for i, timestamp in enumerate([first - 1, first, today - 1, today, today + 86400]))
+    data += record("refs/heads/main", 5, today, email.upper())
+    data += record("refs/heads/other", 6, today + 86399)
+    data += record("refs/tags/archive", 7, today)
+    git(repo, "fast-import", "--quiet", data=data.encode())
+    git(repo, "update-ref", "refs/heads/shared", "refs/heads/main")
+    probe("activity", root)
+    data = "".join(record("refs/heads/long", i, today) for i in range(10001))
+    git(repo, "fast-import", "--quiet", data=data.encode())
+    probe("too-many-commits", root)
+
+
 def fixture(base):
     root = base / "storage with spaces"
     root.mkdir()
@@ -91,5 +146,9 @@ def fixture(base):
 if __name__ == "__main__":
     probe()
     with tempfile.TemporaryDirectory() as directory:
-        fixture(Path(directory).resolve())
+        base = Path(directory).resolve()
+        fixture(base)
+        activity_fixture(base)
+        pull_fixture(base, "sha1")
+        pull_fixture(base, "sha256")
     print("System Git integration checks passed")

@@ -4,10 +4,14 @@
 //! Resolve a branch once per view and reuse that commit ID for all reads.
 //! The caller supplies an authorized repository under a service-owned root.
 
+mod activity;
 mod parse;
 mod process;
+mod pull;
 mod validate;
 
+pub use self::activity::{ACTIVITY_DAYS, MAX_ACTIVITY_COMMITS, activity};
+pub use self::pull::{diff, is_ancestor, merge};
 use self::process::{git, run};
 use rattle_process::Command;
 use std::fs::{self, DirBuilder};
@@ -23,6 +27,9 @@ const MAX_LIST_BYTES: usize = 1_048_576;
 /// No repository path, Git diagnostics or request data escape in errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { InvalidInput, Limit, Spawn, Io, Timeout, Git, InvalidData }
+
+pub fn valid_branch(value: &str) -> bool { validate::branch(value.as_bytes()) }
+pub fn valid_oid(value: &str) -> bool { validate::oid(value.as_bytes()) }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Branch {

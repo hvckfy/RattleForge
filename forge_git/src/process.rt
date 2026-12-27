@@ -2,7 +2,7 @@
 //! process group. Never publish Git's stderr, which can include server paths.
 
 use crate::Error;
-use rattle_process::{Buffer, Child, Command, Group, Keep, Progress, Stdio, signal, status};
+use rattle_process::{Buffer, Child, Command, ExitStatus, Group, Keep, Progress, Stdio, signal, status};
 use std::time::{Duration, Instant};
 
 pub(crate) fn git() -> Command {
@@ -24,6 +24,7 @@ pub(crate) fn git() -> Command {
 }
 
 fn cancel(child: &mut Child) {
+    drop(child.take_stdin());
     if child.signal_group(signal::SIGKILL).is_err() {
         let _ = child.signal(signal::SIGKILL);
     }
@@ -32,17 +33,17 @@ fn cancel(child: &mut Child) {
     let _ = child.wait();
 }
 
-pub(crate) fn run(cmd: &Command, limit: usize) -> Result<Vec<u8>, Error> {
+fn capture(cmd: &Command, input: &[u8], limit: usize) -> Result<(ExitStatus, Vec<u8>), Error> {
     let now = Instant::try_now().map_err(|_| Error::Io)?;
     let deadline = now.checked_add(Duration::from_secs(10)).ok_or(Error::Io)?;
     let mut child = cmd.spawn().map_err(|_| Error::Spawn)?;
     let mut out = Buffer::new(Keep::Head(limit));
     let mut err = Buffer::new(Keep::Nothing);
-    match child.communicate(&mut out, &mut err, Some(deadline)) {
+    let mut remaining = input;
+    match child.communicate_with_input(&mut remaining, &mut out, &mut err, Some(deadline)) {
         Ok(Progress::Exited(code)) => {
-            if !status::success(code) { return Err(Error::Git); }
             if out.total() != out.bytes().len() as u64 { return Err(Error::Limit); }
-            Ok(out.into_bytes())
+            Ok((code, out.into_bytes()))
         }
         Ok(Progress::TimedOut) => {
             cancel(&mut child);
@@ -52,5 +53,24 @@ pub(crate) fn run(cmd: &Command, limit: usize) -> Result<Vec<u8>, Error> {
             cancel(&mut child);
             Err(Error::Io)
         }
+    }
+}
+
+pub(crate) fn run(cmd: &Command, limit: usize) -> Result<Vec<u8>, Error> {
+    run_input(cmd, b"", limit)
+}
+
+pub(crate) fn run_input(cmd: &Command, input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let (code, out) = capture(cmd, input, limit)?;
+    if !status::success(code) { return Err(Error::Git); }
+    Ok(out)
+}
+
+// For Git predicates only. Exit 1 is false. Other failures are errors.
+pub(crate) fn predicate(cmd: &Command) -> Result<bool, Error> {
+    match capture(cmd, b"", 0)?.0 {
+        ExitStatus::Exited(0) => Ok(true),
+        ExitStatus::Exited(1) => Ok(false),
+        _ => Err(Error::Git),
     }
 }

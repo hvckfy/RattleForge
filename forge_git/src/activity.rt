@@ -1,0 +1,40 @@
+use crate::{Error, MAX_LIST_BYTES, repository, validate};
+use crate::parse::{Fields, text};
+use crate::process::run;
+
+pub const ACTIVITY_DAYS: usize = 84;
+pub const MAX_ACTIVITY_COMMITS: usize = 10_000;
+
+/// Author contributions to this repository, UTC days from oldest to newest.
+/// A single revision walk over all heads visits shared commit IDs only once.
+/// Return an error if we cannot establish the complete count.
+pub fn activity(repo: &str, author_email: &str, today: i64) -> Result<Vec<i64>, Error> {
+    let email = author_email.as_bytes();
+    if today < 0 || email.is_empty() || email.len() > 254 || !email.contains(&b'@')
+        || email.iter().any(|b| *b <= 32 || *b == 127) {
+        return Err(Error::InvalidInput);
+    }
+    let mut cmd = repository(repo)?;
+    let count = format!("--max-count={}", MAX_ACTIVITY_COMMITS + 1);
+    // --since and --until filter by committer date. Read author timestamps
+    // instead, with a sentinel record to detect a history beyond our budget.
+    cmd.arg(b"log").arg(b"--branches").arg(b"--no-patch").arg(b"--no-notes")
+        .arg(b"--no-show-signature").arg(b"-z").arg(b"--format=tformat:%H%x00%at%x00%ae")
+        .arg(count.as_bytes()).arg(b"--");
+    let raw = run(&cmd, MAX_LIST_BYTES)?;
+    let mut fields = Fields { rest: &raw };
+    let mut days = vec![0i64; ACTIVITY_DAYS];
+    let earliest = today - (ACTIVITY_DAYS as i64 - 1);
+    let mut visited = 0usize;
+    while !fields.rest.is_empty() {
+        if visited == MAX_ACTIVITY_COMMITS { return Err(Error::Limit); }
+        visited += 1;
+        if !validate::oid(fields.take(0)?) { return Err(Error::InvalidData); }
+        let timestamp = text(fields.take(0)?)?.parse::<i64>().map_err(|_| Error::InvalidData)?;
+        let author = fields.take(0)?;
+        if author != email { continue; }
+        let day = if timestamp < 0 { (timestamp + 1) / 86400 - 1 } else { timestamp / 86400 };
+        if day >= earliest && day <= today { days[(day - earliest) as usize] += 1; }
+    }
+    Ok(days)
+}

@@ -1,0 +1,31 @@
+# Git Smart HTTP
+
+Mount this adapter on a private HTTP/1 listener behind a TLS reverse proxy.
+Forward Authorization and Git-Protocol, and disable caching. The project URL
+is `https://forge.example/owner/name.git`. Supply the account name and its
+Git token when Git asks for credentials. Keep tokens out of URLs and logs.
+
+The adapter exposes two RPC services and their discovery requests. It
+checks access on every request and again after reading each POST. Both the
+advertisement and the RPC for receive-pack require write access. The CGI
+path is built from the database ID. Git receives a fresh environment with
+the authenticated user and the negotiated protocol version.
+
+The adapter buffers one exchange. Requests and responses each have an 8 MiB
+limit. The CGI header block has a separate 16 KiB limit. Two exchanges can
+read bodies or run Git concurrently. Each has up to 30 seconds for the
+request body and a separate 30 seconds for the child process. An oversized
+request gets 413. A truncated backend response fails with 502 before any pack
+bytes reach the caller. Compressed HTTP request bodies get 415. Use SSH for
+larger transfers. Disk growth and Git's CPU and memory need host-level limits.
+
+The Linux fixture opens an ephemeral loopback port and uses a temporary
+database, disposable accounts and system Git. It checks access, token
+revocation, binary push, v0 and v2 clone, pull and size limits. TLS and the
+production proxy are outside this fixture.
+
+```sh
+bazel test //forge_git_http:http_test
+bazel build //forge_git_http:http_probe
+python3 forge_git_http/tests/test_http.py bazel-bin/forge_git_http/http_probe
+```

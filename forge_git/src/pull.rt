@@ -1,0 +1,71 @@
+//! Two-commit comparisons and a compare-and-swap fast-forward.
+
+use crate::{Error, MAX_LIST_BYTES, repository, valid_branch, valid_oid};
+use crate::process::{predicate, run, run_input};
+use rattle_process::{Command, Stdio};
+
+fn pair(repo: &str, base: &str, head: &str) -> Result<(), Error> {
+    if !valid_oid(base) || !valid_oid(head) || base.len() != head.len() {
+        return Err(Error::InvalidInput);
+    }
+    // A forty-character prefix is still an abbreviation in SHA-256 storage.
+    let mut format = repository(repo)?;
+    format.arg(b"rev-parse").arg(b"--show-object-format");
+    let kind = run(&format, 16)?;
+    if (kind.as_slice() == b"sha1\n" && base.len() == 40)
+        || (kind.as_slice() == b"sha256\n" && base.len() == 64) {
+        return Ok(());
+    }
+    Err(Error::InvalidInput)
+}
+
+fn compare(repo: &str, base: &str, head: &str, quiet: bool) -> Result<Command, Error> {
+    let mut cmd = repository(repo)?;
+    cmd.arg(b"diff").arg(b"--no-ext-diff").arg(b"--no-textconv")
+        .arg(b"--no-color").arg(b"--no-renames").arg(b"--ignore-submodules=none");
+    if quiet { cmd.arg(b"--quiet"); }
+    cmd.arg(base.as_bytes()).arg(head.as_bytes()).arg(b"--");
+    Ok(cmd)
+}
+
+/// Unified diff of the two supplied snapshots, bounded to 1 MiB.
+pub fn diff(repo: &str, base_oid: &str, head_oid: &str) -> Result<String, Error> {
+    pair(repo, base_oid, head_oid)?;
+    let cmd = compare(repo, base_oid, head_oid, false)?;
+    String::from_utf8(run(&cmd, MAX_LIST_BYTES)?).map_err(|_| Error::InvalidData)
+}
+
+/// Includes equality, like git merge-base --is-ancestor.
+pub fn is_ancestor(repo: &str, ancestor: &str, descendant: &str) -> Result<bool, Error> {
+    pair(repo, ancestor, descendant)?;
+    let mut cmd = repository(repo)?;
+    cmd.arg(b"merge-base").arg(b"--is-ancestor").arg(ancestor.as_bytes()).arg(descendant.as_bytes());
+    predicate(&cmd)
+}
+
+/// Advance base_ref only if both branch tips still match the reviewed
+/// commits. No worktree, implicit merge commit, branch deletion or force.
+pub fn merge(repo: &str, base_ref: &str, base_oid: &str, head_ref: &str, head_oid: &str)
+    -> Result<(), Error> {
+    if !valid_branch(base_ref) || !valid_branch(head_ref) || base_ref == head_ref
+        || base_oid.as_bytes().eq_ignore_ascii_case(head_oid.as_bytes()) {
+        return Err(Error::InvalidInput);
+    }
+    if !is_ancestor(repo, base_oid, head_oid)? { return Err(Error::Git); }
+    if predicate(&compare(repo, base_oid, head_oid, true)?)? { return Err(Error::InvalidInput); }
+
+    // Both old values are compared under Git's ref locks. A truncated
+    // transaction ending before "commit" aborts. -z keeps refnames literal.
+    let transaction = format!(
+        "start\0verify refs/heads/{}\0{}\0update refs/heads/{}\0{}\0{}\0prepare\0commit\0",
+        head_ref, head_oid, base_ref, head_oid, base_oid,
+    );
+    let mut cmd = repository(repo)?;
+    cmd.env(b"GIT_COMMITTER_NAME", b"RattleForge")
+        .env(b"GIT_COMMITTER_EMAIL", b"forge@localhost")
+        .arg(b"update-ref").arg(b"--stdin").arg(b"-z").arg(b"--no-deref")
+        .arg(b"-m").arg(b"RattleForge fast-forward").stdin(Stdio::Pipe);
+    let result = run_input(&cmd, transaction.as_bytes(), 128)?;
+    if result.as_slice() != b"start: ok\nprepare: ok\ncommit: ok\n" { return Err(Error::InvalidData); }
+    Ok(())
+}

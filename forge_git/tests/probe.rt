@@ -1,9 +1,10 @@
 #![dialect(Rust)]
 
-use forge_git::{Error, MAX_BLOB_BYTES, MAX_COMMITS, blob, branches, init_bare, log, readme,
-    repo_path, resolve, tree, version};
+use forge_git::{Error, MAX_BLOB_BYTES, MAX_COMMITS, activity, blob, branches, diff, init_bare, is_ancestor,
+    log, merge, readme, repo_path, resolve, tree, valid_branch, valid_oid, version};
 
 const ID: &str = "0123456789abcdef0123456789abcdef01234567";
+const EMAIL: &str = "dev+work@example.invalid";
 
 fn input_checks() {
     assert!(version().unwrap().starts_with("git version "));
@@ -28,6 +29,14 @@ fn input_checks() {
     }
     assert_eq!(blob("/missing", ID, ""), Err(Error::InvalidInput));
     assert_eq!(log("/missing", ID, MAX_COMMITS + 1), Err(Error::Limit));
+    assert!(!valid_oid("0000000000000000000000000000000000000000"));
+    assert!(valid_oid(ID));
+    assert!(valid_branch("fix/more"));
+    assert!(!valid_branch("main\ncommit"));
+    assert_eq!(diff("/missing", ID, "HEAD"), Err(Error::InvalidInput));
+    assert_eq!(merge("/missing", "main", ID, "other\ncommit", ID), Err(Error::InvalidInput));
+    assert_eq!(activity("/missing", "", 20000), Err(Error::InvalidInput));
+    assert_eq!(activity("/missing", EMAIL, -1), Err(Error::InvalidInput));
 }
 
 fn snapshot(repo: &str, first: &str, tip: &str) {
@@ -70,6 +79,34 @@ fn snapshot(repo: &str, first: &str, tip: &str) {
     assert_eq!(readme(repo, tip).unwrap().unwrap().as_slice(), b"# Version 2\n");
 }
 
+fn pull_request(repo: &str) {
+    let base = resolve(repo, "main").unwrap();
+    let head = resolve(repo, "feature/saved").unwrap();
+    let next = resolve(repo, "next").unwrap();
+    let other = resolve(repo, "other").unwrap();
+    let empty = resolve(repo, "empty").unwrap();
+    let large = resolve(repo, "large").unwrap();
+    let patch = diff(repo, &base, &head).unwrap();
+    assert!(patch.contains("-one\n+two\n"));
+    assert_eq!(diff(repo, &base, &large), Err(Error::Limit));
+    assert!(is_ancestor(repo, &base, &head).unwrap());
+    assert!(!is_ancestor(repo, &head, &other).unwrap());
+    assert_eq!(merge(repo, "main", &base, "main", &head), Err(Error::InvalidInput));
+    assert_eq!(merge(repo, "main", &base, "feature/saved", &base), Err(Error::InvalidInput));
+    assert_eq!(merge(repo, "main", &base, "empty", &empty), Err(Error::InvalidInput));
+    assert_eq!(merge(repo, "feature/saved", &head, "other", &other), Err(Error::Git));
+    // Both proposed updates are fast-forwards between real commits. The
+    // source has moved in the first case and the target in the second.
+    assert_eq!(merge(repo, "main", &base, "feature/saved", &next), Err(Error::Git));
+    assert_eq!(merge(repo, "main", &head, "next", &next), Err(Error::Git));
+    assert_eq!(resolve(repo, "main").unwrap(), base);
+    assert_eq!(resolve(repo, "feature/saved").unwrap(), head);
+    merge(repo, "main", &base, "feature/saved", &head).unwrap();
+    assert_eq!(resolve(repo, "main").unwrap(), head);
+    assert_eq!(resolve(repo, "feature/saved").unwrap(), head);
+    assert_eq!(merge(repo, "main", &base, "feature/saved", &head), Err(Error::Git));
+}
+
 fn main() {
     let Some(mode) = std::env::args().nth(1) else {
         input_checks();
@@ -82,10 +119,20 @@ fn main() {
         "init" => {
             init_bare(&repo, "main").unwrap();
             assert!(branches(&repo).unwrap().is_empty());
+            assert_eq!(activity(&repo, EMAIL, 20000).unwrap(), vec![0i64; 84]);
             init_bare(&repo, "main").unwrap();
             assert_eq!(init_bare(&repo, "other"), Err(Error::InvalidInput));
         }
         "snapshot" => snapshot(&repo, &std::env::args().nth(3).unwrap(), &std::env::args().nth(4).unwrap()),
+        "pull" => pull_request(&repo),
+        "activity" => {
+            let mut days = vec![0i64; 84];
+            days[0] = 1;
+            days[82] = 1;
+            days[83] = 2;
+            assert_eq!(activity(&repo, EMAIL, 20000).unwrap(), days);
+        }
+        "too-many-commits" => assert_eq!(activity(&repo, EMAIL, 20000), Err(Error::Limit)),
         "symlink" => assert_eq!(branches(&repo), Err(Error::InvalidInput)),
         "too-many-branches" => assert_eq!(branches(&repo), Err(Error::Limit)),
         "too-many-entries" => assert_eq!(tree(&repo, &std::env::args().nth(3).unwrap(), ""), Err(Error::Limit)),
