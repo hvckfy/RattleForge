@@ -1,0 +1,40 @@
+#![dialect(Rust)]
+
+use crate::Error;
+use fang_sqlite::{Connection, Value};
+
+/// Install after forge_access has created the identity tables and rf_visible.
+pub fn install(db: &mut Connection) -> Result<(), Error> {
+    let mut tx = db.transaction()?;
+    tx.execute("CREATE TABLE IF NOT EXISTS rf_work_schema(version INTEGER PRIMARY KEY) STRICT", &[])?;
+    let versions = tx.query("SELECT version FROM rf_work_schema", &[])?;
+    if let Some(row) = versions.first() {
+        if versions.len() != 1 || !matches!(row.as_slice(), [Value::Integer(1)]) {
+            return Err(Error::Database);
+        }
+        tx.commit()?;
+        return Ok(());
+    }
+    tx.execute("CREATE TABLE rf_issues(
+        repo_id INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
+        number INTEGER NOT NULL CHECK(number>0),
+        author_id INTEGER NOT NULL REFERENCES rf_users(id),
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        stage TEXT NOT NULL DEFAULT 'todo' CHECK(stage IN ('todo','doing','done')),
+        version INTEGER NOT NULL DEFAULT 1 CHECK(version>0),
+        PRIMARY KEY(repo_id,number)
+    ) STRICT", &[])?;
+    tx.execute("CREATE TABLE rf_issue_comments(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo_id INTEGER NOT NULL,
+        number INTEGER NOT NULL,
+        author_id INTEGER NOT NULL REFERENCES rf_users(id),
+        body TEXT NOT NULL,
+        FOREIGN KEY(repo_id,number) REFERENCES rf_issues(repo_id,number) ON DELETE CASCADE
+    ) STRICT", &[])?;
+    tx.execute("CREATE INDEX rf_issue_thread ON rf_issue_comments(repo_id,number,id)", &[])?;
+    tx.execute("INSERT INTO rf_work_schema(version) VALUES(1)", &[])?;
+    tx.commit()?;
+    Ok(())
+}

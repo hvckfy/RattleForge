@@ -1,0 +1,65 @@
+#![dialect(Rust)]
+
+use crate::{Comment, Error, Issue, PAGE_SIZE};
+use fang_sqlite::{Connection, Value};
+
+// Left joins distinguish an empty page from lost access in one snapshot.
+fn issue_range(db: &mut Connection, viewer: i64, repo: i64, low: i64, high: i64) -> Result<Vec<Issue>, Error> {
+    let rows = db.query("SELECT i.number,i.title,i.body,u.name,i.stage,i.version
+        FROM rf_visible v LEFT JOIN rf_issues i ON i.repo_id=v.id AND i.number BETWEEN ? AND ?
+        LEFT JOIN rf_users u ON u.id=i.author_id
+        WHERE v.viewer_id=? AND v.id=? ORDER BY i.number DESC LIMIT ?",
+        &[Value::Integer(low), Value::Integer(high), Value::Integer(viewer),
+          Value::Integer(repo), Value::Integer(PAGE_SIZE as i64)])?;
+    if rows.is_empty() { return Err(Error::Denied); }
+    let mut issues = Vec::new();
+    for row in &rows {
+        match row.as_slice() {
+            [Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null] => {}
+            [Value::Integer(number), Value::Text(title), Value::Text(body), Value::Text(author),
+             Value::Text(stage), Value::Integer(version)] => issues.push(Issue {
+                number: *number, title: title.clone(), body: body.clone(), author: author.clone(),
+                stage: stage.clone(), version: *version,
+            }),
+            _ => return Err(Error::Database),
+        }
+    }
+    Ok(issues)
+}
+
+/// Newest numbers first. Use zero initially, then the last number returned.
+pub fn list(db: &mut Connection, viewer: i64, repo: i64, before: i64) -> Result<Vec<Issue>, Error> {
+    if before < 0 { return Err(Error::Invalid); }
+    let high = if before == 0 { i64::MAX } else { before - 1 };
+    issue_range(db, viewer, repo, 1, high)
+}
+
+pub fn get(db: &mut Connection, viewer: i64, repo: i64, number: i64) -> Result<Issue, Error> {
+    if number <= 0 { return Err(Error::Invalid); }
+    let mut issues = issue_range(db, viewer, repo, number, number)?;
+    issues.pop().ok_or(Error::Missing)
+}
+
+/// Oldest first. Use zero initially, then the last comment ID returned.
+pub fn comments(db: &mut Connection, viewer: i64, repo: i64, number: i64, after: i64) -> Result<Vec<Comment>, Error> {
+    if number <= 0 || after < 0 { return Err(Error::Invalid); }
+    let rows = db.query("SELECT i.number,c.id,u.name,c.body FROM rf_visible v
+        LEFT JOIN rf_issues i ON i.repo_id=v.id AND i.number=?
+        LEFT JOIN rf_issue_comments c ON c.repo_id=i.repo_id AND c.number=i.number AND c.id>?
+        LEFT JOIN rf_users u ON u.id=c.author_id
+        WHERE v.viewer_id=? AND v.id=? ORDER BY c.id LIMIT ?",
+        &[Value::Integer(number), Value::Integer(after), Value::Integer(viewer),
+          Value::Integer(repo), Value::Integer(PAGE_SIZE as i64)])?;
+    if rows.is_empty() { return Err(Error::Denied); }
+    let mut discussion = Vec::new();
+    for row in &rows {
+        match row.as_slice() {
+            [Value::Null, Value::Null, Value::Null, Value::Null] => return Err(Error::Missing),
+            [Value::Integer(_), Value::Null, Value::Null, Value::Null] => {}
+            [Value::Integer(_), Value::Integer(id), Value::Text(author), Value::Text(body)] =>
+                discussion.push(Comment { id: *id, author: author.clone(), body: body.clone() }),
+            _ => return Err(Error::Database),
+        }
+    }
+    Ok(discussion)
+}

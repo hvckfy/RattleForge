@@ -1,0 +1,143 @@
+#![dialect(Rust)]
+
+use super::*;
+
+// Supply the access module's visible-project rows. Removing a row simulates
+// revocation between requests without duplicating the membership rules here.
+fn fixture() -> Connection {
+    let mut db = Connection::memory(0).unwrap();
+    db.execute("CREATE TABLE rf_users(id INTEGER PRIMARY KEY,name TEXT)", &[]).unwrap();
+    db.execute("CREATE TABLE rf_repos(id INTEGER PRIMARY KEY)", &[]).unwrap();
+    db.execute("CREATE TABLE rf_visible(viewer_id INTEGER,id INTEGER,can_write INTEGER,
+        PRIMARY KEY(viewer_id,id))", &[]).unwrap();
+    db.execute("INSERT INTO rf_users VALUES(1,'alex'),(2,'sam'),(3,'lee')", &[]).unwrap();
+    db.execute("INSERT INTO rf_repos VALUES(11),(12)", &[]).unwrap();
+    db.execute("INSERT INTO rf_visible VALUES(1,11,1),(1,12,1),(2,11,1),(3,11,0)", &[]).unwrap();
+    install(&mut db).unwrap();
+    db
+}
+
+#[test]
+fn shared_issue_and_board_state() {
+    let mut db = fixture();
+    assert!(list(&mut db, 1, 11, 0).unwrap().is_empty());
+    assert_eq!(create(&mut db, 1, 11, "Fix 'reader'", "one\n<two>"), Ok(1));
+    assert_eq!(create(&mut db, 1, 12, "Unrelated", ""), Ok(1));
+    assert_eq!(create(&mut db, 2, 11, "Second", ""), Ok(2));
+    let issue = get(&mut db, 2, 11, 1).unwrap();
+    assert_eq!(issue.title, "Fix 'reader'");
+    assert_eq!(issue.body, "one\n<two>");
+    assert_eq!(issue.author, "alex");
+    assert_eq!(issue.stage, "todo");
+    assert_eq!(issue.version, 1);
+    assert!(comments(&mut db, 2, 11, 1, 0).unwrap().is_empty());
+    comment(&mut db, 2, 11, 1, "Try this").unwrap();
+    comment(&mut db, 1, 12, 1, "Other thread").unwrap();
+    move_issue(&mut db, 2, 11, 1, 1, "doing").unwrap();
+    assert_eq!(move_issue(&mut db, 1, 11, 1, 1, "done"), Err(Error::Conflict));
+    let board = list(&mut db, 1, 11, 0).unwrap();
+    assert_eq!(board.len(), 2);
+    assert_eq!(board[0].number, 2);
+    assert_eq!(board[1].number, 1);
+    assert_eq!(board[1].stage, "doing");
+    assert_eq!(board[1].version, 2);
+    move_issue(&mut db, 1, 11, 1, 2, "doing").unwrap();
+    move_issue(&mut db, 1, 11, 1, 2, "done").unwrap();
+    assert_eq!(get(&mut db, 3, 11, 1).unwrap().stage, "done");
+    move_issue(&mut db, 1, 11, 1, 3, "todo").unwrap();
+    assert_eq!(move_issue(&mut db, 2, 11, 1, 1, "doing"), Err(Error::Conflict));
+    assert_eq!(get(&mut db, 1, 12, 1).unwrap().version, 1);
+    install(&mut db).unwrap();
+    let thread = comments(&mut db, 3, 11, 1, 0).unwrap();
+    assert_eq!(thread.len(), 1);
+    assert_eq!(thread[0].author, "sam");
+    assert_eq!(thread[0].body, "Try this");
+    assert!(comments(&mut db, 1, 11, 2, 0).unwrap().is_empty());
+}
+
+#[test]
+fn current_access_is_required_on_every_operation() {
+    let mut db = fixture();
+    create(&mut db, 2, 11, "Visible", "").unwrap();
+    assert_eq!(create(&mut db, 3, 11, "Denied", ""), Err(Error::Denied));
+    assert_eq!(comment(&mut db, 3, 11, 1, "Denied"), Err(Error::Denied));
+    assert_eq!(move_issue(&mut db, 3, 11, 1, 1, "done"), Err(Error::Denied));
+    assert_eq!(get(&mut db, 3, 11, 1).unwrap().stage, "todo");
+    db.execute("DELETE FROM rf_visible WHERE viewer_id=2", &[]).unwrap();
+    assert_eq!(list(&mut db, 2, 11, 0), Err(Error::Denied));
+    assert_eq!(get(&mut db, 2, 11, 1), Err(Error::Denied));
+    assert_eq!(comments(&mut db, 2, 11, 1, 0), Err(Error::Denied));
+    assert_eq!(create(&mut db, 2, 11, "Denied", ""), Err(Error::Denied));
+    assert_eq!(move_issue(&mut db, 2, 11, 1, 1, "done"), Err(Error::Denied));
+    assert_eq!(comment(&mut db, 2, 11, 1, "Denied"), Err(Error::Denied));
+    assert_eq!(get(&mut db, 1, 12, 1), Err(Error::Missing));
+    assert_eq!(comments(&mut db, 1, 12, 1, 0), Err(Error::Missing));
+    assert_eq!(comment(&mut db, 1, 12, 1, "No issue"), Err(Error::Missing));
+    assert_eq!(move_issue(&mut db, 1, 12, 1, 1, "doing"), Err(Error::Missing));
+    assert!(comments(&mut db, 1, 11, 1, 0).unwrap().is_empty());
+    assert_eq!(create(&mut db, 1, 11, "Next", ""), Ok(2));
+}
+
+#[test]
+fn input_limits_count_utf8_bytes() {
+    let mut db = fixture();
+    for bad in ["", "  ", "\t", "a\nb", "a\0b"] {
+        assert_eq!(create(&mut db, 1, 11, bad, ""), Err(Error::Invalid));
+    }
+    let mut title = "я".repeat(TITLE_BYTES / 2);
+    let mut body = "X".repeat(BODY_BYTES);
+    assert_eq!(create(&mut db, 1, 11, &title, &body), Ok(1));
+    comment(&mut db, 1, 11, 1, &body).unwrap();
+    title.push_str("x");
+    body.push_str("x");
+    assert_eq!(create(&mut db, 1, 11, &title, ""), Err(Error::Invalid));
+    assert_eq!(create(&mut db, 1, 11, "Too long", &body), Err(Error::Invalid));
+    assert_eq!(create(&mut db, 1, 11, "Title", "a\0b"), Err(Error::Invalid));
+    for bad in ["", " \n\t ", "x\0y", body.as_str()] {
+        assert_eq!(comment(&mut db, 1, 11, 1, bad), Err(Error::Invalid));
+    }
+    assert_eq!(list(&mut db, 1, 11, -1), Err(Error::Invalid));
+    assert_eq!(get(&mut db, 1, 11, 0), Err(Error::Invalid));
+    assert_eq!(comments(&mut db, 1, 11, 1, -1), Err(Error::Invalid));
+    assert_eq!(move_issue(&mut db, 1, 11, 1, 0, "doing"), Err(Error::Invalid));
+    assert_eq!(move_issue(&mut db, 1, 11, 1, 1, "other"), Err(Error::Invalid));
+    assert_eq!(get(&mut db, 1, 11, 1).unwrap().version, 1);
+}
+
+#[test]
+fn exclusive_cursors_survive_new_entries() {
+    let mut db = fixture();
+    for _ in 0..PAGE_SIZE + 1 {
+        create(&mut db, 1, 11, "Title", "").unwrap();
+        comment(&mut db, 1, 11, 1, "Entry").unwrap();
+    }
+    let page = list(&mut db, 1, 11, 0).unwrap();
+    let thread = comments(&mut db, 1, 11, 1, 0).unwrap();
+    assert_eq!(page.len(), PAGE_SIZE);
+    assert_eq!(thread.len(), PAGE_SIZE);
+    assert_eq!(page[0].number, PAGE_SIZE as i64 + 1);
+    assert_eq!(thread[0].id, 1);
+    create(&mut db, 2, 11, "New", "").unwrap();
+    comment(&mut db, 2, 11, 1, "Last").unwrap();
+    let rest = list(&mut db, 1, 11, page[PAGE_SIZE - 1].number).unwrap();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].number, 1);
+    assert!(list(&mut db, 1, 11, 1).unwrap().is_empty());
+    let more = comments(&mut db, 1, 11, 1, thread[PAGE_SIZE - 1].id).unwrap();
+    assert_eq!(more.len(), 2);
+    assert_eq!(more[1].body, "Last");
+    assert!(comments(&mut db, 1, 11, 1, more[1].id).unwrap().is_empty());
+}
+
+#[test]
+fn counter_exhaustion_and_unknown_schema_fail_closed() {
+    let mut db = fixture();
+    create(&mut db, 1, 11, "Last", "").unwrap();
+    db.execute("UPDATE rf_issues SET number=?,version=?",
+        &[Value::Integer(i64::MAX), Value::Integer(i64::MAX)]).unwrap();
+    assert_eq!(create(&mut db, 1, 11, "Overflow", ""), Err(Error::Conflict));
+    assert_eq!(move_issue(&mut db, 1, 11, i64::MAX, i64::MAX, "done"), Err(Error::Conflict));
+    assert_eq!(get(&mut db, 1, 11, i64::MAX).unwrap().stage, "todo");
+    db.execute("UPDATE rf_work_schema SET version=2", &[]).unwrap();
+    assert_eq!(install(&mut db), Err(Error::Database));
+}
