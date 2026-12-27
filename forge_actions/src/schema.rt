@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+
+use crate::Error;
+use fang_sqlite::{Connection, Transaction, Value};
+
+pub(crate) fn install(db: &mut Connection) -> Result<(), Error> {
+    let mut tx = db.transaction()?;
+    tx.execute("CREATE TABLE IF NOT EXISTS rf_action_schema(version INTEGER PRIMARY KEY) STRICT", &[])?;
+    let rows = tx.query("SELECT version FROM rf_action_schema", &[])?;
+    match rows.as_slice() {
+        [] => {
+            runners(&mut tx)?;
+            queue(&mut tx)?;
+            revocation(&mut tx)?;
+            tx.execute("INSERT INTO rf_action_schema(version) VALUES(1)", &[])?;
+        },
+        [v] if matches!(v.as_slice(), [Value::Integer(1)]) => (),
+        _ => return Err(Error::Database),
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+// Persist loss of authority in the very transaction that removes it.
+// Otherwise restoring access before a lease deadline could resurrect an
+// attempt after its runner slot had already been reassigned.
+fn revocation(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    tx.execute("CREATE TRIGGER rf_action_remove AFTER DELETE ON rf_members
+        WHEN OLD.can_write=1 BEGIN
+            UPDATE rf_runs SET state='failed',lease_until=0
+            WHERE repo_id=OLD.repo_id AND author_id=OLD.user_id AND state IN ('queued','running');
+        END", &[])?;
+    tx.execute("CREATE TRIGGER rf_action_demote AFTER UPDATE OF can_write ON rf_members
+        WHEN OLD.can_write=1 AND NEW.can_write=0 BEGIN
+            UPDATE rf_runs SET state='failed',lease_until=0
+            WHERE repo_id=OLD.repo_id AND author_id=OLD.user_id AND state IN ('queued','running');
+        END", &[])?;
+    tx.execute("CREATE TRIGGER rf_action_transfer AFTER UPDATE OF owner_id,ready ON rf_repos
+        WHEN NEW.owner_id<>OLD.owner_id OR NEW.ready=0 BEGIN
+            DELETE FROM rf_runner_invites WHERE repo_id=OLD.id;
+            UPDATE rf_runners SET digest=NULL,paused=1 WHERE repo_id=OLD.id;
+            UPDATE rf_runs SET state='failed',lease_until=0
+            WHERE repo_id=OLD.id AND state IN ('queued','running');
+        END", &[])?;
+    Ok(())
+}
+
+fn runners(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    tx.execute("CREATE TABLE rf_runner_invites(
+        digest BLOB PRIMARY KEY CHECK(length(digest)=32),
+        repo_id INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
+        issuer_id INTEGER NOT NULL REFERENCES rf_users(id),
+        expires INTEGER NOT NULL,
+        label TEXT NOT NULL,
+        slots INTEGER NOT NULL CHECK(slots BETWEEN 1 AND 16)
+    ) STRICT", &[])?;
+    tx.execute("CREATE INDEX rf_runner_expiry ON rf_runner_invites(expires)", &[])?;
+    tx.execute("CREATE TABLE rf_runners(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo_id INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
+        issuer_id INTEGER NOT NULL REFERENCES rf_users(id),
+        name TEXT NOT NULL,
+        label TEXT NOT NULL,
+        slots INTEGER NOT NULL CHECK(slots BETWEEN 1 AND 16),
+        paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),
+        digest BLOB UNIQUE CHECK(digest IS NULL OR length(digest)=32)
+    ) STRICT", &[])?;
+    tx.execute("CREATE UNIQUE INDEX rf_runner_name ON rf_runners(repo_id,name) WHERE digest IS NOT NULL", &[])?;
+    tx.execute("CREATE VIEW rf_authorized_runners AS
+        SELECT r.id,r.repo_id,r.name,r.label,r.slots,r.paused,r.digest,p.name AS project,u.name AS owner
+        FROM rf_runners r JOIN rf_repos p ON p.id=r.repo_id JOIN rf_users u ON u.id=p.owner_id
+        WHERE p.ready=1 AND p.owner_id=r.issuer_id AND r.digest IS NOT NULL", &[])?;
+    Ok(())
+}
+
+fn queue(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    tx.execute("CREATE TABLE rf_runs(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo_id INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
+        author_id INTEGER NOT NULL REFERENCES rf_users(id),
+        branch TEXT NOT NULL,
+        oid TEXT NOT NULL CHECK(length(oid) IN (40,64)),
+        label TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'queued'
+            CHECK(state IN ('queued','running','success','failed','cancelled')),
+        attempt INTEGER NOT NULL DEFAULT 0 CHECK(attempt BETWEEN 0 AND 3),
+        runner_id INTEGER REFERENCES rf_runners(id),
+        lease_until INTEGER NOT NULL DEFAULT 0,
+        CHECK((attempt=0 AND runner_id IS NULL) OR (attempt>0 AND runner_id IS NOT NULL))
+    ) STRICT", &[])?;
+    tx.execute("CREATE INDEX rf_run_history ON rf_runs(repo_id,id)", &[])?;
+    tx.execute("CREATE INDEX rf_run_queue ON rf_runs(repo_id,label,id)
+        WHERE state IN ('queued','running')", &[])?;
+    tx.execute("CREATE INDEX rf_run_slots ON rf_runs(runner_id,lease_until) WHERE state='running'", &[])?;
+    tx.execute("CREATE TABLE rf_run_attempts(
+        run_id INTEGER NOT NULL REFERENCES rf_runs(id) ON DELETE CASCADE,
+        attempt INTEGER NOT NULL CHECK(attempt BETWEEN 1 AND 3),
+        runner_id INTEGER NOT NULL REFERENCES rf_runners(id),
+        log TEXT NOT NULL DEFAULT '' CHECK(length(CAST(log AS BLOB))<=65536),
+        PRIMARY KEY(run_id,attempt)
+    ) STRICT", &[])?;
+    // Expiration is visible without a timer or a background sweeper. A
+    // paused runner may drain an active lease but cannot claim another.
+    tx.execute("CREATE VIEW rf_run_state AS
+        SELECT q.id,q.repo_id,q.author_id,q.branch,q.oid,q.label,q.attempt,q.runner_id,q.state,
+            CASE
+                WHEN q.state NOT IN ('queued','running') THEN q.state
+                WHEN NOT EXISTS (SELECT 1 FROM rf_visible v
+                    WHERE v.id=q.repo_id AND v.viewer_id=q.author_id AND v.can_write=1) THEN 'failed'
+                WHEN q.state='running' AND (q.lease_until<=unixepoch() OR NOT EXISTS
+                    (SELECT 1 FROM rf_authorized_runners r
+                     WHERE r.id=q.runner_id AND r.repo_id=q.repo_id AND r.label=q.label))
+                    THEN CASE WHEN q.attempt<3 THEN 'queued' ELSE 'failed' END
+                ELSE q.state
+            END AS status
+        FROM rf_runs q", &[])?;
+    tx.execute("CREATE VIEW rf_live_leases AS
+        SELECT q.id,q.attempt,q.runner_id FROM rf_run_state q
+        WHERE q.state='running' AND q.status='running'", &[])?;
+    Ok(())
+}

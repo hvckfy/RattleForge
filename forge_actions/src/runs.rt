@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+
+use crate::{Actions, Error, Run, changed, first, integer, text, valid_name};
+use fang_sqlite::{Transaction, Value};
+
+fn access(tx: &mut Transaction<'_>, viewer: i64, repo: i64, write: bool) -> Result<(), Error> {
+    let rows = tx.query("SELECT can_write FROM rf_visible WHERE viewer_id=? AND id=?",
+        &[Value::Integer(viewer), Value::Integer(repo)])?;
+    match first(&rows, Error::Denied)? {
+        [Value::Integer(1)] => Ok(()),
+        [Value::Integer(0)] if !write => Ok(()),
+        _ => Err(Error::Denied),
+    }
+}
+
+fn decode(row: &[Value]) -> Result<Run, Error> {
+    match row {
+        [Value::Integer(id), Value::Text(branch), Value::Text(oid), Value::Text(label),
+         Value::Text(author), Value::Text(status), Value::Integer(attempt), Value::Text(runner)] => Ok(Run {
+            id: *id, branch: branch.clone(), oid: oid.clone(), label: label.clone(),
+            author: author.clone(), status: status.clone(), attempt: *attempt,
+            runner: runner.clone(), log: String::new(),
+        }),
+        _ => Err(Error::Database),
+    }
+}
+
+impl Actions {
+    /// Resolve the selected branch on the server before enqueuing. Never
+    /// substitute a later tip for this commit when a worker claims the job.
+    pub fn enqueue(&self, viewer: i64, repo: i64, branch: &str, oid: &str, label: &str) -> Result<i64, Error> {
+        if !valid_name(label) || !forge_git::valid_branch(branch) || !forge_git::valid_oid(oid) ||
+            oid.as_bytes().iter().all(|b| *b == b'0') {
+            return Err(Error::Invalid);
+        }
+        self.transaction(|tx| {
+            access(tx, viewer, repo, true)?;
+            tx.execute("INSERT INTO rf_runs(repo_id,author_id,branch,oid,label) VALUES(?,?,?,lower(?),?)",
+                &[Value::Integer(repo), Value::Integer(viewer), text(branch), text(oid), text(label)])?;
+            integer(&tx.query("SELECT last_insert_rowid()", &[])?)
+        })
+    }
+
+    pub fn cancel(&self, viewer: i64, repo: i64, id: i64) -> Result<(), Error> {
+        if id <= 0 { return Err(Error::Invalid); }
+        self.transaction(|tx| {
+            access(tx, viewer, repo, true)?;
+            tx.execute("UPDATE rf_runs SET state='cancelled',lease_until=0 WHERE id IN
+                (SELECT id FROM rf_run_state WHERE repo_id=? AND id=? AND status='queued')",
+                &[Value::Integer(repo), Value::Integer(id)])?;
+            changed(tx, Error::Conflict)
+        })
+    }
+
+    pub fn runs(&self, viewer: i64, repo: i64) -> Result<Vec<Run>, Error> {
+        self.transaction(|tx| {
+            access(tx, viewer, repo, false)?;
+            let rows = tx.query("SELECT q.id,q.branch,q.oid,q.label,u.name,q.status,q.attempt,coalesce(r.name,'')
+                FROM rf_run_state q JOIN rf_users u ON u.id=q.author_id LEFT JOIN rf_runners r ON r.id=q.runner_id
+                WHERE q.repo_id=? ORDER BY q.id DESC LIMIT 100", &[Value::Integer(repo)])?;
+            let mut result = Vec::new();
+            for row in &rows { result.push(decode(row)?); }
+            Ok(result)
+        })
+    }
+
+    pub fn get(&self, viewer: i64, repo: i64, id: i64) -> Result<Run, Error> {
+        if id <= 0 { return Err(Error::Invalid); }
+        self.transaction(|tx| {
+            access(tx, viewer, repo, false)?;
+            let rows = tx.query("SELECT q.id,q.branch,q.oid,q.label,u.name,q.status,q.attempt,coalesce(r.name,'')
+                FROM rf_run_state q JOIN rf_users u ON u.id=q.author_id LEFT JOIN rf_runners r ON r.id=q.runner_id
+                WHERE q.repo_id=? AND q.id=?", &[Value::Integer(repo), Value::Integer(id)])?;
+            let mut run = decode(first(&rows, Error::Missing)?)?;
+            let logs = tx.query("SELECT a.attempt,r.name,a.log FROM rf_run_attempts a
+                JOIN rf_runners r ON r.id=a.runner_id WHERE a.run_id=? ORDER BY a.attempt",
+                &[Value::Integer(id)])?;
+            for row in &logs {
+                match row.as_slice() {
+                    [Value::Integer(attempt), Value::Text(name), Value::Text(log)] => {
+                        if logs.len() > 1 {
+                            if *attempt > 1 { run.log.push_str("\n"); }
+                            run.log.push_str(&format!("--- #{} · {} ---\n", attempt, name));
+                        }
+                        run.log.push_str(log);
+                    },
+                    _ => return Err(Error::Database),
+                }
+            }
+            Ok(run)
+        })
+    }
+}

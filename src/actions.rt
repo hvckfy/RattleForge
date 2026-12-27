@@ -1,0 +1,192 @@
+use crate::views::{base, h, page as render, secret};
+use crate::web::{Reply, Viewer, go, param, value};
+use crate::State;
+use fang::{App, ApplicationError as Error, JsonError, JsonWriter, Request, Response, Status};
+use forge_access::Repo;
+use forge_actions as jobs;
+use std::io;
+use std::sync::Arc;
+
+fn failure(e: jobs::Error) -> Error {
+    match e {
+        jobs::Error::Invalid => Error::UnprocessableContent,
+        jobs::Error::Denied => Error::Forbidden,
+        jobs::Error::Missing => Error::NotFound,
+        jobs::Error::Conflict => Error::Conflict,
+        jobs::Error::Unavailable | jobs::Error::Database => Error::ServiceUnavailable,
+    }
+}
+
+fn encode(job: &jobs::Job) -> Result<Vec<u8>, JsonError> {
+    Ok(JsonWriter::new().integer("id", job.id)?.integer("attempt", job.attempt)?
+        .string("owner", job.owner.as_bytes())?.string("name", job.name.as_bytes())?
+        .string("branch", job.branch.as_bytes())?.string("oid", job.oid.as_bytes())?
+        .string("label", job.label.as_bytes())?.finish())
+}
+
+fn number(req: &Request, key: &[u8]) -> Result<i64, Error> {
+    let n = req.query_u64(key).map_err(|_| Error::BadRequest)?.ok_or(Error::BadRequest)?;
+    if n > i64::MAX as u64 { return Err(Error::BadRequest); }
+    Ok(n as i64)
+}
+
+// A runner never authenticates with a browser cookie. The owner gives it
+// a single enrollment code for one project, label and slot limit.
+fn agent(state: &State, req: &Request, route: &str) -> Reply {
+    let api = &state.actions;
+    if route == "/_runner/register" {
+        let form = req.form_values().map_err(|_| Error::BadRequest)?;
+        let token = api.register(&value(&form, "code")?, &value(&form, "name")?).map_err(failure)?;
+        let out = JsonWriter::new().string("token", token.as_bytes()).map_err(|_| Error::Internal)?.finish();
+        return Response::json(Status::Ok, out).map_err(|_| Error::Internal);
+    }
+    let headers = req.header_values(b"Authorization");
+    if headers.len() != 1 { return Err(Error::Forbidden); }
+    let auth = std::str::from_utf8(headers[0]).map_err(|_| Error::Forbidden)?;
+    let token = auth.strip_prefix("Bearer ").ok_or(Error::Forbidden)?;
+    if route == "/_runner/claim" {
+        let Some(job) = api.claim(token).map_err(failure)? else { return Ok(Response::no_content()); };
+        return Response::json(Status::Ok, encode(&job).map_err(|_| Error::Internal)?)
+            .map_err(|_| Error::Internal);
+    }
+
+    let id = number(req, b"id")?;
+    let attempt = number(req, b"attempt")?;
+    match route {
+        "/_runner/heartbeat" => api.heartbeat(token, id, attempt).map_err(failure)?,
+        "/_runner/log" => {
+            let chunk = std::str::from_utf8(req.body()).map_err(|_| Error::BadRequest)?;
+            api.append_log(token, id, attempt, number(req, b"offset")?, chunk).map_err(failure)?;
+        }
+        "/_runner/finish" => {
+            let ok = match number(req, b"success")? {
+                1 => true, 0 => false, _ => return Err(Error::BadRequest),
+            };
+            api.finish(token, id, attempt, ok).map_err(failure)?;
+        }
+        _ => return Err(Error::NotFound),
+    }
+    Ok(Response::no_content())
+}
+
+pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
+    for route in ["/_runner/register", "/_runner/claim", "/_runner/log", "/_runner/heartbeat", "/_runner/finish"] {
+        let shared = state.clone();
+        app.post(route.as_bytes(), move |req, _| {
+            let mut response = agent(&shared, req, route)?;
+            response.add_header(b"Cache-Control", b"no-store").map_err(|_| Error::Internal)?;
+            Ok(response)
+        })?;
+    }
+    Ok(())
+}
+
+fn status(name: &str) -> &'static str {
+    match name {
+        "queued" => "В очереди", "running" => "Выполняется", "success" => "Успешно",
+        "failed" => "Ошибка", "cancelled" => "Отменён", _ => "Завершён",
+    }
+}
+
+fn positive(v: &str) -> Result<i64, Error> {
+    let n = v.parse::<i64>().map_err(|_| Error::BadRequest)?;
+    if n <= 0 { return Err(Error::BadRequest); }
+    Ok(n)
+}
+
+fn runners(v: &Viewer, r: &Repo, req: &Request, post: bool) -> Reply {
+    if v.user.name != r.owner { return Err(Error::Forbidden); }
+    let api = &v.state.actions;
+    let user = v.user.id;
+    let path = format!("{}/runners", base(r));
+    let mut html = String::from(r#"<h1>Раннеры</h1>
+<p>Раннер берёт задания только этого проекта с совпадающей меткой. Каждый слот обслуживает один процесс.</p>
+<form class="row" method="post">
+<label>Метка<input name="label" value="linux" maxlength="64" required></label>
+<label>Слоты<input type="number" name="slots" min="1" max="16" value="1" required></label>
+<button name="action" value="invite" class="primary">Получить код подключения</button></form>"#);
+    if post {
+        let form = req.form_values().map_err(|_| Error::BadRequest)?;
+        let action = value(&form, "action")?;
+        if action == "invite" {
+            let code = api.invite(user, r.id, &value(&form, "label")?, positive(&value(&form, "slots")?)?)
+                .map_err(failure)?;
+            html.push_str(&secret("Одноразовый код подключения", &code));
+        } else {
+            let runner = positive(&value(&form, "id")?)?;
+            match action.as_str() {
+                "pause" | "resume" => api.pause(user, r.id, runner, action == "pause").map_err(failure)?,
+                "revoke" => api.revoke(user, r.id, runner).map_err(failure)?,
+                _ => return Err(Error::BadRequest),
+            }
+            return go(&path);
+        }
+    }
+    let list = api.runners(user, r.id).map_err(failure)?;
+    if list.is_empty() { html.push_str("<p>Нет зарегистрированных раннеров.</p>"); }
+    for runner in list {
+        html.push_str(&format!(r#"<form method="post" class="item"><input type="hidden" name="id" value="{}">
+<b>{}</b><code>{}</code><span>Занято {} из {}</span>
+<button name="action" value="{}">{}</button><button name="action" value="revoke">Отключить</button></form>"#,
+            runner.id, h(&runner.name), h(&runner.label), runner.active, runner.slots,
+            if runner.paused { "resume" } else { "pause" }, if runner.paused { "Возобновить" } else { "Приостановить" }));
+    }
+    render(v, Some(r), "Раннеры", &html)
+}
+
+pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Reply {
+    if path.ends_with("/runners") { return runners(v, r, req, post); }
+    let api = &v.state.actions;
+    let user = v.user.id;
+    let root = format!("{}/actions", base(r));
+    if post && !r.write { return Err(Error::Forbidden); }
+    if !path.ends_with("/actions") {
+        let id = positive(param(req, b"number")?)?;
+        if post {
+            api.cancel(user, r.id, id).map_err(failure)?;
+            return go(&format!("{}/{}", root, id));
+        }
+        let run = api.get(user, r.id, id).map_err(failure)?;
+        let mut html = format!(r#"<a href="{}">← Все запуски</a><h1>Запуск #{} · {}</h1>
+<p>{} · <code>{}</code> · {}</p><p>Метка <code>{}</code> · Попытка {}</p>
+<p>Раннер · {}</p>"#, root, id, status(&run.status), h(&run.branch), h(&run.oid), h(&run.author),
+            h(&run.label), run.attempt, if run.runner.is_empty() { String::from("не назначен") } else { h(&run.runner) });
+        if r.write && run.status == "queued" {
+            html.push_str(r#"<form method="post"><button>Отменить запуск</button></form>"#);
+        }
+        html.push_str(&format!(r#"<h2>Журнал</h2><pre>{}</pre><a href="{}/{}">Обновить</a>"#,
+            h(&run.log), root, id));
+        return render(v, Some(r), "Actions", &html);
+    }
+    let mut html = String::from("<h1>Actions</h1>");
+    if r.write {
+        let store = forge_git::repo_path(&v.state.root, r.id).map_err(|_| Error::Internal)?;
+        if post {
+            let form = req.form_values().map_err(|_| Error::BadRequest)?;
+            let branch = value(&form, "branch")?;
+            let label = value(&form, "label")?;
+            let oid = forge_git::resolve(&store, &branch).map_err(|_| Error::NotFound)?;
+            let id = api.enqueue(user, r.id, &branch, &oid, &label).map_err(failure)?;
+            return go(&format!("{}/{}", root, id));
+        }
+        let branches = forge_git::branches(&store).map_err(|_| Error::ServiceUnavailable)?;
+        if branches.is_empty() {
+            html.push_str("<p>Отправьте первую ветку, чтобы запустить задание.</p>");
+        } else {
+            html.push_str(r#"<form method="post" class="row"><label>Ветка<select name="branch">"#);
+            for b in branches {
+                html.push_str(&format!(r#"<option value="{}">{}</option>"#, h(&b.name), h(&b.name)));
+            }
+            html.push_str(r#"</select></label><label>Метка раннера<input name="label" required maxlength="64" value="linux"></label>
+<button class="primary">Запустить</button></form>"#);
+        }
+    }
+    let runs = api.runs(user, r.id).map_err(failure)?;
+    if runs.is_empty() { html.push_str("<p>Запусков пока нет.</p>"); }
+    for run in runs {
+        html.push_str(&format!(r#"<a href="{}/{}" class="item"><b>#{}</b><span>{}</span>
+<code>{}</code><span>{}</span><b>{}</b></a>"#, root, run.id, run.id, h(&run.branch),
+            h(&run.oid), h(&run.label), status(&run.status)));
+    }
+    render(v, Some(r), "Actions", &html)
+}

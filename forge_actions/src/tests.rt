@@ -1,0 +1,183 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::thread;
+
+const OID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn fixture() -> Actions {
+    let mut db = Connection::memory(0).unwrap();
+    db.execute("CREATE TABLE rf_users(id INTEGER PRIMARY KEY,name TEXT)", &[]).unwrap();
+    db.execute("CREATE TABLE rf_repos(id INTEGER PRIMARY KEY,owner_id INTEGER,name TEXT,ready INTEGER)", &[]).unwrap();
+    db.execute("CREATE TABLE rf_members(user_id INTEGER,repo_id INTEGER,can_write INTEGER,
+        PRIMARY KEY(user_id,repo_id))", &[]).unwrap();
+    db.execute("INSERT INTO rf_users VALUES(1,'alex'),(2,'sam'),(3,'lee')", &[]).unwrap();
+    db.execute("INSERT INTO rf_repos VALUES(11,1,'Alpha',1),(12,1,'Beta',1),(13,1,'Pending',0)", &[]).unwrap();
+    db.execute("INSERT INTO rf_members VALUES(2,11,1),(3,11,0)", &[]).unwrap();
+    db.execute("CREATE VIEW rf_visible AS SELECT owner_id AS viewer_id,id,1 AS can_write
+        FROM rf_repos WHERE ready=1 UNION ALL SELECT user_id,repo_id,can_write FROM rf_members", &[]).unwrap();
+    Actions::open(db, &[17; 32]).unwrap()
+}
+
+fn register(a: &Actions, name: &str, slots: i64) -> String {
+    let code = a.invite(1, 11, "linux", slots).unwrap();
+    a.register(&code, name).unwrap()
+}
+
+fn enqueue(a: &Actions) -> i64 { a.enqueue(2, 11, "topic/work", OID, "linux").unwrap() }
+
+fn expire(a: &Actions, id: i64) {
+    a.db.lock().unwrap().execute("UPDATE rf_runs SET lease_until=unixepoch() WHERE id=?",
+        &[Value::Integer(id)]).unwrap();
+}
+
+#[test]
+fn owner_controls_registration_and_each_code_is_consumed_once() {
+    let a = fixture();
+    assert!(matches!(a.invite(2, 11, "linux", 1), Err(Error::Denied)));
+    assert!(matches!(a.invite(1, 13, "linux", 1), Err(Error::Denied)));
+    assert!(matches!(a.invite(1, 11, "linux", 0), Err(Error::Invalid)));
+    assert!(matches!(a.invite(1, 11, "linux", MAX_SLOTS+1), Err(Error::Invalid)));
+    assert!(matches!(a.invite(1, 11, "linux/windows", 1), Err(Error::Invalid)));
+    let code = a.invite(1, 11, "linux", 2).unwrap();
+    assert_eq!(a.claim(&code), Err(Error::Denied));
+    assert!(matches!(a.register(&code, "bad name"), Err(Error::Invalid)));
+    let token = a.register(&code, "build-1").unwrap();
+    assert!(matches!(a.register(&code, "build-2"), Err(Error::Denied)));
+    assert!(matches!(a.register(&token, "build-3"), Err(Error::Denied)));
+    let second = a.invite(1, 11, "linux", 1).unwrap();
+    assert!(matches!(a.register(&second, "build-1"), Err(Error::Conflict)));
+    a.register(&second, "build-2").unwrap();
+    assert_eq!(a.runners(1, 11).unwrap().len(), 2);
+    assert_eq!(a.runners(2, 11), Err(Error::Denied));
+    let expired = a.invite(1, 11, "linux", 1).unwrap();
+    a.db.lock().unwrap().execute("UPDATE rf_runner_invites SET expires=unixepoch()", &[]).unwrap();
+    assert!(matches!(a.register(&expired, "late"), Err(Error::Denied)));
+    let transferred = a.invite(1, 11, "linux", 1).unwrap();
+    a.db.lock().unwrap().execute("UPDATE rf_repos SET owner_id=2 WHERE id=11", &[]).unwrap();
+    assert!(matches!(a.register(&transferred, "late"), Err(Error::Denied)));
+    assert_eq!(a.claim(&token), Err(Error::Denied));
+}
+
+#[test]
+fn claims_are_atomic_and_scope_is_fixed_by_the_owner() {
+    let a = fixture();
+    let token = register(&a, "bin", 1);
+    let runner = a.runners(1, 11).unwrap()[0].id;
+    a.enqueue(1, 12, "main", OID, "linux").unwrap();
+    a.enqueue(1, 11, "main", OID, "other").unwrap();
+    assert_eq!(a.claim(&token).unwrap(), None);
+    let first = enqueue(&a);
+    let second = enqueue(&a);
+    let job = thread::scope(|scope| {
+        let worker = scope.spawn(|| a.claim(&token).unwrap());
+        let here = a.claim(&token).unwrap();
+        let there = worker.join().unwrap();
+        assert!(here.is_some() != there.is_some());
+        here.or(there).unwrap()
+    });
+    assert_eq!(job.id, first);
+    assert_eq!(job.attempt, 1);
+    assert_eq!(job.owner, "alex");
+    assert_eq!(job.name, "Alpha");
+    assert_eq!(job.oid, OID);
+    assert_eq!(job.branch, "topic/work");
+    assert_eq!(job.label, "linux");
+    assert_eq!(a.runners(1, 11).unwrap()[0].active, 1);
+    assert_eq!(a.pause(2, 11, runner, true), Err(Error::Denied));
+    a.pause(1, 11, runner, true).unwrap();
+    a.heartbeat(&token, first, 1).unwrap();
+    a.finish(&token, first, 1, true).unwrap();
+    assert_eq!(a.claim(&token).unwrap(), None);
+    a.pause(1, 11, runner, false).unwrap();
+    assert_eq!(a.claim(&token).unwrap().unwrap().id, second);
+    assert_eq!(a.cancel(1, 11, second), Err(Error::Conflict));
+    a.finish(&token, second, 1, false).unwrap();
+    assert_eq!(a.get(3, 11, first).unwrap().status, "success");
+    assert_eq!(a.get(3, 11, second).unwrap().status, "failed");
+    assert_eq!(a.get(1, 12, second), Err(Error::Missing));
+    let third = enqueue(&a);
+    assert_eq!(a.cancel(3, 11, third), Err(Error::Denied));
+    a.cancel(2, 11, third).unwrap();
+    assert_eq!(a.runs(1, 11).unwrap()[0].status, "cancelled");
+    assert_eq!(a.claim(&token).unwrap(), None);
+}
+
+#[test]
+fn membership_revocation_cannot_resurrect_a_reassigned_slot() {
+    let a = fixture();
+    let token = register(&a, "worker", 1);
+    let first = enqueue(&a);
+    let waiting = enqueue(&a);
+    assert_eq!(a.claim(&token).unwrap().unwrap().id, first);
+    a.db.lock().unwrap().execute("DELETE FROM rf_members WHERE user_id=2", &[]).unwrap();
+    let second = a.enqueue(1, 11, "main", OID, "linux").unwrap();
+    assert_eq!(a.claim(&token).unwrap().unwrap().id, second);
+    a.db.lock().unwrap().execute("INSERT INTO rf_members VALUES(2,11,1)", &[]).unwrap();
+    assert_eq!(a.get(1, 11, first).unwrap().status, "failed");
+    assert_eq!(a.get(1, 11, waiting).unwrap().status, "failed");
+    assert_eq!(a.heartbeat(&token, first, 1), Err(Error::Conflict));
+    assert_eq!(a.finish(&token, first, 1, true), Err(Error::Conflict));
+    assert_eq!(a.runners(1, 11).unwrap()[0].active, 1);
+    let pending = enqueue(&a);
+    a.db.lock().unwrap().execute("UPDATE rf_members SET can_write=0 WHERE user_id=2", &[]).unwrap();
+    assert_eq!(a.get(1, 11, pending).unwrap().status, "failed");
+    assert_eq!(a.enqueue(2, 11, "main", OID, "linux"), Err(Error::Denied));
+}
+
+#[test]
+fn stale_attempts_are_rejected_even_for_the_same_runner() {
+    let a = fixture();
+    let token = register(&a, "bin", 2);
+    let other = register(&a, "other", 1);
+    let id = enqueue(&a);
+    a.claim(&token).unwrap().unwrap();
+    assert_eq!(a.heartbeat(&other, id, 1), Err(Error::Conflict));
+    assert_eq!(a.append_log(&other, id, 1, 0, "denied"), Err(Error::Conflict));
+    assert_eq!(a.finish(&other, id, 1, true), Err(Error::Conflict));
+    a.append_log(&token, id, 1, 0, "first").unwrap();
+    expire(&a, id);
+    assert_eq!(a.get(2, 11, id).unwrap().status, "queued");
+    assert_eq!(a.heartbeat(&token, id, 1), Err(Error::Conflict));
+    assert_eq!(a.claim(&token).unwrap().unwrap().attempt, 2);
+    assert_eq!(a.finish(&token, id, 1, true), Err(Error::Conflict));
+    assert_eq!(a.append_log(&token, id, 1, 5, "old"), Err(Error::Conflict));
+    a.append_log(&token, id, 2, 0, "second").unwrap();
+    let run = a.get(3, 11, id).unwrap();
+    assert!(run.log.contains("first") && run.log.contains("second"));
+    assert!(a.runs(1, 11).unwrap()[0].log.is_empty());
+    let runner = a.runners(1, 11).unwrap()[0].id;
+    a.revoke(1, 11, runner).unwrap();
+    assert_eq!(a.finish(&token, id, 2, false), Err(Error::Denied));
+    assert_eq!(a.claim(&other).unwrap().unwrap().attempt, MAX_ATTEMPTS);
+    expire(&a, id);
+    assert_eq!(a.claim(&other).unwrap(), None);
+    assert_eq!(a.get(1, 11, id).unwrap().status, "failed");
+    assert_eq!(a.finish(&other, id, MAX_ATTEMPTS, true), Err(Error::Conflict));
+}
+
+#[test]
+fn log_offsets_count_bytes_and_both_limits_are_enforced() {
+    let a = fixture();
+    let token = register(&a, "bin", 2);
+    let id = enqueue(&a);
+    let second = enqueue(&a);
+    a.claim(&token).unwrap().unwrap();
+    a.claim(&token).unwrap().unwrap();
+    assert_eq!(a.runners(1, 11).unwrap()[0].active, 2);
+    a.append_log(&token, id, 1, 0, "я").unwrap();
+    assert_eq!(a.append_log(&token, id, 1, 1, "x"), Err(Error::Conflict));
+    a.append_log(&token, id, 1, 2, "x").unwrap();
+    assert_eq!(a.get(2, 11, id).unwrap().log, "яx");
+    assert_eq!(a.append_log(&token, id, 1, 3, "a\0b"), Err(Error::Invalid));
+    assert_eq!(a.append_log(&token, id, 1, 3, &"a".repeat(CHUNK_BYTES+1)), Err(Error::Invalid));
+    let chunk = "b".repeat(CHUNK_BYTES);
+    for i in 0..8 {
+        a.append_log(&token, second, 1, i * CHUNK_BYTES as i64, &chunk).unwrap();
+    }
+    assert_eq!(a.get(1, 11, second).unwrap().log.len(), LOG_BYTES as usize);
+    assert_eq!(a.append_log(&token, second, 1, LOG_BYTES, "x"), Err(Error::Invalid));
+    a.finish(&token, id, 1, true).unwrap();
+    assert_eq!(a.append_log(&token, id, 1, 3, "late"), Err(Error::Conflict));
+    assert_eq!(a.finish(&token, id, 1, false), Err(Error::Conflict));
+}

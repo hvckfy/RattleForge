@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from html.parser import HTMLParser
 from http.client import HTTPConnection
 from http.cookies import SimpleCookie
+import json
 from pathlib import Path
 import secrets
 import socket
@@ -41,11 +42,16 @@ class Controls(HTMLParser):
         return matches[0]
 
 
-def invitation(html, route):
+def readonly_value(html):
     links = [c["value"] for c in Controls(html).controls if "readonly" in c and "value" in c]
-    check(len(links) == 1, "Expected a single invitation")
-    link = urlsplit(links[0])
-    check(links[0].startswith(ORIGIN + "/") and link.path == route, "Bad invitation destination")
+    check(len(links) == 1, "Expected a single readonly value")
+    return links[0]
+
+
+def invitation(html, route):
+    destination = readonly_value(html)
+    link = urlsplit(destination)
+    check(destination.startswith(ORIGIN + "/") and link.path == route, "Bad invitation destination")
     tokens = parse_qs(link.query).get("invite", [])
     check(len(tokens) == 1, "Expected one invitation code")
     return route + "?" + link.query, tokens[0]
@@ -109,6 +115,32 @@ class Browser:
         return html
 
 
+def runner_post(route, expected, token=None, body=b""):
+    """Use a separate HTTP client with no browser session or automatic redirects."""
+    headers = {"Host": "forge.example", "Connection": "close"}
+    if token is not None:
+        headers["Authorization"] = "Bearer " + token
+    if isinstance(body, dict):
+        body = urlencode(body).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    elif body:
+        headers["Content-Type"] = "text/plain; charset=utf-8"
+    client = HTTPConnection(*ADDRESS, timeout=15)
+    try:
+        client.request("POST", "/_runner/" + route, body=body, headers=headers)
+        response = client.getresponse()
+        payload = response.read()
+    finally:
+        client.close()
+    check(response.status == expected, f"Runner {route.partition('?')[0]} gave {response.status}, expected {expected}")
+    if expected in (200, 204):
+        check(response.getheader("Cache-Control") == "no-store", "Runner reply can be cached")
+    if expected == 200:
+        return json.loads(payload)
+    if expected == 204:
+        check(not payload, "Unexpected runner response body")
+
+
 @contextmanager
 def running(binary, root, password):
     # Refuse an occupied port before preparing the disposable instance.
@@ -123,7 +155,7 @@ def running(binary, root, password):
     }
     subprocess.run([binary, "bootstrap", "alice"], check=True, timeout=30, cwd=root,
                    env=dict(env, RF_BOOTSTRAP_PASSWORD=password))
-    process = subprocess.Popen([binary, "serve"], cwd=root, env=env)
+    process = subprocess.Popen([binary, "serve"], cwd=root, env=dict(env, RF_RUNNER_KEY=secrets.token_hex(32)))
     try:
         deadline = time.monotonic() + 20
         while True:
@@ -147,35 +179,40 @@ def running(binary, root, password):
             process.wait(timeout=5)
 
 
-def repository_content(owner, root):
-    # Direct local push keeps the web fixture independent of Git HTTP and sshd.
-    stores = list((root / "repos").glob("*.git"))
-    check(len(stores) == 1 and stores[0].stem.isdigit(), "Expected the first numeric bare repository")
-    client = root / "client"
-    client.mkdir()
+def git(root, *args):
     env = {
         "PATH": "/usr/bin:/bin", "HOME": str(root), "LC_ALL": "C",
         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "Alice", "GIT_AUTHOR_EMAIL": "alice@example.invalid",
         "GIT_COMMITTER_NAME": "Alice", "GIT_COMMITTER_EMAIL": "alice@example.invalid",
     }
+    return subprocess.run(["git", *args], env=env, cwd=root / "client", check=True, timeout=15,
+                          capture_output=True).stdout.strip()
 
-    def git(*args):
-        subprocess.run(["git", *args], env=env, cwd=client, check=True, timeout=15,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
-    git("init", "--initial-branch=main", "--template=")
+def repository_content(owner, root):
+    # Direct local push keeps the web fixture independent of Git HTTP and sshd.
+    stores = list((root / "repos").glob("*.git"))
+    check(len(stores) == 1 and stores[0].stem.isdigit(), "Expected the first numeric bare repository")
+    client = root / "client"
+    client.mkdir()
+    git(root, "init", "--initial-branch=main", "--template=")
+    git(root, "remote", "add", "origin", str(stores[0]))
     (client / "README.md").write_text("# Test <project>\n", encoding="utf-8")
-    git("add", "README.md")
-    git("commit", "-m", "First revision")
-    git("branch", "feature/one")
+    git(root, "add", "README.md")
+    git(root, "commit", "-m", "First revision")
+    git(root, "branch", "feature/one")
     (client / "docs").mkdir()
     name = "docs/a+b & 1.txt"
     (client / name).write_text("A < B && B > C\n", encoding="utf-8")
     (client / "two\nlines").touch()
-    git("add", "--all")
-    git("commit", "-m", "Documentation update")
-    git("push", str(stores[0]), "main", "feature/one")
+    git(root, "add", "--all")
+    git(root, "commit", "-m", "Documentation update")
+    git(root, "checkout", "-b", "feature/next")
+    (client / "review.txt").write_text("Review <file>\n", encoding="utf-8")
+    git(root, "add", "review.txt")
+    git(root, "commit", "-m", "Ready for review")
+    git(root, "push", "origin", "main", "feature/one", "feature/next")
 
     page = owner.request(PRIVATE)
     check("Test &lt;project&gt;" in page and "управляющим символом" in page, "Tree or README missing")
@@ -239,6 +276,30 @@ def join(owner, member, role):
     member.request(PRIVATE + "/members", status=403)
 
 
+def activity(browser, count, email="alice@example.invalid"):
+    page = browser.request("/activity", {"email": email})
+    check(f"<h2>Коммиты · {count}</h2>" in page, "Unexpected visible commit count")
+    check("Неполный результат" not in page and page.count('<li class="level') == 84,
+          "Incomplete 12-week activity grid")
+
+
+def start_review(owner, member):
+    pulls = PRIVATE + "/pulls"
+    item = pulls + "/1"
+    fields = {"title": "Check <changes>", "head": "feature/next", "base": "main"}
+    owner.request(pulls, dict(fields, head="main"), status=409)
+    owner.request(pulls, fields, redirect=item)
+    owner.request(pulls, fields, status=409)
+    page = member.request(pulls)
+    check("Check &lt;changes&gt;" in page and "Создать запрос" not in page, "Wrong read-only review list")
+    page = member.request(item)
+    check("+Review &lt;file&gt;" in page and "/merge" not in page and "/comment" not in page,
+          "Wrong read-only diff or controls")
+    member.request(pulls, fields, status=403)
+    member.request(item + "/comment", {"body": "Denied"}, multiline=True, status=403)
+    member.request(item + "/merge", {}, status=403)
+
+
 def discussion(owner, member):
     issues = PRIVATE + "/issues"
     item = issues + "/1"
@@ -255,6 +316,9 @@ def discussion(owner, member):
     check("&lt;/textarea&gt;" in draft, "Invalid comment lost its escaped draft")
 
     join(owner, member, "read")
+    activity(member, 3)
+    start_review(owner, member)
+    member.request(PRIVATE + "/actions", {"branch": "main", "label": "linux"}, status=403)
     check("Новая задача" not in member.request(issues), "Read-only issue list exposes write controls")
     check('name="stage"' not in member.request(board), "Read-only board exposes write controls")
     member.request(issues, {"title": "Denied"}, status=403)
@@ -277,11 +341,87 @@ def discussion(owner, member):
     check("К работе" in owner.request(issues), "Reopening an issue failed")
 
 
+def review(owner, member, root):
+    pulls = PRIVATE + "/pulls"
+    item = pulls + "/1"
+    base = git(root, "rev-parse", "main").decode()
+    head = git(root, "rev-parse", "HEAD").decode()
+    page = member.request(item + "?line=1")
+    check(base in page and head in page and "/comment?line=1" in page, "Review lost the selected line")
+    note = {"body": "Question <diff>\r\nNext line"}
+    member.request(item + "/comment?line=999", note, multiline=True, status=400)
+    member.request(item + "/comment?line=1", note, multiline=True, redirect=item)
+    owner.request(item + "/comment", {"body": "General reply"}, multiline=True, redirect=item)
+
+    (root / "client" / "review.txt").write_text("Changed after review\n", encoding="utf-8")
+    git(root, "commit", "-am", "Revised proposal")
+    git(root, "push", "origin", "feature/next")
+    latest = git(root, "rev-parse", "HEAD").decode()
+    page = owner.request(item)
+    check("Строка 1" in page and "Question &lt;diff&gt;\r\nNext line" in page and "General reply" in page,
+          "Missing discussion or line reference")
+    check(head in page and latest not in page and "+Review &lt;file&gt;" in page, "Review followed a moving head")
+    owner.request(item + "/merge", {}, status=409)
+    check(git(root, "ls-remote", "origin", "refs/heads/main").split()[0].decode() == base,
+          "Stale merge changed the target")
+    updated = pulls + "/2"
+    member.request(pulls, {"title": "Revised", "head": "feature/next", "base": "main"}, redirect=updated)
+    check("+Changed after review" in owner.request(updated), "Updated diff missing")
+    owner.request(updated + "/merge", {}, redirect=updated)
+    owner.request(updated + "/merge", {}, redirect=updated)
+    check(git(root, "ls-remote", "origin", "refs/heads/main").split()[0].decode() == latest,
+          "Target did not fast-forward to the reviewed commit")
+    check("<strong>Влит</strong>" in member.request(updated) and "Revised proposal" in owner.request(PRIVATE + "/commits"),
+          "Merged history and review status disagree")
+    member.request(updated + "/comment", note, multiline=True, status=409)
+    activity(member, 4)
+    git(root, "checkout", "-b", "feature/empty")
+    git(root, "commit", "--allow-empty", "-m", "Unchanged tree")
+    git(root, "push", "origin", "feature/empty")
+    owner.request(pulls, {"title": "No changes", "head": "feature/empty", "base": "main"}, status=409)
+
+
+def actions(owner, member, root):
+    runners = PRIVATE + "/runners"
+    runs = PRIVATE + "/actions"
+    invite = {"action": "invite", "label": "linux", "slots": "1"}
+    member.request(runners, status=403)
+    member.request(runners, invite, status=403)
+    code = readonly_value(owner.request(runners, invite))
+    registration = {"name": "worker-1", "code": code}
+    token = runner_post("register", 200, body=registration)["token"]
+    runner_post("register", 403, body=registration)
+    runner_post("claim", 403)
+    runner_post("claim", 204, token)
+    runner_id = Controls(owner.request(runners)).value("id")
+
+    member.request(runs, {"branch": "main", "label": "linux"}, redirect=runs + "/1")
+    check("В очереди" in owner.request(runs), "Manual run missing from queue")
+    job = runner_post("claim", 200, token)
+    expected = git(root, "ls-remote", "origin", "refs/heads/main").split()[0].decode()
+    check(job == {"id": 1, "attempt": 1, "owner": "alice", "name": "Demo.v1", "branch": "main",
+                  "oid": expected, "label": "linux"}, "Unexpected runner assignment")
+    check("Занято 1 из 1" in owner.request(runners), "Runner slot not occupied")
+    lease = "?id=1&attempt=1"
+    runner_post("heartbeat" + lease, 204, token)
+    chunk = "Сборка <demo>\n".encode()
+    runner_post("log" + lease + "&offset=0", 204, token, chunk)
+    runner_post("log" + lease + f"&offset={len(chunk)}", 204, token, b"Done")
+    runner_post("finish" + lease + "&success=1", 204, token)
+    page = member.request(runs + "/1")
+    check("Успешно" in page and "Сборка &lt;demo&gt;\nDone" in page, "Missing run status or escaped log")
+    owner.request(runners, {"action": "revoke", "id": runner_id}, redirect=runners)
+    runner_post("claim", 403, token)
+
+
 def revoke(owner, member):
     owner.request(PRIVATE + "/members", {"remove": "bob"}, redirect=PRIVATE + "/members")
-    for path in (PRIVATE, PRIVATE + "/issues", PRIVATE + "/issues/1", PRIVATE + "/board"):
+    for path in (PRIVATE, PRIVATE + "/issues", PRIVATE + "/issues/1", PRIVATE + "/board",
+                 PRIVATE + "/pulls", PRIVATE + "/pulls/1", PRIVATE + "/actions/1"):
         member.request(path, status=404)
     member.request(PRIVATE + "/issues/1", {"body": "After revocation"}, status=404)
+    member.request(PRIVATE + "/pulls/1/merge", {}, status=404)
+    activity(member, 0)
     check(PRIVATE not in member.request("/"), "Revoked repository is still visible")
     member.request("/alice/shared")
     member.request("/logout", {}, redirect="/login")
@@ -299,7 +439,13 @@ def main():
         with running(binary, root, password):
             owner, member = accounts(password)
             projects(owner, member, root)
+            check('name="email"' in owner.request("/activity"), "Activity form missing")
+            activity(owner, 3)
+            activity(owner, 0, "ALICE@example.invalid")
+            activity(member, 0)
             discussion(owner, member)
+            review(owner, member, root)
+            actions(owner, member, root)
             revoke(owner, member)
     print("RattleForge web smoke checks passed")
 

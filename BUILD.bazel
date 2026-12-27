@@ -6,6 +6,7 @@ rattle_binary(
     srcs = glob(["src/*.rt"]),
     deps = [
         "//forge_access:forge_access",
+        "//forge_actions:forge_actions",
         "//forge_git:forge_git",
         "//forge_git_http:forge_git_http",
         "//forge_pull:forge_pull",

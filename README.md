@@ -33,6 +33,12 @@ point it at existing Forgejo storage.
   records both commit IDs. Discussion can refer to a unified diff row.
   Fast-forward merges require the reviewed tips. Open another request if
   either branch changes.
+- **Actions** queues a branch tip for a matching external runner. Select
+  a branch and label, then open a run to see its attempt, status and log.
+  The owner can enroll, pause or revoke project runners and set their slot
+  limits in **Раннеры**. Runs start manually. The [runner](runner/README.md)
+  needs an operator-provided isolated executor for real workloads. The web
+  service never runs the project's build commands.
 
 ## First Linux validation
 
@@ -44,15 +50,15 @@ also needs GCC, make, Perl and GnuPG.
 ```sh
 bazel build //:rattleforge //forge_ssh:rattleforge_ssh
 bazel test //forge_access:access_test //forge_work:work_test //forge_git_http:http_test //forge_ssh:ssh_test
-bazel test //forge_pull:pull_test
+bazel test //forge_pull:pull_test //forge_actions:actions_test
 python3 tests/smoke.py bazel-bin/rattleforge
 ```
 
 As a dedicated service user, choose a private database and Git storage
-directory. Use a protected configuration source to supply three different
+directory. Use a protected configuration source to supply four different
 persistent, independently random secrets (for example 32 random bytes
 encoded as hex per secret). Keep them across restarts. The web service
-expects `RF_SESSION_KEY`, `RF_INVITE_KEY` and `RF_GIT_KEY`. Never pass those
+expects `RF_SESSION_KEY`, `RF_INVITE_KEY`, `RF_GIT_KEY` and `RF_RUNNER_KEY`. Never pass those
 values to clients, runners or a checked-in file.
 
 ```sh
@@ -73,9 +79,11 @@ The login cookie is Secure and HttpOnly. Browser form submissions check
 Origin, including login. Keep invitation URLs out of access logs.
 
 The initial Smart HTTP adapter buffers up to 8 MiB per request and per
-response. Use SSH for larger transfers. A new repository starts with an
-unborn `main` branch. Publish an existing local branch with
-`git push -u origin HEAD:main`. Back up both `forge.db` and the numbered
+response. Use SSH for larger transfers. A new repository defaults to `main`.
+Choose the original default branch when migrating from Forgejo. An empty
+project shows commands to transfer branches, history and tags from a local
+bare clone. LFS objects, users and discussions require separate migration.
+Back up both `forge.db` and the numbered
 bare repositories together with the service stopped.
 
 ## Design references

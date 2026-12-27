@@ -1,0 +1,142 @@
+#![dialect(Rust)]
+
+//! Manual runs and repository-scoped runner leases. This module never
+//! executes repository code. External workers receive immutable object IDs.
+mod leases;
+mod runners;
+mod runs;
+mod schema;
+#[cfg(test)]
+mod tests;
+
+use fang_api_auth::{ApiToken, TokenKey};
+use fang_sqlite::{Connection, Transaction, Value};
+use std::sync::Mutex;
+
+pub const LEASE_SECONDS: i64 = 90;
+pub const MAX_ATTEMPTS: i64 = 3;
+pub const MAX_SLOTS: i64 = 16;
+pub const LOG_BYTES: i64 = 65_536;
+pub const CHUNK_BYTES: usize = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { Invalid, Denied, Missing, Conflict, Database, Unavailable }
+
+impl From<fang_sqlite::Error> for Error {
+    fn from(error: fang_sqlite::Error) -> Self {
+        match error {
+            fang_sqlite::Error::Constraint => Error::Conflict,
+            _ => Error::Database,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Run {
+    pub id: i64,
+    pub branch: String,
+    pub oid: String,
+    pub label: String,
+    pub author: String,
+    pub status: String,
+    pub attempt: i64,
+    pub runner: String,
+    /// Only populated by get. Earlier attempts are retained after timeouts.
+    pub log: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Runner {
+    pub id: i64,
+    pub name: String,
+    pub label: String,
+    pub slots: i64,
+    pub active: i64,
+    pub paused: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Job {
+    pub id: i64,
+    pub attempt: i64,
+    pub owner: String,
+    pub name: String,
+    pub branch: String,
+    pub oid: String,
+    pub label: String,
+}
+
+pub struct Actions {
+    db: Mutex<Connection>,
+    key: TokenKey,
+}
+
+fn text(v: &str) -> Value { Value::Text(String::from(v)) }
+
+fn valid_name(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 64 &&
+        v.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+}
+
+fn first(rows: &[Vec<Value>], missing: Error) -> Result<&[Value], Error> {
+    match rows {
+        [] => Err(missing),
+        [row] => Ok(row.as_slice()),
+        _ => Err(Error::Database),
+    }
+}
+
+fn integer(rows: &[Vec<Value>]) -> Result<i64, Error> {
+    match first(rows, Error::Database)? {
+        [Value::Integer(n)] => Ok(*n),
+        _ => Err(Error::Database),
+    }
+}
+
+fn changed(tx: &mut Transaction<'_>, missing: Error) -> Result<(), Error> {
+    if integer(&tx.query("SELECT changes()", &[])?)? != 1 { return Err(missing); }
+    Ok(())
+}
+
+fn owner(tx: &mut Transaction<'_>, viewer: i64, repo: i64) -> Result<(), Error> {
+    let rows = tx.query("SELECT 1 FROM rf_repos WHERE ready=1 AND owner_id=? AND id=?",
+        &[Value::Integer(viewer), Value::Integer(repo)])?;
+    first(&rows, Error::Denied)?;
+    Ok(())
+}
+
+impl Actions {
+    pub fn new(path: &str, key: &[u8]) -> Result<Self, Error> {
+        Self::open(Connection::file(path, 1500)?, key)
+    }
+
+    fn open(mut db: Connection, key: &[u8]) -> Result<Self, Error> {
+        let key = TokenKey::import(key).map_err(|_| Error::Invalid)?;
+        schema::install(&mut db)?;
+        Ok(Self { db: Mutex::new(db), key })
+    }
+
+    fn transaction<T, F: FnOnce(&mut Transaction<'_>) -> Result<T, Error>>(&self, action: F) -> Result<T, Error> {
+        let mut db = self.db.lock().map_err(|_| Error::Unavailable)?;
+        let mut tx = db.transaction()?;
+        let result = action(&mut tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn tag(&self, token: &ApiToken) -> Result<Value, Error> {
+        let digest = self.key.digest(token).map_err(|_| Error::Unavailable)?;
+        Ok(Value::Blob(digest.as_bytes().to_vec()))
+    }
+
+    fn digest(&self, wire: &str) -> Result<Value, Error> {
+        let token = ApiToken::parse(wire.as_bytes()).map_err(|_| Error::Denied)?;
+        self.tag(&token)
+    }
+
+    fn issue(&self) -> Result<(String, Value), Error> {
+        let token = ApiToken::generate().map_err(|_| Error::Unavailable)?;
+        let wire = std::str::from_utf8(token.as_bytes()).map_err(|_| Error::Unavailable)?;
+        Ok((String::from(wire), self.tag(&token)?))
+    }
+}
