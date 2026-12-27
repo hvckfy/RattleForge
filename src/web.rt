@@ -131,6 +131,7 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
     if path == "/users" || path == "/tokens" || path == "/revoke" {
         return views::account(&viewer, path, post);
     }
+    if path == "/activity" { return crate::activity::show(&viewer, req, post); }
     if path == "/new" { return projects::create(&viewer, req, post); }
     if path == "/" || path == "/mine" { return views::home(&viewer, path == "/mine", req); }
 
@@ -161,11 +162,11 @@ fn protect(reply: Reply) -> Reply {
 
 pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     app.get(b"/style.css", |_, _| Response::binary(Status::Ok, b"text/css; charset=utf-8", style::CSS.as_bytes().to_vec()))?;
-    let get = ["/", "/mine", "/register", "/login", "/join", "/users", "/tokens", "/new",
+    let get = ["/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new",
         "/:owner/:project", "/:owner/:project/file", "/:owner/:project/commits",
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/board",
         "/:owner/:project/issues/:number", "/:owner/:project/pulls", "/:owner/:project/pulls/:number"];
-    let post = ["/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new",
+    let post = ["/activity", "/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new",
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/issues/:number",
         "/:owner/:project/pulls", "/:owner/:project/pulls/:number/comment", "/:owner/:project/pulls/:number/merge"];
     for (method, routes) in [("GET", &get[..]), ("POST", &post[..])] {

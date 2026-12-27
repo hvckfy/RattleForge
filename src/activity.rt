@@ -1,0 +1,60 @@
+use crate::views::{h, page};
+use crate::web::{Reply, Viewer, access, value};
+use fang::{ApplicationError as Error, Request};
+use fang_sqlite::Value;
+use std::time::{Duration, Instant};
+
+// This view is opt-in. The directory never walks every repository's history.
+pub fn show(v: &Viewer, req: &Request, post: bool) -> Reply {
+    let title = "Частота коммитов";
+    let email = if post {
+        value(&req.form_values().map_err(|_| Error::BadRequest)?, "email")?
+    } else { String::new() };
+    let mut html = format!(r#"<h1>Частота коммитов</h1>
+<p>За 12 недель по всем доступным репозиториям. Укажите адрес автора из настроек Git.</p>
+<form class="row" method="post" action="/activity">
+<label>Электронная почта<input type="email" name="email" value="{}" required maxlength="254"></label>
+<button class="primary">Показать</button></form>"#, h(&email));
+    if !post { return page(v, None, title, &html); }
+    if email.is_empty() || email.len() > 254 || !email.contains('@') { return Err(Error::BadRequest); }
+    let mut db = forge_work::open(&v.state.db).map_err(|_| Error::ServiceUnavailable)?;
+    let rows = db.query("SELECT unixepoch()/86400, date('now','-83 days'), date('now')", &[])
+        .map_err(|_| Error::ServiceUnavailable)?;
+    let [Value::Integer(today), Value::Text(first), Value::Text(last)] =
+        rows.first().ok_or(Error::Internal)?.as_slice() else { return Err(Error::Internal); };
+    drop(db);
+    let repositories = v.state.access.repos(v.token).map_err(access)?;
+    let mut completed = 0;
+    let mut days = [0i64; 84];
+    let start = Instant::now();
+    for r in &repositories {
+        if start.elapsed() >= Duration::from_secs(15) { break; }
+        let store = forge_git::repo_path(&v.state.root, r.id).map_err(|_| Error::Internal)?;
+        let Ok(counts) = forge_git::activity(&store, &email, *today) else { continue; };
+        if counts.len() != days.len() { continue; }
+        for i in 0..days.len() { days[i] = days[i].saturating_add(counts[i]); }
+        completed += 1;
+    }
+
+    // Do not return old private data if visibility changed during the scan.
+    if v.state.access.repos(v.token).map_err(access)? != repositories { return Err(Error::Conflict); }
+    let mut total = 0i64;
+    let mut cells = String::new();
+    for i in 0..days.len() {
+        let n = days[i];
+        total = total.saturating_add(n);
+        let level = if n == 0 { 0 } else if n < 3 { 1 } else if n < 7 { 2 } else { 3 };
+        let age = days.len() - 1 - i;
+        cells.push_str(&format!(r#"<li class="level{}" title="Дней назад · {}. Коммитов · {}"><span>{}</span></li>"#,
+            level, age, n, n));
+    }
+    if completed != repositories.len() {
+        html.push_str(&format!(r#"<p class="notice">Неполный результат. Обработано {} из {} репозиториев. Часть истории недоступна или превышен лимит.</p>"#,
+            completed, repositories.len()));
+    }
+    html.push_str(&format!(r#"<h2>Коммиты · {}</h2><p>{} — {} UTC</p>
+<ol class="heat" aria-label="Коммиты по дням, от старых к новым">{}</ol>
+<p>Один столбец — семь дней. Один коммит в нескольких ветках одного проекта учитывается один раз.</p>"#,
+        total, h(first), h(last), cells));
+    page(v, None, title, &html)
+}

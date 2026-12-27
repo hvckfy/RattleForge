@@ -11,6 +11,7 @@ rattle_binary(
         "//forge_pull:forge_pull",
         "//forge_work:forge_work",
         "@fang//:fang",
+        "@fang_sqlite//:fang_sqlite",
         "@rattle//library/std",
     ],
     cc_deps = [],

@@ -2,6 +2,7 @@
 
 // HTTP/1 on loopback. Only the trusted TLS proxy should reach this listener.
 mod web;
+mod activity;
 mod views;
 mod projects;
 mod pulls;

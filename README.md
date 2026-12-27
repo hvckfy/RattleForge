@@ -21,6 +21,9 @@ point it at existing Forgejo storage.
   projects. Browse branches, files, recent commits and the root README.
   The preview escapes text and supports headings and fenced code blocks.
   See [Git limits](forge_git/README.md).
+- **Частота коммитов** counts author-email matches across visible repositories
+  for 84 UTC days on demand. A partial result is labeled when the scan runs
+  out of time or a repository exceeds its history or output limit.
 - **Доступ к Git** issues one revocable HTTPS token per user and manages
   Ed25519 public keys. [OpenSSH](forge_ssh/README.md) runs separately.
   The SSH clone URL assumes the web hostname, user `git` and port 22.
