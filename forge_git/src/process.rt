@@ -1,0 +1,56 @@
+//! All invocations use a fresh environment, an argument vector and a private
+//! process group. Never publish Git's stderr, which can include server paths.
+
+use crate::Error;
+use rattle_process::{Buffer, Child, Command, Group, Keep, Progress, Stdio, signal, status};
+use std::time::{Duration, Instant};
+
+pub(crate) fn git() -> Command {
+    let mut cmd = Command::new(b"git");
+    cmd.env(b"PATH", b"/usr/bin:/bin")
+        .env(b"LC_ALL", b"C")
+        .env(b"GIT_CONFIG_NOSYSTEM", b"1")
+        .env(b"GIT_CONFIG_GLOBAL", b"/dev/null")
+        .env(b"GIT_TERMINAL_PROMPT", b"0")
+        .env(b"GIT_NO_REPLACE_OBJECTS", b"1")
+        .cwd(b"/")
+        .stdin(Stdio::Null)
+        .stdout(Stdio::Pipe)
+        .stderr(Stdio::Pipe)
+        .group(Group::NewGroup)
+        .arg(b"--no-pager")
+        .arg(b"-c").arg(b"core.hooksPath=/dev/null");
+    cmd
+}
+
+fn cancel(child: &mut Child) {
+    if child.signal_group(signal::SIGKILL).is_err() {
+        let _ = child.signal(signal::SIGKILL);
+    }
+    drop(child.take_stdout());
+    drop(child.take_stderr());
+    let _ = child.wait();
+}
+
+pub(crate) fn run(cmd: &Command, limit: usize) -> Result<Vec<u8>, Error> {
+    let now = Instant::try_now().map_err(|_| Error::Io)?;
+    let deadline = now.checked_add(Duration::from_secs(10)).ok_or(Error::Io)?;
+    let mut child = cmd.spawn().map_err(|_| Error::Spawn)?;
+    let mut out = Buffer::new(Keep::Head(limit));
+    let mut err = Buffer::new(Keep::Nothing);
+    match child.communicate(&mut out, &mut err, Some(deadline)) {
+        Ok(Progress::Exited(code)) => {
+            if !status::success(code) { return Err(Error::Git); }
+            if out.total() != out.bytes().len() as u64 { return Err(Error::Limit); }
+            Ok(out.into_bytes())
+        }
+        Ok(Progress::TimedOut) => {
+            cancel(&mut child);
+            Err(Error::Timeout)
+        }
+        Err(_) => {
+            cancel(&mut child);
+            Err(Error::Io)
+        }
+    }
+}

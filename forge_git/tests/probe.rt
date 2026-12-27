@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+
+use forge_git::{Error, MAX_BLOB_BYTES, MAX_COMMITS, blob, branches, init_bare, log, readme,
+    repo_path, resolve, tree, version};
+
+const ID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn input_checks() {
+    assert!(version().unwrap().starts_with("git version "));
+    assert_eq!(repo_path("/srv/git/", 42).unwrap().as_str(), "/srv/git/42.git");
+    for root in ["", "relative", "/srv/../git", "/srv//git", "/srv/./git", "/srv/\0git"] {
+        assert_eq!(repo_path(root, 1), Err(Error::InvalidInput));
+    }
+    assert_eq!(repo_path("/srv/git", 0), Err(Error::InvalidInput));
+    assert_eq!(repo_path("/srv/git", -1), Err(Error::InvalidInput));
+    for branch in ["", "--help", "../main", "main~", "a..b", "tag^{}", "a:b", "a@{1}",
+        "two words", ".hidden", "a/.bad", "a//b", "a.lock", "a.lock/b", "a\nb", "a\0b"] {
+        assert_eq!(resolve("/missing", branch), Err(Error::InvalidInput));
+    }
+    for bad in ["HEAD", "--all", "1234567", "0123456789abcdef0123456789abcdef0123456g"] {
+        assert_eq!(tree("/missing", bad, ""), Err(Error::InvalidInput));
+        assert_eq!(log("/missing", bad, 1), Err(Error::InvalidInput));
+        assert_eq!(blob("/missing", bad, "a"), Err(Error::InvalidInput));
+    }
+    for path in ["/etc/passwd", ".", "..", "a/../b", "a//b", "a/./b", "a/", "a\0b"] {
+        assert_eq!(tree("/missing", ID, path), Err(Error::InvalidInput));
+        assert_eq!(blob("/missing", ID, path), Err(Error::InvalidInput));
+    }
+    assert_eq!(blob("/missing", ID, ""), Err(Error::InvalidInput));
+    assert_eq!(log("/missing", ID, MAX_COMMITS + 1), Err(Error::Limit));
+}
+
+fn snapshot(repo: &str, first: &str, tip: &str) {
+    let heads = branches(repo).unwrap();
+    assert_eq!(heads.len(), 2);
+    assert_eq!(heads[0].name.as_str(), "feature/one");
+    assert_eq!(heads[0].oid.as_str(), first);
+    assert_eq!(heads[1].name.as_str(), "main");
+    assert_eq!(heads[1].oid.as_str(), tip);
+    assert_eq!(resolve(repo, "feature/one").unwrap().as_str(), first);
+    assert_eq!(resolve(repo, "main").unwrap().as_str(), tip);
+    assert_eq!(resolve(repo, "tag-only"), Err(Error::Git));
+    assert_eq!(init_bare(repo, "main"), Err(Error::InvalidInput));
+    assert!(log(repo, tip, 0).unwrap().is_empty());
+    assert_eq!(log(repo, tip, 1).unwrap().len(), 1);
+    let history = log(repo, tip, 10).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].oid.as_str(), tip);
+    assert_eq!(history[1].oid.as_str(), first);
+    assert_eq!(history[0].author.as_str(), "Test Person");
+    assert_eq!(history[0].timestamp, 1700000000);
+    assert_eq!(history[0].subject.as_str(), "Second commit");
+    assert_eq!(history[1].subject.as_str(), "First commit");
+    let root = tree(repo, tip, "").unwrap();
+    assert!(root.iter().any(|e| e.name.as_str() == "docs" && e.kind.as_str() == "tree"
+        && e.mode.as_str() == "040000" && e.oid.len() == tip.len()));
+    let docs = tree(repo, tip, "docs").unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].name.as_str(), "-a b\tc\nфайл");
+    assert_eq!(docs[0].kind.as_str(), "blob");
+    assert_eq!(docs[0].mode.as_str(), "100644");
+    assert_eq!(blob(repo, tip, "docs/-a b\tc\nфайл").unwrap().as_slice(), b"\0\xff\x01");
+    assert_eq!(blob(repo, tip, "link").unwrap().as_slice(), b"/etc/passwd");
+    assert_eq!(blob(repo, tip, "empty").unwrap().len(), 0);
+    assert_eq!(blob(repo, tip, "boundary").unwrap().len(), MAX_BLOB_BYTES);
+    assert_eq!(blob(repo, tip, "large"), Err(Error::Limit));
+    assert!(blob(repo, tip, "docs").is_err());
+    assert!(blob(repo, tip, "missing").is_err());
+    assert_eq!(readme(repo, first).unwrap(), None);
+    assert_eq!(readme(repo, tip).unwrap().unwrap().as_slice(), b"# Version 2\n");
+}
+
+fn main() {
+    let Some(mode) = std::env::args().nth(1) else {
+        input_checks();
+        println!("Git version and input checks passed");
+        return;
+    };
+    let root = std::env::args().nth(2).unwrap();
+    let repo = repo_path(&root, 7).unwrap();
+    match mode.as_str() {
+        "init" => {
+            init_bare(&repo, "main").unwrap();
+            assert!(branches(&repo).unwrap().is_empty());
+            init_bare(&repo, "main").unwrap();
+            assert_eq!(init_bare(&repo, "other"), Err(Error::InvalidInput));
+        }
+        "snapshot" => snapshot(&repo, &std::env::args().nth(3).unwrap(), &std::env::args().nth(4).unwrap()),
+        "symlink" => assert_eq!(branches(&repo), Err(Error::InvalidInput)),
+        "too-many-branches" => assert_eq!(branches(&repo), Err(Error::Limit)),
+        "too-many-entries" => assert_eq!(tree(&repo, &std::env::args().nth(3).unwrap(), ""), Err(Error::Limit)),
+        "non-utf8" => assert_eq!(tree(&repo, &std::env::args().nth(3).unwrap(), ""), Err(Error::InvalidData)),
+        _ => panic!("unknown probe mode"),
+    }
+}

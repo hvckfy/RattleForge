@@ -1,0 +1,61 @@
+use crate::Error;
+use std::fs;
+
+pub(crate) fn oid(value: &[u8]) -> bool {
+    (value.len() == 40 || value.len() == 64) && value.iter().all(|b| b.is_ascii_hexdigit())
+}
+
+// Use branch names literally under refs/heads/. Reject Git's revision
+// operators and invalid components before invoking any subcommand.
+pub(crate) fn branch(value: &[u8]) -> bool {
+    if value.is_empty() || value.len() > 1024 || value.starts_with(b"-")
+        || value.ends_with(b".") || value == b"HEAD" || value == b"@" {
+        return false;
+    }
+    for i in 0..value.len() {
+        let b = value[i];
+        if b <= 32 || b == 127 || b"~^:?*[\\".contains(&b)
+            || value[i..].starts_with(b"..") || value[i..].starts_with(b"@{") {
+            return false;
+        }
+    }
+    for part in value.split(|b| *b == b'/') {
+        if part.is_empty() || part.starts_with(b".") || part.ends_with(b".lock") {
+            return false;
+        }
+    }
+    true
+}
+
+// Git tree paths are bytes inside a commit. Whitespace, newlines and
+// leading hyphens are legal. Never join these paths onto the filesystem.
+pub(crate) fn relative(path: &[u8]) -> bool {
+    if path.is_empty() || path.len() > 4095 || path.contains(&0) { return false; }
+    for part in path.split(|b| *b == b'/') {
+        if part.is_empty() || part == b"." || part == b".." { return false; }
+    }
+    true
+}
+
+pub(crate) fn absolute(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.starts_with(b"/") && b.len() <= 4095 && relative(&b[1..])
+        && b.iter().all(|c| *c >= 32 && *c != 127)
+}
+
+fn directory(path: &str) -> Result<(), Error> {
+    let meta = fs::symlink_metadata(path).map_err(|_| Error::Io)?;
+    if meta.is_symlink() || !meta.is_dir() { return Err(Error::InvalidInput); }
+    Ok(())
+}
+
+// The service owns this stable directory hierarchy. Metadata checks reject
+// existing links, but cannot protect against a concurrent local rename.
+pub(crate) fn storage(repo: &str, creating: bool) -> Result<(), Error> {
+    if !absolute(repo) { return Err(Error::InvalidInput); }
+    for i in 1..repo.len() {
+        if repo.as_bytes()[i] == b'/' { directory(&repo[..i])?; }
+    }
+    if !creating { directory(repo)?; }
+    Ok(())
+}

@@ -1,0 +1,206 @@
+#![dialect(Rust)]
+
+//! Bounded access to local bare repositories with system Git.
+//! Resolve a branch once per view and reuse that commit ID for all reads.
+//! The caller supplies an authorized repository under a service-owned root.
+
+mod parse;
+mod process;
+mod validate;
+
+use self::process::{git, run};
+use rattle_process::Command;
+use std::fs::{self, DirBuilder};
+use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+pub const MAX_BLOB_BYTES: usize = 1_048_576;
+pub const MAX_COMMITS: usize = 100;
+pub const MAX_BRANCHES: usize = 1024;
+pub const MAX_ENTRIES: usize = 4096;
+const MAX_LIST_BYTES: usize = 1_048_576;
+
+/// No repository path, Git diagnostics or request data escape in errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { InvalidInput, Limit, Spawn, Io, Timeout, Git, InvalidData }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    pub name: String,
+    pub oid: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub oid: String,
+    pub author: String,
+    pub subject: String,
+    /// Author time in seconds since the Unix epoch.
+    pub timestamp: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub oid: String,
+    /// Git's object type, including "commit" for a submodule.
+    pub kind: String,
+    pub mode: String,
+}
+
+pub fn version() -> Result<String, Error> {
+    let mut cmd = git();
+    cmd.arg(b"--version");
+    let raw = run(&cmd, 256)?;
+    Ok(parse::line(&raw)?.to_string())
+}
+
+/// Only the database ID becomes a filesystem component.
+pub fn repo_path(root: &str, id: i64) -> Result<String, Error> {
+    if id <= 0 || root.is_empty() || root.len() > 4095 { return Err(Error::InvalidInput); }
+    let mut path = String::from(root);
+    if !root.ends_with("/") { path.push_str("/"); }
+    path.push_str(&id.to_string());
+    path.push_str(".git");
+    if !validate::absolute(&path) { return Err(Error::InvalidInput); }
+    Ok(path)
+}
+
+/// Check the server-owned directory chain before handing it to a transport.
+pub fn check_repo_path(repo: &str) -> Result<(), Error> {
+    validate::storage(repo, false)
+}
+
+// A crash can leave an initialized but unpublished reservation. Only accept
+// the same initial branch on a private bare repository with no references.
+fn check_unpublished(repo: &str, branch: &str) -> Result<(), Error> {
+    let mut bare = repository(repo)?;
+    bare.arg(b"rev-parse").arg(b"--is-bare-repository");
+    if run(&bare, 16)?.as_slice() != b"true\n" { return Err(Error::InvalidInput); }
+    let mut head = repository(repo)?;
+    head.arg(b"symbolic-ref").arg(b"HEAD");
+    let mut expected = String::from("refs/heads/");
+    expected.push_str(branch);
+    if parse::line(&run(&head, 2048)?)? != expected.as_str() { return Err(Error::InvalidInput); }
+    let mut refs = repository(repo)?;
+    refs.arg(b"for-each-ref").arg(b"--count=1").arg(b"--format=%(objectname)");
+    if !run(&refs, 65)?.is_empty() { return Err(Error::InvalidInput); }
+    Ok(())
+}
+
+/// The parent directory must exist. Call only for the same unpublished
+/// reservation on retries. Never reinitialize a populated repository.
+pub fn init_bare(repo: &str, branch: &str) -> Result<(), Error> {
+    if !validate::branch(branch.as_bytes()) { return Err(Error::InvalidInput); }
+    validate::storage(repo, true)?;
+    let mut initial = String::from("--initial-branch=");
+    initial.push_str(branch);
+    let mut cmd = git();
+    cmd.arg(b"init").arg(b"--bare").arg(b"--quiet").arg(b"--template=")
+        .arg(initial.as_bytes()).arg(repo.as_bytes());
+    if let Err(error) = DirBuilder::new().mode(0o700).create(repo) {
+        if error.kind() != ErrorKind::AlreadyExists { return Err(Error::Io); }
+        check_repo_path(repo)?;
+        let meta = fs::symlink_metadata(repo).map_err(|_| Error::Io)?;
+        if meta.permissions().mode() & 0o077 != 0 { return Err(Error::InvalidInput); }
+        let mut entries = fs::read_dir(repo).map_err(|_| Error::Io)?;
+        if let Some(first) = entries.next() {
+            first.map_err(|_| Error::Io)?;
+            return check_unpublished(repo, branch);
+        }
+    }
+    run(&cmd, 1024)?;
+    Ok(())
+}
+
+fn repository(repo: &str) -> Result<Command, Error> {
+    check_repo_path(repo)?;
+    let mut cmd = git();
+    cmd.arg(b"--git-dir").arg(repo.as_bytes());
+    Ok(cmd)
+}
+
+pub fn branches(repo: &str) -> Result<Vec<Branch>, Error> {
+    let mut cmd = repository(repo)?;
+    let mut count = String::from("--count=");
+    count.push_str(&(MAX_BRANCHES + 1).to_string());
+    cmd.arg(b"for-each-ref").arg(b"--sort=refname").arg(count.as_bytes())
+        .arg(b"--format=%(objectname)%00%(refname:strip=2)").arg(b"refs/heads/");
+    parse::branches(&run(&cmd, MAX_LIST_BYTES)?)
+}
+
+pub fn resolve(repo: &str, branch: &str) -> Result<String, Error> {
+    if !validate::branch(branch.as_bytes()) { return Err(Error::InvalidInput); }
+    let mut name = String::from("refs/heads/");
+    name.push_str(branch);
+    let mut cmd = repository(repo)?;
+    cmd.arg(b"show-ref").arg(b"--verify").arg(b"--hash").arg(name.as_bytes());
+    let raw = run(&cmd, 65)?;
+    let id = parse::line(&raw)?;
+    if !validate::oid(id.as_bytes()) { return Err(Error::InvalidData); }
+    Ok(id.to_string())
+}
+
+pub fn log(repo: &str, oid: &str, limit: usize) -> Result<Vec<Commit>, Error> {
+    if !validate::oid(oid.as_bytes()) { return Err(Error::InvalidInput); }
+    if limit > MAX_COMMITS { return Err(Error::Limit); }
+    let mut cmd = repository(repo)?;
+    if limit == 0 { return Ok(Vec::new()); }
+    let mut count = String::from("--max-count=");
+    count.push_str(&limit.to_string());
+    cmd.arg(b"log").arg(b"--no-patch").arg(b"--no-notes")
+        .arg(b"--no-show-signature").arg(b"--encoding=UTF-8")
+        .arg(b"-z").arg(b"--format=tformat:%H%x00%at%x00%an%x00%s")
+        .arg(count.as_bytes()).arg(oid.as_bytes()).arg(b"--");
+    parse::commits(&run(&cmd, MAX_LIST_BYTES)?, limit)
+}
+
+// <oid>:<path> is a literal tree lookup. No pathspec, shell or host path
+// interpretation, including for a filename starting with ':' or '-'.
+fn object(oid: &str, path: &str) -> Result<String, Error> {
+    if !validate::oid(oid.as_bytes()) || !validate::relative(path.as_bytes()) {
+        return Err(Error::InvalidInput);
+    }
+    let mut spec = String::from(oid);
+    spec.push_str(":");
+    spec.push_str(path);
+    Ok(spec)
+}
+
+/// Immediate children only. An empty path denotes the root tree.
+pub fn tree(repo: &str, oid: &str, path: &str) -> Result<Vec<Entry>, Error> {
+    if !validate::oid(oid.as_bytes()) { return Err(Error::InvalidInput); }
+    let spec = if path.is_empty() { String::from(oid) } else { object(oid, path)? };
+    let mut cmd = repository(repo)?;
+    cmd.arg(b"ls-tree").arg(b"-z").arg(b"--full-tree").arg(spec.as_bytes());
+    parse::entries(&run(&cmd, MAX_LIST_BYTES)?)
+}
+
+/// Raw bytes. Reading a Git symlink returns its target text and never follows it.
+pub fn blob(repo: &str, oid: &str, path: &str) -> Result<Vec<u8>, Error> {
+    let spec = object(oid, path)?;
+    let mut size = repository(repo)?;
+    size.arg(b"cat-file").arg(b"-s").arg(spec.as_bytes());
+    let raw = run(&size, 32)?;
+    let len = parse::line(&raw)?.parse::<usize>().map_err(|_| Error::InvalidData)?;
+    if len > MAX_BLOB_BYTES { return Err(Error::Limit); }
+    let mut cmd = repository(repo)?;
+    cmd.arg(b"cat-file").arg(b"blob").arg(spec.as_bytes());
+    let data = run(&cmd, MAX_BLOB_BYTES)?;
+    if data.len() != len { return Err(Error::InvalidData); }
+    Ok(data)
+}
+
+/// Prefer Markdown in the root. Skip directories, submodules and symlinks.
+pub fn readme(repo: &str, oid: &str) -> Result<Option<Vec<u8>>, Error> {
+    let entries = tree(repo, oid, "")?;
+    for candidate in ["README.md", "README.markdown", "README.rst", "README.txt", "README"] {
+        for item in &entries {
+            if item.kind.as_str() == "blob" && item.mode.as_str() != "120000"
+                && item.name.as_bytes().eq_ignore_ascii_case(candidate.as_bytes()) {
+                return Ok(Some(blob(repo, oid, &item.name)?));
+            }
+        }
+    }
+    Ok(None)
+}

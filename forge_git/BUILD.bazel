@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+rattle_library(
+    name = "forge_git",
+    deps = [
+        "@rattle//library/std",
+        "@rattle_process//:rattle_process",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rattle_binary(
+    name = "git_probe",
+    root = "tests/probe.rt",
+    srcs = ["tests/probe.rt"],
+    deps = [":forge_git", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = ["rattle_process::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+)
