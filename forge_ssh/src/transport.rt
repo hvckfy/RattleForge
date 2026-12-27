@@ -1,0 +1,67 @@
+#![dialect(Rust)]
+
+use crate::Error;
+use rattle_process::{Command, Group, Progress, Stdio, signal, status};
+use std::time::{Duration, Instant};
+
+fn git(path: &str, write: bool, protocol: &str) -> Command {
+    let mut command = Command::new(b"/usr/bin/git");
+    // Command starts with an empty environment. Do not copy SSH, shell or
+    // arbitrary Git configuration variables from the incoming session.
+    command.env(b"PATH", b"/usr/bin:/bin")
+        .env(b"LC_ALL", b"C")
+        .env(b"GIT_CONFIG_GLOBAL", b"/dev/null")
+        .env(b"GIT_CONFIG_NOSYSTEM", b"1")
+        .env(b"GIT_NO_REPLACE_OBJECTS", b"1")
+        .env(b"GIT_TERMINAL_PROMPT", b"0")
+        .cwd(b"/")
+        .group(Group::NewGroup)
+        .stdin(Stdio::Inherit)
+        .stdout(Stdio::Inherit)
+        .stderr(Stdio::Null)
+        .arg(b"--no-pager")
+        .arg(b"-c").arg(b"core.hooksPath=/dev/null")
+        .arg(b"-c").arg(b"receive.fsckObjects=true")
+        .arg(b"-c").arg(b"receive.autogc=false");
+    if write {
+        command.arg(b"receive-pack");
+    } else {
+        if matches!(protocol, "version=1" | "version=2") {
+            command.env(b"GIT_PROTOCOL", protocol.as_bytes());
+        }
+        command.arg(b"upload-pack").arg(b"--strict");
+    }
+    command.arg(path.as_bytes());
+    command
+}
+
+pub(crate) fn run(path: &str, write: bool, protocol: &str) -> Result<(), Error> {
+    let now = Instant::try_now().map_err(|_| Error::Unavailable)?;
+    let deadline = now.checked_add(Duration::from_secs(1800)).ok_or(Error::Unavailable)?;
+    let mut child = git(path, write, protocol).spawn().map_err(|_| Error::Unavailable)?;
+    match child.wait_until(Some(deadline)) {
+        Ok(Progress::Exited(code)) => {
+            if status::success(code) { return Ok(()); }
+        },
+        Ok(Progress::TimedOut) | Err(_) => {
+            if child.signal_group(signal::SIGKILL).is_err() {
+                let _ = child.signal(signal::SIGKILL);
+            }
+            let _ = child.wait();
+        },
+    }
+    Err(Error::Unavailable)
+}
+
+#[test]
+fn argument_vectors_are_fixed_except_for_the_resolved_path() {
+    let path = "/srv/rattle/repos/91.git";
+    let push = git(path, true, "").argv();
+    let fetch = git(path, false, "version=2").argv();
+    assert_eq!(push[0].as_slice(), b"/usr/bin/git");
+    assert_eq!(push[push.len()-2].as_slice(), b"receive-pack");
+    assert_eq!(push[push.len()-1].as_slice(), path.as_bytes());
+    assert_eq!(fetch[fetch.len()-3].as_slice(), b"upload-pack");
+    assert_eq!(fetch[fetch.len()-2].as_slice(), b"--strict");
+    assert_eq!(fetch[fetch.len()-1].as_slice(), path.as_bytes());
+}

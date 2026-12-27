@@ -4,17 +4,19 @@ use crate::{Access, Error, Member, Repo, User, bit, digest, flag, issue, one, te
 use crate::accounts::{store_invite, valid_name};
 use fang_sqlite::{Transaction, Value};
 
-fn valid_repo(name: &str) -> bool {
+pub(crate) fn valid_repo(name: &str) -> bool {
     if name.is_empty() || name.len() > 60 || !name.as_bytes()[0].is_ascii_alphanumeric() {
         return false;
     }
-    for b in name.as_bytes() {
+    let bytes = name.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
         if !b.is_ascii_alphanumeric() && !b"._-".contains(b) { return false; }
+        if bytes[i..].starts_with(b"..") { return false; }
     }
-    !name.contains("..") && !name.to_ascii_lowercase().ends_with(".git")
+    bytes.len() < 4 || !bytes[bytes.len()-4..].eq_ignore_ascii_case(b".git")
 }
 
-fn repo_row(row: &[Value]) -> Result<Repo, Error> {
+pub(crate) fn repo_row(row: &[Value]) -> Result<Repo, Error> {
     match row {
         [Value::Integer(id), Value::Text(owner), Value::Text(name),
          Value::Integer(private), Value::Integer(write)] => Ok(Repo {
@@ -86,7 +88,7 @@ impl Access {
     }
 
     pub fn repo(&self, session: &str, owner: &str, name: &str) -> Result<Repo, Error> {
-        if !valid_name(owner) || !valid_repo(name) { return Err(Error::Denied); }
+        if !crate::valid_project_path(owner, name) { return Err(Error::Denied); }
         self.as_user(session, |tx, user| {
             let rows = tx.query("SELECT id,owner,name,private,can_write FROM rf_visible
                 WHERE viewer_id=? AND owner=? AND name=?", &[Value::Integer(user.id), text(owner), text(name)])?;
@@ -95,7 +97,7 @@ impl Access {
     }
 
     pub fn git_repo(&self, login: &str, token: &str, owner: &str, name: &str) -> Result<Repo, Error> {
-        if !valid_name(login) || !valid_name(owner) || !valid_repo(name) { return Err(Error::Denied); }
+        if !valid_name(login) || !crate::valid_project_path(owner, name) { return Err(Error::Denied); }
         let rows = self.query("SELECT v.id,v.owner,v.name,v.private,v.can_write
             FROM rf_visible v JOIN rf_git_tokens t ON t.user_id=v.viewer_id
             JOIN rf_users u ON u.id=t.user_id

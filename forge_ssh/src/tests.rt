@@ -1,0 +1,43 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[test]
+fn ordinary_git_client_forms() {
+    assert_eq!(parse("git-upload-pack 'dev-1/RattleForge.git'").unwrap(),
+        Request { owner: "dev-1", name: "RattleForge", write: false });
+    assert_eq!(parse("git-receive-pack '/dev_2/Project.v2.git'").unwrap(),
+        Request { owner: "dev_2", name: "Project.v2", write: true });
+    let longest = format!("git-receive-pack '/{}/{}.git'", "z".repeat(39), "A".repeat(60));
+    assert!(parse(&longest).unwrap().write);
+}
+
+#[test]
+fn only_one_exact_project_operand_is_allowed() {
+    for bad in [
+        "", "git-upload-archive 'a/b.git'", "git-upload-pack a/b.git",
+        "git-upload-pack 'a/b'", "git-upload-pack '/a/b.git' ",
+        "git-upload-pack '//a/b.git'", "git-upload-pack 'a/b.git'\n",
+        "git-upload-pack 'a/../b.git'", "git-upload-pack 'A/b.git'",
+        "git-upload-pack 'a/b.git.git'", "git-upload-pack 'a/b.git' 'a/c.git'",
+        "git-receive-pack -- 'a/b.git'", "git-upload-pack 'a/b b.git'",
+        "git-upload-pack 'a/д.git'", "git-upload-pack 'a/b\0.git'",
+    ] {
+        assert_eq!(parse(bad), Err(Error::Denied));
+    }
+}
+
+#[test]
+fn binding_line_is_restricted_and_contains_only_literal_words() {
+    let body = format!("AAAAC3NzaC1lZDI1NTE5AAAAI{}", "B".repeat(43));
+    let program = "/usr/local/bin/rattleforge_ssh";
+    let data = "/srv/rattle-forge";
+    assert_eq!(authorization(program, data, 42, &body).unwrap(),
+        format!("restrict,command=\"/usr/local/bin/rattleforge_ssh serve /srv/rattle-forge 42 {}\" ssh-ed25519 {}", body, body));
+    for bad in ["", "/", "./local", "/a/..", "/a/.", "/a/b/", "/a//b", "/a b", "/a\nb", "/a'b", "/a$b"] {
+        assert!(authorization(program, bad, 42, &body).is_err());
+        assert!(authorization(bad, data, 42, &body).is_err());
+    }
+    assert!(authorization(program, data, -1, &body).is_err());
+    assert!(authorization(program, data, 42, &format!("{} comment", body)).is_err());
+}

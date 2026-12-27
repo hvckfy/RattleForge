@@ -1,0 +1,34 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "forge_ssh",
+    deps = [
+        "//forge_access:forge_access",
+        "//forge_git:forge_git",
+        "@rattle//library/std",
+        "@rattle_process//:rattle_process",
+    ],
+)
+
+rattle_binary(
+    name = "rattleforge_ssh",
+    root = "bin/main.rt",
+    srcs = ["bin/main.rt"],
+    deps = [":forge_ssh", "@rattle//library/std"],
+    cc_deps = [],
+    proved = False,
+)
+
+rattle_test(
+    name = "ssh_test",
+    crate = ":forge_ssh",
+    cc_deps = [],
+    axioms = [
+        "fang_password::ffi::fang_password_argon2id_atuin",
+        "fang_sqlite::ffi::*",
+        "fang_tls_openssl::ffi::*",
+        "rattle_process::ffi::*",
+    ],
+    foreign_stack = 524288,
+    fallback = False,
+)

@@ -1,0 +1,88 @@
+#![dialect(Rust)]
+
+//! OpenSSH public-key lookup and forced Git command for one Unix account.
+//! The forced command contains only server paths, a key ID and a canonical
+//! public key body. SSH_ORIGINAL_COMMAND never reaches a command interpreter.
+mod transport;
+#[cfg(test)]
+mod tests;
+
+use std::env;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { Denied, Unavailable }
+
+#[derive(Debug, PartialEq, Eq)]
+struct Request<'a> { owner: &'a str, name: &'a str, write: bool }
+
+// OpenSSH evaluates the forced command with the account's login shell. Even
+// operator-supplied paths must be single literal words without metacharacters.
+fn fixed_path(path: &str) -> bool {
+    if path.len() > 1024 || !path.starts_with('/') { return false; }
+    for part in path.as_bytes()[1..].split(|b| *b == b'/') {
+        if part.is_empty() || part == b"." || part == b".." ||
+            !part.iter().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse(original: &str) -> Result<Request<'_>, Error> {
+    if original.len() > 128 { return Err(Error::Denied); }
+    let (path, write) = if let Some(p) = original.strip_prefix("git-upload-pack '") {
+        (p, false)
+    } else if let Some(p) = original.strip_prefix("git-receive-pack '") {
+        (p, true)
+    } else {
+        return Err(Error::Denied);
+    };
+    // Both git@host:owner/name.git and ssh://git@host/owner/name.git.
+    let path = path.strip_prefix("/").unwrap_or(path);
+    if !path.ends_with(".git'") { return Err(Error::Denied); }
+    let path = &path[..path.len()-5];
+    let slash = path.as_bytes().iter().position(|b| *b == b'/').ok_or(Error::Denied)?;
+    let owner = &path[..slash];
+    let name = &path[slash+1..];
+    if !forge_access::valid_project_path(owner, name) { return Err(Error::Denied); }
+    Ok(Request { owner, name, write })
+}
+
+fn authorization(program: &str, data: &str, id: i64, body: &str) -> Result<String, Error> {
+    if !fixed_path(program) || !fixed_path(data) || id <= 0 || !forge_access::valid_ed25519(body) {
+        return Err(Error::Denied);
+    }
+    Ok(format!("restrict,command=\"{} serve {} {} {}\" ssh-ed25519 {}", program, data, id, body, body))
+}
+
+pub fn run(args: &[String]) -> Result<(), Error> {
+    match args {
+        [program, mode, data, user, algorithm, body] if mode == "keys" => {
+            if user != "git" || algorithm != "ssh-ed25519" || !forge_access::valid_ed25519(body) {
+                return Ok(());
+            }
+            if !fixed_path(program) || !fixed_path(data) { return Err(Error::Denied); }
+            let db = format!("{}/forge.db", data);
+            if let Some(id) = forge_access::ssh_key_id(&db, body).map_err(|_| Error::Unavailable)? {
+                println!("{}", authorization(program, data, id, body)?);
+            }
+            Ok(())
+        },
+        [_, mode, data, key, body] if mode == "serve" => {
+            if !fixed_path(data) || !forge_access::valid_ed25519(body) { return Err(Error::Denied); }
+            let id = key.parse::<i64>().map_err(|_| Error::Denied)?;
+            if id <= 0 || id.to_string() != *key { return Err(Error::Denied); }
+            let original = env::var("SSH_ORIGINAL_COMMAND").map_err(|_| Error::Denied)?;
+            let request = parse(&original)?;
+            let db = format!("{}/forge.db", data);
+            let repo = forge_access::ssh_repo(&db, id, body, request.owner, request.name)
+                .map_err(|_| Error::Denied)?;
+            if request.write && !repo.write { return Err(Error::Denied); }
+            let path = forge_git::repo_path(&format!("{}/repos", data), repo.id).map_err(|_| Error::Denied)?;
+            forge_git::check_repo_path(&path).map_err(|_| Error::Denied)?;
+            let protocol = env::var("GIT_PROTOCOL").unwrap_or_else(|_| String::new());
+            transport::run(&path, request.write, &protocol)
+        },
+        _ => Err(Error::Denied),
+    }
+}

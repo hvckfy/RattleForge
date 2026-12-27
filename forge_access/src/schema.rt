@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use crate::Error;
-use fang_sqlite::{Connection, Value};
+use fang_sqlite::{Connection, Transaction, Value};
 
 // The application DB can have other modules' migrations. Only version this
 // module's tables here. Fang rejects PRAGMAs and multi-statement strings.
@@ -9,14 +9,20 @@ pub(crate) fn migrate(db: &mut Connection) -> Result<(), Error> {
     let mut tx = db.transaction()?;
     tx.execute("CREATE TABLE IF NOT EXISTS rf_access_schema(version INTEGER PRIMARY KEY) STRICT", &[])?;
     let versions = tx.query("SELECT version FROM rf_access_schema", &[])?;
-    if let Some(row) = versions.first() {
-        if versions.len() != 1 || !matches!(row.as_slice(), [Value::Integer(1)]) {
-            return Err(Error::Unavailable);
-        }
-        tx.commit()?;
-        return Ok(());
+    match versions.as_slice() {
+        [] => {
+            install_accounts(&mut tx)?;
+            install_ssh(&mut tx)?;
+        },
+        [v] if matches!(v.as_slice(), [Value::Integer(1)]) => install_ssh(&mut tx)?,
+        [v] if matches!(v.as_slice(), [Value::Integer(2)]) => (),
+        _ => return Err(Error::Unavailable),
     }
+    tx.commit()?;
+    Ok(())
+}
 
+fn install_accounts(tx: &mut Transaction<'_>) -> Result<(), Error> {
     tx.execute("CREATE TABLE rf_users(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL UNIQUE,
@@ -77,6 +83,34 @@ pub(crate) fn migrate(db: &mut Connection) -> Result<(), Error> {
         LEFT JOIN rf_members m ON m.repo_id=r.id AND m.user_id=v.id
         WHERE r.ready=1 AND (v.id=r.owner_id OR r.private=0 OR m.user_id IS NOT NULL)", &[])?;
     tx.execute("INSERT INTO rf_access_schema(version) VALUES(1)", &[])?;
-    tx.commit()?;
     Ok(())
+}
+
+fn install_ssh(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    // Re-adding a removed key creates a new generation. An existing SSH
+    // connection still names the previous ID and cannot authorize new RPCs.
+    tx.execute("CREATE TABLE rf_ssh_keys(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES rf_users(id) ON DELETE CASCADE,
+        body TEXT NOT NULL UNIQUE CHECK(length(body)=68)
+    ) STRICT", &[])?;
+    tx.execute("CREATE INDEX rf_ssh_owner ON rf_ssh_keys(user_id,id)", &[])?;
+    tx.execute("UPDATE rf_access_schema SET version=2 WHERE version=1", &[])?;
+    Ok(())
+}
+
+#[test]
+fn upgrades_existing_accounts_without_rebuilding_their_tables() {
+    let mut db = Connection::memory(0).unwrap();
+    {
+        let mut tx = db.transaction().unwrap();
+        tx.execute("CREATE TABLE rf_access_schema(version INTEGER PRIMARY KEY) STRICT", &[]).unwrap();
+        install_accounts(&mut tx).unwrap();
+        tx.execute("INSERT INTO rf_users(name,password_hash,admin) VALUES('sam',zeroblob(97),1)", &[]).unwrap();
+        tx.commit().unwrap();
+    }
+    migrate(&mut db).unwrap();
+    assert_eq!(db.query("SELECT version FROM rf_access_schema", &[]).unwrap()[0][0], Value::Integer(2));
+    assert_eq!(db.query("SELECT name FROM rf_users", &[]).unwrap()[0][0], Value::Text(String::from("sam")));
+    assert!(db.query("SELECT id FROM rf_ssh_keys", &[]).unwrap().is_empty());
 }

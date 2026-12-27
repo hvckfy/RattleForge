@@ -8,9 +8,11 @@
 mod accounts;
 mod projects;
 mod schema;
+mod ssh;
 #[cfg(test)]
 mod tests;
 
+pub use ssh::{SshKey, ssh_key_id, ssh_repo, valid_ed25519};
 use fang_api_auth::{ApiToken, TokenKey};
 use fang_password::{PasswordGate, PasswordHash, MEMORY_KIB};
 use fang_sqlite::{Connection, Transaction, Value};
@@ -42,6 +44,11 @@ pub struct Repo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member { pub name: String, pub write: bool }
+
+/// Shared spelling for project URLs and Git transports.
+pub fn valid_project_path(owner: &str, name: &str) -> bool {
+    accounts::valid_name(owner) && projects::valid_repo(name)
+}
 
 pub struct Access {
     db: Mutex<Connection>,

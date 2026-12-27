@@ -5,7 +5,7 @@ use std::thread;
 
 const PASSWORD: &str = "test-fixture";
 
-fn server() -> (Access, String) {
+pub(crate) fn server() -> (Access, String) {
     let access = Access::open(Connection::memory(0).unwrap(), &[1; 32], &[2; 32], &[3; 32]).unwrap();
     access.bootstrap("admin", PASSWORD).unwrap();
     let session = access.login("admin", PASSWORD).unwrap();
@@ -14,6 +14,8 @@ fn server() -> (Access, String) {
 
 #[test]
 fn configuration_and_schema_fail_closed() {
+    fn shared<T: Send + Sync>() {}
+    shared::<std::sync::Arc<Access>>();
     assert!(matches!(Access::open(Connection::memory(0).unwrap(), &[1; 31], &[2; 32], &[3; 32]),
         Err(Error::Invalid)));
     assert!(matches!(Access::open(Connection::memory(0).unwrap(), &[1; 32], &[2; 32], &[1; 32]),
