@@ -250,6 +250,7 @@ def accounts(password):
 
 def projects(owner, member, root):
     new = {"name": "Demo.v1", "visibility": "private"}
+    owner.request("/new", dict(new, initial="../invalid"), status=422)
     owner.request("/new", new, redirect=PRIVATE)
     owner.request("/new", new, status=409)
     page = owner.request(PRIVATE)
@@ -257,7 +258,11 @@ def projects(owner, member, root):
           "Missing clone addresses")
     check("HEAD:main" in page, "Missing first push instructions")
     repository_content(owner, root)
-    owner.request("/new", {"name": "shared", "visibility": "internal"}, redirect="/alice/shared")
+    shared = {"name": "shared", "visibility": "internal", "initial": "stable/current"}
+    owner.request("/new", shared, redirect="/alice/shared")
+    page = owner.request("/alice/shared")
+    check("HEAD:stable/current" in page and "refs/heads/*:refs/heads/*" in page and
+          "refs/tags/*:refs/tags/*" in page, "Missing default branch or Forgejo import instructions")
     listing = member.request("/")
     check(PRIVATE not in listing and "/alice/shared" in listing, "Incorrect initial project visibility")
     check("/alice/shared" not in member.request("/mine"), "Mine includes someone else's project")
@@ -287,6 +292,7 @@ def start_review(owner, member):
     pulls = PRIVATE + "/pulls"
     item = pulls + "/1"
     fields = {"title": "Check <changes>", "head": "feature/next", "base": "main"}
+    check('<option value="main" selected>main</option>' in owner.request(pulls), "Wrong default merge target")
     owner.request(pulls, dict(fields, head="main"), status=409)
     owner.request(pulls, fields, redirect=item)
     owner.request(pulls, fields, status=409)
@@ -402,12 +408,17 @@ def actions(owner, member, root):
     check(job == {"id": 1, "attempt": 1, "owner": "alice", "name": "Demo.v1", "branch": "main",
                   "oid": expected, "label": "linux"}, "Unexpected runner assignment")
     check("Занято 1 из 1" in owner.request(runners), "Runner slot not occupied")
+    owner.request(runs, {"branch": "main", "label": "linux"}, redirect=runs + "/2")
+    runner_post("claim", 204, token)
+    owner.request(runs + "/2", {}, redirect=runs + "/2")
+    check("Отменён" in member.request(runs + "/2"), "Second queued run did not stay cancelled")
     lease = "?id=1&attempt=1"
     runner_post("heartbeat" + lease, 204, token)
     chunk = "Сборка <demo>\n".encode()
     runner_post("log" + lease + "&offset=0", 204, token, chunk)
     runner_post("log" + lease + f"&offset={len(chunk)}", 204, token, b"Done")
     runner_post("finish" + lease + "&success=1", 204, token)
+    runner_post("claim", 204, token)
     page = member.request(runs + "/1")
     check("Успешно" in page and "Сборка &lt;demo&gt;\nDone" in page, "Missing run status or escaped log")
     owner.request(runners, {"action": "revoke", "id": runner_id}, redirect=runners)

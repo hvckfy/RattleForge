@@ -58,3 +58,18 @@ are accepted. The helper resolves the numeric repository directory and starts
 Git directly with inherited standard input and output. It suppresses local
 Git diagnostics and disables hooks. Each invocation has a 30-minute deadline.
 Set process, disk and concurrent-session limits for the service on the host.
+
+## Local transport fixture
+
+On Linux with Python 3 and SQLite 3.38 or newer, run the fixture from the
+repository root after building both binaries.
+
+```sh
+python3 forge_ssh/tests/transport.py bazel-bin/rattleforge bazel-bin/forge_ssh/rattleforge_ssh
+```
+
+The fixture bootstraps a disposable database, seeds two synthetic public keys,
+and connects Git directly to the returned forced command via a local client
+stub. It exercises a binary transfer larger than 9 MiB, reader and writer
+access, revocation and key reinsertion. It neither contacts an SSH server
+nor tests signature verification or the host's OpenSSH configuration.
