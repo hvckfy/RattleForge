@@ -1,0 +1,167 @@
+use crate::web::{Reply, Viewer, access, optional};
+use fang::{ApplicationError as Error, Request, Response, Status};
+use forge_access::Repo;
+
+// Only text nodes and quoted attributes. URL components are encoded separately.
+pub fn h(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"), '<' => out.push_str("&lt;"), '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"), '\'' => out.push_str("&#39;"), _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn url(text: &str) -> String {
+    let hex = b"0123456789ABCDEF";
+    let mut out = String::new();
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { out.push(b as char); }
+        else {
+            out.push('%');
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 15) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn base(repo: &Repo) -> String { format!("/{}/{}", url(&repo.owner), url(&repo.name)) }
+
+fn document(status: Status, title: &str, body: &str) -> Reply {
+    let html = format!(r#"<!doctype html><html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{} · RattleForge</title><link rel="stylesheet" href="/style.css"></head><body>{}</body></html>"#, h(title), body);
+    Response::html(status, html.into_bytes())
+}
+
+const BRAND: &str = r#"<a class="brand" href="/"><svg viewBox="0 0 24 24" width="23" height="23" aria-hidden="true"><path fill="currentColor" d="M2 2h21l-4.1 5H2zm0 7.4h15.1l-4 5H2zm0 7.4h9L5.1 23H2z"/></svg>RattleForge</a>"#;
+
+fn public(status: Status, title: &str, body: &str) -> Reply {
+    document(status, title, &format!(r#"<main class="auth">{}<h1>{}</h1>{}</main>"#, BRAND, h(title), body))
+}
+
+pub fn problem(e: Error) -> Reply {
+    let (status, message) = match e {
+        Error::BadRequest => (Status::BadRequest, "Проверьте параметры запроса"),
+        Error::Forbidden => (Status::Forbidden, "Доступ закрыт или ссылка устарела"),
+        Error::NotFound => (Status::NotFound, "Страница не найдена"),
+        Error::Conflict => (Status::Conflict, "Данные изменились или имя уже занято"),
+        Error::UnprocessableContent => (Status::UnprocessableContent, "Проверьте введённые данные"),
+        Error::TooManyRequests => (Status::TooManyRequests, "Попробуйте ещё раз позже"),
+        Error::ServiceUnavailable => (Status::ServiceUnavailable, "Сервис временно недоступен"),
+        Error::Internal => (Status::InternalServerError, "Не удалось выполнить операцию"),
+    };
+    public(status, message, r#"<a href="/">К репозиториям</a> · <a href="/login">Войти</a>"#)
+}
+
+pub fn login(join: &str, failed: bool) -> Reply {
+    public(if failed { Status::Forbidden } else { Status::Ok }, "Вход", &format!(r#"
+<form class="stack" action="/login" method="post">{}<input type="hidden" name="join" value="{}">
+<label>Имя пользователя<input name="name" autocomplete="username" required autofocus></label>
+<label>Пароль<input type="password" name="password" autocomplete="current-password" required></label>
+<button class="primary">Войти</button></form><p>Регистрация по приглашению администратора.</p>"#,
+        if failed { "<strong>Проверьте имя и пароль</strong>" } else { "" }, h(join)))
+}
+
+pub fn registration(invite: &str) -> Reply {
+    public(Status::Ok, "Создание аккаунта", &format!(r#"
+<form class="stack" action="/register" method="post"><input type="hidden" name="invite" value="{}">
+<label>Имя пользователя<input name="name" autocomplete="username" maxlength="39" required></label>
+<small>Строчные латинские буквы и цифры. После первого символа можно использовать дефис и подчёркивание.</small>
+<label>Пароль<input name="password" type="password" autocomplete="new-password" minlength="12" required></label>
+<small>Минимум 12 символов</small><button class="primary">Создать аккаунт</button></form>"#, h(invite)))
+}
+
+pub fn join(v: &Viewer, invite: &str) -> Reply {
+    page(v, None, "Приглашение", &format!(r#"<h1>Приглашение в репозиторий</h1>
+<form action="/join" method="post"><input type="hidden" name="invite" value="{}">
+<button class="primary">Принять как {}</button></form>"#, h(invite), h(&v.user.name)))
+}
+
+pub fn page(v: &Viewer, repo: Option<&Repo>, title: &str, body: &str) -> Reply {
+    let mut nav = String::new();
+    let mut crumb = String::new();
+    if let Some(r) = repo {
+        let root = base(r);
+        crumb = format!(r#"<span class="crumb">/ &nbsp;{} &nbsp;/&nbsp; <a href="{}">{}</a></span>"#, h(&r.owner), root, h(&r.name));
+        for (path, label) in [("", "Код"), ("/commits", "Коммиты"), ("/issues", "Задачи"),
+            ("/board", "Доска"), ("/members", "Участники")] {
+            if path == "/members" && r.owner != v.user.name { continue; }
+            let active = if title == label { " aria-current=\"page\"" } else { "" };
+            nav.push_str(&format!(r#"<a href="{}{}"{}>{}</a>"#, root, path, active, label));
+        }
+    } else {
+        for (path, label) in [("/", "Репозитории"), ("/mine", "Мои репозитории"),
+            ("/tokens", "Доступ к Git"), ("/users", "Пользователи")] {
+            if path == "/users" && !v.user.admin { continue; }
+            let active = if title == label { " aria-current=\"page\"" } else { "" };
+            nav.push_str(&format!(r#"<a href="{}"{}>{}</a>"#, path, active, label));
+        }
+    }
+    document(Status::Ok, title, &format!(r#"<header><div class="bar">{}{}
+<div class="account"><a href="/mine">{}</a><form action="/logout" method="post"><button class="link">Выйти</button></form></div>
+</div></header><div class="shell"><nav>{}</nav><main>{}</main></div>"#, BRAND, crumb, h(&v.user.name), nav, body))
+}
+
+pub fn home(v: &Viewer, mine: bool, req: &Request) -> Reply {
+    let query = req.query_values().map_err(|_| Error::BadRequest)?;
+    let search = optional(&query, "q")?.to_ascii_lowercase();
+    let title = if mine { "Мои репозитории" } else { "Репозитории" };
+    let mut body = format!(r#"<div class="between"><h1>{}</h1><a class="btn primary" href="/new">Создать репозиторий</a></div>
+<form class="row"><input type="search" aria-label="Поиск" name="q" placeholder="Поиск по владельцу или названию" value="{}"><button>Найти</button></form>"#, title, h(&search));
+    let mut count = 0;
+    for repo in v.state.access.repos(v.token).map_err(access)? {
+        if mine && repo.owner != v.user.name { continue; }
+        if !base(&repo).to_ascii_lowercase().contains(search.as_str()) { continue; }
+        count += 1;
+        body.push_str(&format!(r#"<div class="item"><a href="{}"><span>{} / </span><b>{}</b></a><small>{}</small></div>"#,
+            base(&repo), h(&repo.owner), h(&repo.name), if repo.private { "Закрытый" } else { "Внутренний" }));
+    }
+    if count == 0 { body.push_str("<p>Нет подходящих репозиториев.</p>"); }
+    page(v, None, title, &body)
+}
+
+pub fn secret(label: &str, text: &str) -> String {
+    format!(r#"<label class="notice">{}<input readonly value="{}"></label>"#, h(label), h(text))
+}
+
+pub fn account(v: &Viewer, path: &str, post: bool) -> Reply {
+    let auth = &v.state.access;
+    if path == "/users" {
+        if !v.user.admin { return Err(Error::Forbidden); }
+        let mut body = String::from(r#"<div class="between"><h1>Пользователи</h1>
+<form method="post" action="/users"><button class="primary">Создать приглашение</button></form></div>"#);
+        if post {
+            let code = auth.invite(v.token).map_err(access)?;
+            body.push_str(&secret("Ссылка на одну регистрацию · действует 24 часа",
+                &format!("{}/register?invite={}", v.state.origin, url(&code))));
+        }
+        for u in auth.users(v.token).map_err(access)? {
+            body.push_str(&format!(r#"<div class="item"><b>{}</b><small>{}</small></div>"#,
+                h(&u.name), if u.admin { "Администратор" } else { "Пользователь" }));
+        }
+        return page(v, None, "Пользователи", &body);
+    }
+    let mut body = String::from(r#"<h1>Доступ к Git</h1><h2>HTTPS</h2>
+<p>Введите свой логин и используйте токен вместо пароля. Выпуск нового токена сразу отзывает старый.</p>
+<div class="row"><form method="post" action="/tokens"><button class="primary">Выпустить токен</button></form>
+<form method="post" action="/revoke"><button>Отозвать токен</button></form></div>"#);
+    if path == "/revoke" {
+        auth.revoke_git_token(v.token).map_err(access)?;
+        body.push_str("<p>Токен отозван.</p>");
+    } else if post {
+        let token = auth.issue_git_token(v.token).map_err(access)?;
+        body.push_str(&secret("Скопируйте токен сейчас. Он показывается один раз.", &token));
+    }
+    body.push_str(r#"<h2>SSH</h2><form action="/ssh" method="post" class="stack">
+<label>Открытый ключ Ed25519<input name="key" placeholder="ssh-ed25519 AAAA…" required autocomplete="off"></label>
+<button>Добавить ключ</button></form>"#);
+    for key in auth.ssh_keys(v.token).map_err(access)? {
+        body.push_str(&format!(r#"<form class="item" method="post" action="/ssh"><code>{}</code>
+<button name="remove" value="{}">Удалить</button></form>"#, h(&key.public_key), key.id));
+    }
+    page(v, None, "Доступ к Git", &body)
+}

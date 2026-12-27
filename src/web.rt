@@ -1,0 +1,176 @@
+use crate::{State, issues, projects, style, views};
+use fang::{App, ApplicationError as Error, Redirect, Request, Response, Status, TextValues};
+use forge_access::{self, User};
+use std::io;
+use std::sync::Arc;
+
+pub type Reply = Result<Response, Error>;
+const COOKIE: &[u8] = b"__Host-rf";
+
+pub struct Viewer<'a> {
+    pub state: &'a State,
+    pub token: &'a str,
+    pub user: User,
+}
+
+pub fn access(e: forge_access::Error) -> Error {
+    match e {
+        forge_access::Error::Invalid => Error::UnprocessableContent,
+        forge_access::Error::Conflict => Error::Conflict,
+        forge_access::Error::Denied => Error::Forbidden,
+        forge_access::Error::Unavailable => Error::ServiceUnavailable,
+    }
+}
+
+pub fn value(fields: &TextValues, name: &str) -> Result<String, Error> {
+    let v = fields.field(name).map_err(|_| Error::BadRequest)?;
+    String::from_utf8(v.as_bytes().to_vec()).map_err(|_| Error::BadRequest)
+}
+
+pub fn optional(fields: &TextValues, name: &str) -> Result<String, Error> {
+    match fields.optional(name).map_err(|_| Error::BadRequest)? {
+        None => Ok(String::new()),
+        Some(v) => String::from_utf8(v.as_bytes().to_vec()).map_err(|_| Error::BadRequest),
+    }
+}
+
+pub fn param<'a>(req: &'a Request, name: &[u8]) -> Result<&'a str, Error> {
+    std::str::from_utf8(req.param(name).ok_or(Error::BadRequest)?).map_err(|_| Error::BadRequest)
+}
+
+fn session(req: &Request) -> Result<&str, Error> {
+    let mut found = None;
+    for (name, bytes) in req.cookies().map_err(|_| Error::BadRequest)? {
+        if name == COOKIE {
+            if found.is_some() { return Err(Error::BadRequest); }
+            found = Some(std::str::from_utf8(bytes).map_err(|_| Error::BadRequest)?);
+        }
+    }
+    Ok(found.unwrap_or(""))
+}
+
+pub fn go(path: &str) -> Reply {
+    Response::redirect_with(Redirect::SeeOther, path.as_bytes()).ok_or(Error::Internal)
+}
+
+fn signed(path: &str, token: &str) -> Reply {
+    let mut response = go(path)?;
+    response.set_cookie(COOKIE, token.as_bytes()).map_err(|_| Error::Internal)?;
+    Ok(response)
+}
+
+fn authenticate(state: &State, req: &Request, path: &str) -> Reply {
+    let form = req.form_values().map_err(|_| Error::BadRequest)?;
+    let name = value(&form, "name")?;
+    let password = value(&form, "password")?;
+    let join = optional(&form, "join")?;
+    if path == "/register" {
+        state.access.register(&value(&form, "invite")?, &name, &password).map_err(access)?;
+    }
+    let token = match state.access.login(&name, &password) {
+        Ok(token) => token,
+        Err(forge_access::Error::Denied) | Err(forge_access::Error::Invalid) =>
+            return views::login(&join, true),
+        Err(e) => return Err(access(e)),
+    };
+    if !join.is_empty() {
+        return signed(&format!("/join?invite={}", views::url(&join)), &token);
+    }
+    signed("/", &token)
+}
+
+fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
+    let post = req.method() == b"POST";
+    if post {
+        let origins = req.header_values(b"Origin");
+        if origins.len() != 1 || origins[0] != state.origin.as_bytes() { return Err(Error::Forbidden); }
+    }
+    if path == "/register" || path == "/login" {
+        if post { return authenticate(state, req, path); }
+        if path == "/login" { return views::login("", false); }
+        return views::registration(&value(&req.query_values().map_err(|_| Error::BadRequest)?, "invite")?);
+    }
+    let token = session(req)?;
+    let user = match state.access.user(token) {
+        Ok(user) => user,
+        Err(forge_access::Error::Denied) | Err(forge_access::Error::Invalid) => {
+            if post { return Err(Error::Forbidden); }
+            if path == "/join" {
+                let query = req.query_values().map_err(|_| Error::BadRequest)?;
+                return views::login(&value(&query, "invite")?, false);
+            }
+            return go("/login");
+        }
+        Err(e) => return Err(access(e)),
+    };
+    let viewer = Viewer { state, token, user };
+    if path == "/logout" {
+        state.access.logout(token).map_err(access)?;
+        return signed("/login", "");
+    }
+    if path == "/join" {
+        if post {
+            let form = req.form_values().map_err(|_| Error::BadRequest)?;
+            let repo = state.access.join_repo(token, &value(&form, "invite")?).map_err(access)?;
+            return go(&views::base(&repo));
+        }
+        let query = req.query_values().map_err(|_| Error::BadRequest)?;
+        return views::join(&viewer, &value(&query, "invite")?);
+    }
+    if path == "/ssh" {
+        let form = req.form_values().map_err(|_| Error::BadRequest)?;
+        let id = optional(&form, "remove")?;
+        if id.is_empty() {
+            state.access.add_ssh_key(token, &value(&form, "key")?).map_err(access)?;
+        } else {
+            let key_id = id.parse::<i64>().map_err(|_| Error::BadRequest)?;
+            state.access.remove_ssh_key(token, key_id).map_err(access)?;
+        }
+        return go("/tokens");
+    }
+    if path == "/users" || path == "/tokens" || path == "/revoke" {
+        return views::account(&viewer, path, post);
+    }
+    if path == "/new" { return projects::create(&viewer, req, post); }
+    if path == "/" || path == "/mine" { return views::home(&viewer, path == "/mine", req); }
+
+    let repo = state.access.repo(token, param(req, b"owner")?, param(req, b"project")?)
+        .map_err(|e| match e {
+            forge_access::Error::Unavailable => Error::ServiceUnavailable,
+            _ => Error::NotFound,
+        })?;
+    if path.ends_with("/members") { return projects::members(&viewer, &repo, req, post); }
+    if path.contains("/issues") || path.ends_with("/board") {
+        return issues::page(&viewer, &repo, req, path, post);
+    }
+    projects::browse(&viewer, &repo, req, path)
+}
+
+fn protect(reply: Reply) -> Reply {
+    let mut response = match reply {
+        Ok(r) => r,
+        Err(e) => views::problem(e)?,
+    };
+    response.add_header(b"Cache-Control", b"private, no-store").map_err(|_| Error::Internal)?;
+    response.add_header(b"Content-Security-Policy",
+        b"default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+        .map_err(|_| Error::Internal)?;
+    Ok(response)
+}
+
+pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
+    app.get(b"/style.css", |_, _| Response::binary(Status::Ok, b"text/css; charset=utf-8", style::CSS.as_bytes().to_vec()))?;
+    let get = ["/", "/mine", "/register", "/login", "/join", "/users", "/tokens", "/new",
+        "/:owner/:project", "/:owner/:project/file", "/:owner/:project/commits",
+        "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/board",
+        "/:owner/:project/issues/:number"];
+    let post = ["/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new",
+        "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/issues/:number"];
+    for (method, routes) in [("GET", &get[..]), ("POST", &post[..])] {
+        for &path in routes {
+            let shared = state.clone();
+            app.route(method.as_bytes(), path.as_bytes(), move |req, _| protect(dispatch(&shared, req, path)))?;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "rattleforge",
+    root = "src/main.rt",
+    srcs = glob(["src/*.rt"]),
+    deps = [
+        "//forge_access:forge_access",
+        "//forge_git:forge_git",
+        "//forge_git_http:forge_git_http",
+        "//forge_work:forge_work",
+        "@fang//:fang",
+        "@rattle//library/std",
+    ],
+    cc_deps = [],
+    proved = False,
+)

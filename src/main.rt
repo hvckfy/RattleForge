@@ -1,0 +1,87 @@
+#![dialect(Rust)]
+
+// HTTP/1 on loopback. Only the trusted TLS proxy should reach this listener.
+mod web;
+mod views;
+mod projects;
+mod issues;
+mod style;
+
+use fang::{App, ConcurrentConfig, ReferrerPolicy, ServerConfig};
+use forge_access::Access;
+use std::env;
+use std::io;
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::time::Duration;
+
+struct State {
+    origin: String,
+    db: String,
+    root: String,
+    access: Arc<Access>,
+    creation: Mutex<()>,
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.to_string())
+}
+
+fn setting(name: &str) -> io::Result<String> {
+    let v = env::var(name).map_err(|_| invalid(name))?;
+    if v.is_empty() { return Err(invalid(name)); }
+    Ok(v)
+}
+
+fn origin() -> io::Result<String> {
+    let url = setting("RF_ORIGIN")?;
+    let host = url.strip_prefix("https://").ok_or_else(|| invalid("RF_ORIGIN"))?;
+    let mut parts = host.split(':');
+    let domain = parts.next().unwrap_or("");
+    if let Some(port) = parts.next() {
+        if port.parse::<u16>().unwrap_or(0) == 0 || parts.next().is_some() { return Err(invalid("RF_ORIGIN")); }
+    }
+    if domain.is_empty() || host.len() > 255 || !domain.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)) {
+        return Err(invalid("Expected an HTTPS origin without a trailing slash"));
+    }
+    Ok(url)
+}
+
+fn main() -> io::Result<()> {
+    let data = setting("RF_DATA")?;
+    if !data.starts_with('/') || data.ends_with('/') { return Err(invalid("RF_DATA")); }
+    let db = format!("{}/forge.db", data);
+    let access = Arc::new(Access::new(&db, setting("RF_SESSION_KEY")?.as_bytes(),
+        setting("RF_INVITE_KEY")?.as_bytes(), setting("RF_GIT_KEY")?.as_bytes())
+        .map_err(|_| invalid("Check database path and keys"))?);
+    let args: Vec<String> = env::args().collect();
+    if args.len() == 3 && args[1] == "bootstrap" {
+        let password = setting("RF_BOOTSTRAP_PASSWORD")?;
+        if password.bytes().any(|b| b < 32 || b == 127) { return Err(invalid("RF_BOOTSTRAP_PASSWORD")); }
+        return access.bootstrap(&args[2], &password)
+            .map_err(|_| invalid("Could not create first administrator"));
+    }
+    if args.len() != 2 || args[1] != "serve" {
+        return Err(invalid("Usage: rattleforge bootstrap USER | serve"));
+    }
+    let mut work = forge_work::open(&db).map_err(|_| invalid("Cannot open database"))?;
+    forge_work::install(&mut work).map_err(|_| invalid("Could not initialize issues"))?;
+    drop(work);
+    forge_git::version().map_err(|_| invalid("Cannot run Git"))?;
+    let state = Arc::new(State {
+        origin: origin()?, db, root: format!("{}/repos", data), access, creation: Mutex::new(()),
+    });
+
+    let mut app = App::new();
+    app.configure(ServerConfig {
+        response_body_limit: forge_git_http::MAX_RESPONSE_BYTES,
+        read_timeout: Duration::from_secs(60),
+        write_timeout: Duration::from_secs(60),
+        ..ServerConfig::default()
+    });
+    app.enable_nosniff();
+    app.enable_referrer_policy(ReferrerPolicy::NoReferrer);
+    forge_git_http::mount(&mut app, state.access.clone(), &state.root)?;
+    web::mount(&mut app, state)?;
+    app.run_concurrent_on("127.0.0.1:8080", &AtomicBool::new(false),
+        ConcurrentConfig { workers: 4, queue_capacity: 32, drain_timeout: Duration::from_secs(30) })
+}

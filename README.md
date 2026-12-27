@@ -1,0 +1,78 @@
+# RattleForge
+
+A small, invite-only Git forge for a private domain. The server uses Rattle,
+Fang, SQLite and the system Git executable. It serves HTML in Russian and
+uses no browser-side framework.
+
+**Development snapshot.** The application has not been built or run yet.
+Use a disposable data directory for the first Linux validation. Do not
+point it at existing Forgejo storage.
+
+## What is connected
+
+- A local bootstrap command creates the first administrator. Later accounts
+  require a single-use link from **Пользователи**. Account and project
+  invitations expire after 24 hours. Sessions last seven days.
+- Internal repositories are readable after login. Private repositories are
+  visible to the owner and invited members. Project owners grant read or write
+  access under **Участники**. Instance administrators have no implicit access
+  to private repositories.
+- The logo opens the repository directory. The username opens the owner's
+  projects. Browse branches, files, recent commits and the root README.
+  The preview escapes text and supports headings and fenced code blocks.
+  See [Git limits](forge_git/README.md).
+- **Доступ к Git** issues one revocable HTTPS token per user and manages
+  Ed25519 public keys. [OpenSSH](forge_ssh/README.md) runs separately.
+  The SSH clone URL assumes the web hostname, user `git` and port 22.
+- **Задачи** and **Доска** share issues, discussion and status. Writers can
+  comment, close and reopen issues. Simultaneous moves detect stale forms.
+
+## First Linux validation
+
+Target x86-64 Linux, glibc 2.34 or later, Git, Bazel 9.3.1 and the Rattle
+toolchain. The root module pins Fang, the process fork and Rattle. Keep
+Fang's isolated OpenSSL provider for the password implementation. Its build
+also needs GCC, make, Perl and GnuPG.
+
+```sh
+bazel build //:rattleforge //forge_ssh:rattleforge_ssh
+bazel test //forge_access:access_test //forge_work:work_test //forge_git_http:http_test //forge_ssh:ssh_test
+```
+
+As a dedicated service user, choose a private database and Git storage
+directory. Use a protected configuration source to supply three different
+persistent, independently random secrets (for example 32 random bytes
+encoded as hex per secret). Keep them across restarts. The web service
+expects `RF_SESSION_KEY`, `RF_INVITE_KEY` and `RF_GIT_KEY`. Never pass those
+values to clients, runners or a checked-in file.
+
+```sh
+umask 077
+export RF_DATA=/srv/rattleforge
+export RF_ORIGIN=https://forge.example
+mkdir -p "$RF_DATA/repos"
+# Set RF_BOOTSTRAP_PASSWORD for this command only, with at least 12 characters.
+bazel-bin/rattleforge bootstrap alice
+unset RF_BOOTSTRAP_PASSWORD
+bazel-bin/rattleforge serve
+```
+
+The service binds to `127.0.0.1:8080`. Use a TLS reverse proxy that
+preserves the browser Origin and the Git Authorization and Git-Protocol
+headers. Set RF_ORIGIN to the exact browser origin with no trailing slash.
+The login cookie is Secure and HttpOnly. Browser form submissions check
+Origin, including login. Keep invitation URLs out of access logs.
+
+The initial Smart HTTP adapter buffers up to 8 MiB per request and per
+response. Use SSH for larger transfers. A new repository starts with an
+unborn `main` branch. Publish an existing local branch with
+`git push -u origin HEAD:main`. Back up both `forge.db` and the numbered
+bare repositories together with the service stopped.
+
+## Design references
+
+The [repository](docs/design/rattle-forge-repository.html),
+[home](docs/design/rattle-forge-home.html) and
+[migration survey](docs/design/forgejo-feature-priorities.html)
+are standalone prototypes with example data. Open the local HTML files
+in a browser. They are separate from the live server and its data.
