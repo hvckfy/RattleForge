@@ -11,12 +11,12 @@ mod tests;
 
 use fang_sqlite::{Connection, Transaction, Value};
 pub use merge::merge;
-pub use read::{comments, get, list};
+pub use read::{comments_before, get, list_before};
 pub use schema::install;
 
 pub const TITLE_BYTES: usize = 240;
 pub const BODY_BYTES: usize = 8192;
-const PAGE: usize = 100;
+pub const PAGE_SIZE: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { Invalid, Denied, Missing, Conflict, Database, Git }
@@ -44,6 +44,7 @@ pub struct Pull {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Comment {
+    pub id: i64,
     pub author: String,
     /// Zero for general discussion, otherwise a one-based unified diff row.
     pub line: i64,

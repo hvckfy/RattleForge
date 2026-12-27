@@ -33,8 +33,8 @@ fn changes_and_reads_honor_revocation() {
     assert_eq!(merge(&mut db, 2, 11, 1, "/repos/12.git"), Err(Error::Invalid));
     db.execute("DELETE FROM rf_visible WHERE viewer_id=2", &[]).unwrap();
     assert_eq!(get(&mut db, 2, 11, 1), Err(Error::Denied));
-    assert_eq!(list(&mut db, 2, 11), Err(Error::Denied));
-    assert_eq!(comments(&mut db, 2, 11, 1), Err(Error::Denied));
+    assert_eq!(list_before(&mut db, 2, 11, 0), Err(Error::Denied));
+    assert_eq!(comments_before(&mut db, 2, 11, 1, 0), Err(Error::Denied));
     assert_eq!(comment(&mut db, 2, 11, 1, 0, "Denied"), Err(Error::Denied));
     assert_eq!(finish(&mut db, 2, 11, 1, |_| panic!("unexpected Git call")), Err(Error::Denied));
 }
@@ -42,7 +42,7 @@ fn changes_and_reads_honor_revocation() {
 #[test]
 fn snapshots_comments_and_repository_boundaries() {
     let mut db = fixture();
-    assert!(list(&mut db, 1, 11).unwrap().is_empty());
+    assert!(list_before(&mut db, 1, 11, 0).unwrap().is_empty());
     assert_eq!(proposal(&mut db, 1, 11), Ok(1));
     assert_eq!(proposal(&mut db, 1, 12), Ok(1));
     assert_eq!(proposal(&mut db, 2, 11), Err(Error::Conflict));
@@ -52,19 +52,19 @@ fn snapshots_comments_and_repository_boundaries() {
     assert_eq!(p.author, "alex");
     assert_eq!(p.title, "Review 'changes'");
     assert!(!p.merged);
-    assert!(comments(&mut db, 2, 11, 1).unwrap().is_empty());
+    assert!(comments_before(&mut db, 2, 11, 1, 0).unwrap().is_empty());
     comment(&mut db, 2, 11, 1, 0, "Review").unwrap();
     comment(&mut db, 1, 11, 1, 12, "first\n<second>").unwrap();
     comment(&mut db, 1, 12, 1, 12, "Unrelated").unwrap();
     install(&mut db).unwrap();
-    let notes = comments(&mut db, 3, 11, 1).unwrap();
+    let notes = comments_before(&mut db, 3, 11, 1, 0).unwrap();
     assert_eq!(notes.len(), 2);
-    assert_eq!(notes[0].author, "sam");
-    assert_eq!(notes[0].line, 0);
-    assert_eq!(notes[1].line, 12);
-    assert_eq!(notes[1].body, "first\n<second>");
+    assert_eq!(notes[1].author, "sam");
+    assert_eq!(notes[1].line, 0);
+    assert_eq!(notes[0].line, 12);
+    assert_eq!(notes[0].body, "first\n<second>");
     assert_eq!(get(&mut db, 1, 11, 2), Err(Error::Missing));
-    assert_eq!(comments(&mut db, 1, 11, 2), Err(Error::Missing));
+    assert_eq!(comments_before(&mut db, 1, 11, 2, 0), Err(Error::Missing));
     assert_eq!(comment(&mut db, 1, 11, 2, 0, "Missing"), Err(Error::Missing));
 }
 
@@ -109,19 +109,29 @@ fn input_limits_and_multi_page_reads() {
     for title in ["", " ", "line\nbreak"] {
         assert_eq!(create(&mut db, 1, 11, title, "main", BASE, "topic", HEAD), Err(Error::Invalid));
     }
-    for i in 0..PAGE+1 {
+    for i in 0..PAGE_SIZE+1 {
         let branch = format!("topic-{}", i);
         create(&mut db, 1, 11, "Change", "main", BASE, &branch, HEAD).unwrap();
         comment(&mut db, 2, 11, 1, i as i64, "Review").unwrap();
     }
-    let pulls = list(&mut db, 3, 11).unwrap();
-    let thread = comments(&mut db, 3, 11, 1).unwrap();
-    assert_eq!(pulls.len(), PAGE + 1);
-    assert_eq!(pulls[0].number, PAGE as i64 + 1);
-    assert_eq!(pulls[PAGE].number, 1);
-    assert_eq!(thread.len(), PAGE + 1);
-    assert_eq!(thread[0].line, 0);
-    assert_eq!(thread[PAGE].line, PAGE as i64);
+    let pulls = list_before(&mut db, 3, 11, 0).unwrap();
+    let thread = comments_before(&mut db, 3, 11, 1, 0).unwrap();
+    assert_eq!(pulls.len(), PAGE_SIZE);
+    assert_eq!(pulls[0].number, PAGE_SIZE as i64 + 1);
+    assert_eq!(thread.len(), PAGE_SIZE);
+    assert_eq!(thread[0].line, PAGE_SIZE as i64);
+    create(&mut db, 1, 11, "Later", "main", BASE, "new", HEAD).unwrap();
+    comment(&mut db, 1, 11, 1, 42, "Later").unwrap();
+    let older = list_before(&mut db, 3, 11, pulls[PAGE_SIZE-1].number).unwrap();
+    let earlier = comments_before(&mut db, 3, 11, 1, thread[PAGE_SIZE-1].id).unwrap();
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0].number, 1);
+    assert_eq!(earlier.len(), 1);
+    assert_eq!(earlier[0].line, 0);
+    assert!(list_before(&mut db, 3, 11, 1).unwrap().is_empty());
+    assert!(comments_before(&mut db, 3, 11, 1, earlier[0].id).unwrap().is_empty());
+    assert_eq!(list_before(&mut db, 3, 11, -1), Err(Error::Invalid));
+    assert_eq!(comments_before(&mut db, 3, 11, 1, -1), Err(Error::Invalid));
     assert_eq!(comment(&mut db, 1, 11, 1, -1, "Bad line"), Err(Error::Invalid));
     assert_eq!(comment(&mut db, 1, 11, 1, 0, " \n"), Err(Error::Invalid));
     assert_eq!(comment(&mut db, 1, 11, 1, 0, &"x".repeat(BODY_BYTES+1)), Err(Error::Invalid));

@@ -24,15 +24,19 @@ fn index(v: &Viewer, r: &Repo, store: &str, list: &[pulls::Pull]) -> Reply {
         if branches.len() < 2 {
             html.push_str("<p>Отправьте ещё одну ветку для сравнения.</p>");
         } else {
+            let initial = forge_git::default_branch(store).map_err(|_| Error::ServiceUnavailable)?;
             let mut options = String::new();
+            let mut targets = String::new();
             for b in &branches {
                 options.push_str(&format!(r#"<option value="{}">{}</option>"#, h(&b.name), h(&b.name)));
+                targets.push_str(&format!(r#"<option value="{}"{}>{}</option>"#, h(&b.name),
+                    if b.name == initial { " selected" } else { "" }, h(&b.name)));
             }
             html.push_str(&format!(r#"<details><summary class="btn primary">Создать запрос</summary>
 <form method="post" class="stack"><label>Название<input name="title" required maxlength="240"></label>
 <div class="row"><label>Из ветки<select name="head" required><option value="">Выберите ветку</option>{}</select></label>
 <label>В ветку<select name="base" required>{}</select></label></div>
-<button class="primary">Открыть запрос</button></form></details>"#, options, options));
+<button class="primary">Открыть запрос</button></form></details>"#, options, targets));
         }
     }
     if list.is_empty() { html.push_str("<p>Запросов пока нет.</p>"); }
@@ -41,7 +45,18 @@ fn index(v: &Viewer, r: &Repo, store: &str, list: &[pulls::Pull]) -> Reply {
 <code>{} → {}</code><small>{}</small></a>"#, path, p.number, p.number, h(&p.title), h(&p.head_ref),
             h(&p.base_ref), if p.merged { "Влит" } else { "Открыт" }));
     }
+    if let Some(last) = list.last() {
+        if list.len() == pulls::PAGE_SIZE && last.number > 1 {
+            html.push_str(&format!(r#"<p><a href="{}?before={}">Предыдущие запросы</a></p>"#, path, last.number));
+        }
+    }
     render(v, Some(r), TITLE, &html)
+}
+
+fn cursor(req: &Request) -> Result<i64, Error> {
+    let n = req.query_u64(b"before").map_err(|_| Error::BadRequest)?.unwrap_or(0);
+    if n > i64::MAX as u64 { return Err(Error::BadRequest); }
+    Ok(n as i64)
 }
 
 fn number(req: &Request, key: &[u8]) -> Result<usize, Error> {
@@ -96,7 +111,10 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
     let id = v.user.id;
     let mut db = pulls::open(&v.state.db).map_err(failure)?;
     if path.ends_with("/pulls") {
-        if !post { return index(v, r, &store, &pulls::list(&mut db, id, r.id).map_err(failure)?); }
+        if !post {
+            let list = pulls::list_before(&mut db, id, r.id, cursor(req)?).map_err(failure)?;
+            return index(v, r, &store, &list);
+        }
         let form = req.form_values().map_err(|_| Error::BadRequest)?;
         let target = value(&form, "base")?;
         let source = value(&form, "head")?;
@@ -142,7 +160,18 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
     }
     let from = number(req, b"from")?;
     changes(&mut html, &link, &diff, from, line);
-    let comments = pulls::comments(&mut db, id, r.id, n).map_err(failure)?;
+    let before = cursor(req)?;
+    let mut comments = pulls::comments_before(&mut db, id, r.id, n, before).map_err(failure)?;
+    if before > 0 {
+        html.push_str(&format!(r#"<a href="{}">Последние комментарии</a>"#, link));
+    }
+    if let Some(oldest) = comments.last() {
+        if comments.len() == pulls::PAGE_SIZE && oldest.id > 1 &&
+            !pulls::comments_before(&mut db, id, r.id, n, oldest.id).map_err(failure)?.is_empty() {
+            html.push_str(&format!(r#"<p><a href="{}?before={}">Более ранние комментарии</a></p>"#, link, oldest.id));
+        }
+    }
+    comments.reverse();
     discussion(&mut html, &link, &comments, r.write && !p.merged, line);
     render(v, Some(r), TITLE, &html)
 }

@@ -8,8 +8,10 @@ checks the selected line against the diff before calling `comment`.
 
 The application supplies the authenticated viewer and resolves the storage
 path with `forge_git::repo_path`. SQLite rechecks project visibility or write
-permission on every operation. Lists and discussions read pages of 100 into
-one result vector. Only open proposals accept comments.
+permission on every operation. Lists and discussions return up to 32 entries
+in descending order. Use zero for the first page. Pass the last proposal
+number or comment ID to request older entries. Only open proposals accept
+comments.
 
 ## Fast-forward recovery
 
