@@ -90,7 +90,8 @@ fn main() -> io::Result<()> {
         ..ServerConfig::default()
     });
     app.enable_nosniff();
-    app.enable_referrer_policy(ReferrerPolicy::NoReferrer);
+    // Keep Origin on browser form POSTs without sending paths or invitation queries.
+    app.enable_referrer_policy(ReferrerPolicy::StrictOrigin);
     forge_git_http::mount(&mut app, state.access.clone(), &state.root)?;
     actions::mount(&mut app, state.clone())?;
     web::mount(&mut app, state)?;

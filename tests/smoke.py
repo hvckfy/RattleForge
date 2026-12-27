@@ -101,7 +101,7 @@ class Browser:
             check(response.getheader("Location") == redirect, f"Wrong redirect after {route}")
         if path != "/style.css":
             check(response.getheader("Cache-Control") == "private, no-store", f"No cache policy on {route}")
-            check(response.getheader("Referrer-Policy") == "no-referrer", f"No referrer policy on {route}")
+            check(response.getheader("Referrer-Policy") == "strict-origin", f"Unexpected referrer policy on {route}")
             check("frame-ancestors 'none'" in response.getheader("Content-Security-Policy", ""),
                   f"No frame policy on {route}")
         cookie = response.getheader("Set-Cookie")
@@ -233,6 +233,7 @@ def accounts(password):
     check(".board" in owner.request("/style.css"), "Stylesheet missing")
     login = {"name": "alice", "password": password}
     owner.request("/login", login, status=403, origin=None)
+    owner.request("/login", login, status=403, origin="null")
     owner.request("/login", login, status=403, origin="https://other.example")
     check(not owner.cookie, "Rejected form must not create a session")
     owner.request("/login", login, redirect="/")
