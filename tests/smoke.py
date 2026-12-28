@@ -576,6 +576,9 @@ def mcp(owner, member):
           "MCP repository listing missing visible repository")
     result = rpc("tools/call", {"name": "tree", "arguments": args})
     check("a+b & 1.txt" in result["content"][0]["text"], "MCP tree read failed")
+    prior = rpc("tools/call", {"name": "tree", "arguments": args}, credential=member_token)
+    check("a+b & 1.txt" in prior["content"][0]["text"], "MCP did not honor repository membership")
+    revoke(owner, member)
     denied = rpc("tools/call", {"name": "tree", "arguments": args}, credential=member_token)
     check(denied.get("isError"), "MCP retained access after membership removal")
     current = Controls(owner.request(settings))
@@ -601,7 +604,6 @@ def main():
             discussion(owner, member)
             review(owner, member, root)
             actions(owner, member, root)
-            revoke(owner, member)
             mcp(owner, member)
     print("RattleForge web smoke checks passed")
 
