@@ -256,7 +256,21 @@ def accounts(password):
     check(member.cookie, "Registration did not start a session")
     Browser().request("/register", dict(register, name="carol"), status=403)
     member.request("/users", status=403)
+    home_nav = member.request("/").split("<nav ", 1)[1].split("</nav>", 1)[0]
+    check('rf-bell' in home_nav and 'href="/users"' not in home_nav and
+          'href="/server-runners"' not in home_nav, "Unexpected account navigation")
     return owner, member
+
+
+def check_repository_nav(page, owner):
+    nav = page.split("<nav ", 1)[1].split("</nav>", 1)[0]
+    icons = ["terminal", "notebook", "tag", "issues", "board", "merge", "anvil"]
+    if owner:
+        icons.extend(["rack", "members", "gear", "shield"])
+    check(nav.count("<a ") == nav.count("<span>") == len(icons) and
+          all(nav.count(f'rf-icon rf-{icon}"') == 1 for icon in icons),
+          "Each permitted repository section needs a labelled icon")
+    check(nav.count('aria-current="page"') == 1, "Missing current repository section")
 
 
 def projects(owner, member, root):
@@ -265,6 +279,7 @@ def projects(owner, member, root):
     owner.request("/new", new, redirect=PRIVATE)
     owner.request("/new", new, status=409)
     page = owner.request(PRIVATE)
+    check_repository_nav(page, True)
     check(ORIGIN + PRIVATE + ".git" in page and "git@forge.example:alice/Demo.v1.git" in page,
           "Missing clone addresses")
     check("HEAD:main" in page, "Missing first push instructions")
@@ -393,6 +408,7 @@ def discussion(owner, member):
     check("Новая задача" not in member.request(issues), "Read-only issue list exposes write controls")
     check('name="stage"' not in member.request(board), "Read-only board exposes write controls")
     read_view = member.request(item)
+    check_repository_nav(read_view, False)
     check('name="delete_version"' not in read_view and 'issue-actions' not in read_view,
           "Read-only issue exposes mutation controls")
     member.request(issues, {"title": "Denied"}, status=403)

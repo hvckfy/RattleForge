@@ -8,6 +8,10 @@ appearance follows the operating system. User-provided content is not translated
 
 ## Navigate and edit
 
+- On desktop, hover over the icons on the left or use **Tab** to reveal the
+  section names. The content slides aside as the menu expands and returns
+  when the pointer and focus leave. Touch screens keep the labels visible.
+  On narrow screens, scroll the navigation row sideways to reach more sections.
 - Select an owner in the top breadcrumb or directory to open their profile. Your
   name at the right opens your own profile. A profile link is not a permission grant.
 - Select a branch from the disclosure beside the file/history buttons. This

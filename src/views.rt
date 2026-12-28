@@ -93,32 +93,57 @@ pub fn join(v: &Viewer, invite: &str) -> Reply {
 <button class="primary">{ui_1} {}</button></form>"#, h(invite), h(&v.user.name), ui_0=crate::i18n::s(en,"Приглашение в репозиторий","Repository invitation"), ui_1=crate::i18n::s(en,"Принять как","Accept as")))
 }
 
+fn nav_link(nav: &mut String, root: &str, path: &str, icon: &str, label: &str, title: &str) {
+    let active = if title == label { r#" aria-current="page""# } else { "" };
+    nav.push_str(&format!(r#"<a href="{}{}"{}>{}<span>{}</span></a>"#,
+        root, path, active, crate::icons::icon(icon), h(label)));
+}
+
 pub fn page(v: &Viewer, repo: Option<&Repo>, title: &str, body: &str) -> Reply {
+    use crate::i18n::s;
     let en = v.en;
     let mut nav = String::new();
     let mut crumb = String::new();
     if let Some(r) = repo {
         let root = base(r);
         crumb = format!(r#"<span class="crumb" role="navigation" aria-label="{}"><span aria-hidden="true">/</span> <a href="{}">{}</a> <span aria-hidden="true">/</span> <a href="{}">{}</a></span>"#, crate::i18n::s(en,"Путь к репозиторию","Repository breadcrumb"), profile(&r.owner), h(&r.owner), root, h(&r.name));
-        for (path, label) in [("", crate::i18n::s(en, "Код", "Code")), ("/commits", crate::i18n::s(en, "Коммиты", "Commits")), ("/releases",crate::i18n::s(en,"Релизы","Releases")), ("/issues", crate::i18n::s(en, "Задачи", "Issues")),
-            ("/board", crate::i18n::s(en, "Доска", "Board")), ("/pulls", crate::i18n::s(en, "Запросы на слияние", "Pull requests")), ("/actions", "Actions"),
-            ("/runners", crate::i18n::s(en, "Раннеры", "Runners")), ("/members", crate::i18n::s(en, "Участники", "Members")), ("/settings", crate::i18n::s(en, "Настройки репозитория", "Repository settings"))] {
-            if (path == "/members" || path == "/runners" || path == "/settings") && r.owner != v.user.name { continue; }
-            let active = if title == label { " aria-current=\"page\"" } else { "" };
-            nav.push_str(&format!(r#"<a href="{}{}"{}>{}</a>"#, root, path, active, label));
+        for (path, icon, label) in [
+            ("", "terminal", s(en,"Код","Code")),
+            ("/commits", "notebook", s(en,"Коммиты","Commits")),
+            ("/releases", "tag", s(en,"Релизы","Releases")),
+            ("/issues", "issues", s(en,"Задачи","Issues")),
+            ("/board", "board", s(en,"Доска","Board")),
+            ("/pulls", "merge", s(en,"Запросы на слияние","Pull requests")),
+            ("/actions", "anvil", "Actions"),
+        ] {
+            nav_link(&mut nav,&root,path,icon,label,title);
         }
         if r.owner == v.user.name {
-            nav.push_str(&format!(r#"<a href="{}/explore?mode=rules">{}</a>"#,root,crate::i18n::s(en,"Защита веток","Branch protection")));
+            for (path, icon, label) in [
+                ("/runners", "rack", s(en,"Раннеры","Runners")),
+                ("/members", "members", s(en,"Участники","Members")),
+                ("/settings", "gear", s(en,"Настройки репозитория","Repository settings")),
+                ("/explore?mode=rules", "shield", s(en,"Защита веток","Branch protection")),
+            ] {
+                nav_link(&mut nav,&root,path,icon,label,title);
+            }
         }
     } else {
-        for (path, label) in [("/notifications",crate::i18n::s(en,"Уведомления","Notifications")), ("/", crate::i18n::s(en, "Репозитории", "Repositories")), ("/mine", crate::i18n::s(en, "Мои репозитории", "My repositories")),
-            ("/profile", crate::i18n::s(en, "Профиль", "Profile")), ("/password", crate::i18n::s(en, "Изменить пароль", "Change password")),
-            ("/runners", crate::i18n::s(en, "Мои раннеры", "My runners")), ("/server-runners", crate::i18n::s(en, "Раннеры сервера", "Server runners")),
-            ("/tokens", crate::i18n::s(en, "Доступ к Git", "Git access")), ("/mcp-token", crate::i18n::s(en, "Токен MCP", "MCP token")), ("/users", crate::i18n::s(en, "Пользователи", "Users"))] {
+        for (path, icon, label) in [
+            ("/notifications", "bell", s(en,"Уведомления","Notifications")),
+            ("/", "repositories", s(en,"Репозитории","Repositories")),
+            ("/mine", "folder", s(en,"Мои репозитории","My repositories")),
+            ("/profile", "profile", s(en,"Профиль","Profile")),
+            ("/password", "password", s(en,"Изменить пароль","Change password")),
+            ("/runners", "runner", s(en,"Мои раннеры","My runners")),
+            ("/server-runners", "rack", s(en,"Раннеры сервера","Server runners")),
+            ("/tokens", "key", s(en,"Доступ к Git","Git access")),
+            ("/mcp-token", "connector", s(en,"Токен MCP","MCP token")),
+            ("/users", "members", s(en,"Пользователи","Users")),
+        ] {
             if path == "/mcp-token" && v.state.mcp.is_none() { continue; }
             if (path == "/users" || path == "/server-runners") && !v.user.admin { continue; }
-            let active = if title == label { " aria-current=\"page\"" } else { "" };
-            nav.push_str(&format!(r#"<a href="{}"{}>{}</a>"#, path, active, label));
+            nav_link(&mut nav,"",path,icon,label,title);
         }
     }
     document(v.display, Status::Ok, title, &format!(r##"<a class="skip" href="#content">{skip}</a><header><div class="bar">{}{}
