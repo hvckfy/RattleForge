@@ -179,19 +179,24 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
     projects::browse(&viewer, &repo, req, path)
 }
 
-fn protect(reply: Reply, display: crate::i18n::Display) -> Reply {
+fn protect(reply: Reply, display: crate::i18n::Display, editor: bool) -> Reply {
     let mut response = match reply {
         Ok(r) => r,
         Err(e) => views::problem(display,e)?,
     };
     response.add_header(b"Cache-Control", b"private, no-store").map_err(|_| Error::Internal)?;
-    response.add_header(b"Content-Security-Policy",
-        b"default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+    let policy = if editor {
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    } else {
+        "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    };
+    response.add_header(b"Content-Security-Policy", policy.as_bytes())
         .map_err(|_| Error::Internal)?;
     Ok(response)
 }
 
 pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
+    app.get(b"/editor.js", |_, _| Response::binary(Status::Ok, b"text/javascript; charset=utf-8", crate::editor::JS.as_bytes().to_vec()))?;
     app.get(b"/style.css", |_, _| Response::binary(Status::Ok, b"text/css; charset=utf-8", style::CSS.as_bytes().to_vec()))?;
     app.get(b"/favicon.svg", |_, _| Response::binary(Status::Ok, b"image/svg+xml", crate::icons::FAVICON.as_bytes().to_vec()))?;
     let get = ["/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/profile", "/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new", "/runners", "/server-runners",
@@ -206,7 +211,8 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     for (method, routes) in [("GET", &get[..]), ("POST", &post[..])] {
         for &path in routes {
             let shared = state.clone();
-            app.route(method.as_bytes(), path.as_bytes(), move |req, _| protect(dispatch(&shared, req, path), crate::i18n::display(req)))?;
+            let editor = method == "GET" && (path == "/:owner/:project/edit" || path == "/:owner/:project/file");
+            app.route(method.as_bytes(), path.as_bytes(), move |req, _| protect(dispatch(&shared, req, path), crate::i18n::display(req), editor))?;
         }
     }
     Ok(())

@@ -227,5 +227,26 @@ button,.btn{justify-content:center;text-align:center;overflow-wrap:anywhere;gap:
 .year .level4,.scale .level4{background:light-dark(#216e39,#39d353)}
 .year li:hover{outline:1px solid var(--ink)}
 @media(max-width:580px){.file-bar{gap:6px}.file-bar small{font-size:11px}.row>label:not(.row){flex:1 1 100%}.repo-tools{flex-wrap:wrap}.item.latest{gap:6px}}
+.commit-dialog{width:min(490px,94vw);padding:24px;border:1px solid var(--edge);border-radius:14px;background:var(--panel);color:var(--ink);box-shadow:0 16px 70px #0005}
+.commit-dialog::backdrop{background:#050a107a}
+.commit-fields h2,.commit-fields .row{margin:0}.commit-fields code{color:var(--sub);overflow-wrap:anywhere}
+.commit-fields .row{justify-content:flex-end}.commit-fields button[hidden]{display:none}
+.confirm-edit[open]{flex-basis:100%}.confirm-edit .commit-fields{margin-top:16px}
+.edit-actions button:disabled{opacity:.55;cursor:default}
+.syntax-layer{display:none}
+.highlighted .syntax-layer,.highlighted .file-editor{grid-area:2/1;min-width:0;font:14px/1.65 var(--mono);
+  font-variant-ligatures:none;padding:16px;tab-size:4;white-space:pre-wrap;overflow-wrap:anywhere;
+  border:0;margin:0;scrollbar-gutter:stable;direction:ltr}
+.highlighted .syntax-layer{display:block;position:absolute;inset:0;overflow:hidden;pointer-events:none;
+  user-select:none;background:var(--bg);color:var(--ink)}
+.highlighted{position:relative}
+.highlighted .file-editor{position:relative;background:transparent;color:transparent;caret-color:var(--ink)}
+.highlighted .file-editor::selection{background:light-dark(#0969da33,#388bfd55)}
+.source bdi,.syntax-layer bdi{direction:ltr;unicode-bidi:normal;font:inherit}
+.source i,.syntax-layer i{font:inherit}
+.syn-key{color:light-dark(#0550ae,#79c0ff)}.syn-expr,.syn-call{color:light-dark(#6639ba,#d2a8ff)}
+.syn-string{color:light-dark(#0a3069,#a5d6ff)}.syn-number{color:light-dark(#0550ae,#79c0ff)}
+.syn-keyword{color:light-dark(#cf222e,#ff7b72)}.syn-comment{color:light-dark(#59636e,#9198a1)}
+@media(forced-colors:active){.highlighted .syntax-layer{display:none}.highlighted .file-editor{color:CanvasText}}
 @media(forced-colors:active){select{appearance:auto;background:none}.heat li{border-color:CanvasText}.icon-tool[aria-current]{outline:1px solid Highlight}.heat li span{position:static;width:auto;height:auto;clip-path:none}}
 "#;

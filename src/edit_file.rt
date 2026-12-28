@@ -84,13 +84,19 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, post: bool) -> Reply {
 <form class="stack edit-form" method="post" enctype="multipart/form-data" action="{}/edit?ref={}&amp;path={}&amp;at={}&amp;repo_id={}">
 <label class="editor-pane"><span>{}</span><textarea class="file-editor" autocapitalize="off" autocomplete="off" autocorrect="off" name="content" rows="14" spellcheck="false" wrap="soft">
 {}</textarea></label>
-<small>{}</small><label>{}<input name="message" maxlength="240" required></label>
-<div class="row"><button class="primary">{}</button><a class="btn" href="{}">{}</a></div></form>"#,
+<small>{}</small>
+<div class="row edit-actions"><details class="confirm-edit"><summary class="btn primary">{}</summary>
+<div class="stack commit-fields"><h2 id="commit-title">{}</h2><code>{}</code>
+<label>{}<input name="message" autocomplete="off" maxlength="240" required></label>
+<div class="row"><button type="submit" class="primary">{}</button><button type="button" hidden>{}</button></div></div></details>
+<a class="btn" href="{}">{}</a></div></form><script src="/editor.js" defer></script>"#,
         title, h(&path), h(&branch), h(&at[..8]), base(r), url(&branch), url(&path), at, r.id,
         s(v.en, "Содержимое файла", "File contents"), h(&content),
         s(v.en, "До 32 КиБ UTF-8. Коммит сохранится в показанной ветке, только если она не изменилась.",
             "Up to 32 KiB of UTF-8. The commit goes to the branch shown above only if its tip is unchanged."),
-        s(v.en, "Сообщение коммита", "Commit message"), s(v.en, "Сохранить коммит", "Commit changes"),
+        s(v.en, "Сохранить изменения…", "Commit changes…"), s(v.en, "Подтвердить изменения", "Confirm changes"),
+        h(&format!("{} · {}", branch, path)), s(v.en, "Сообщение коммита", "Commit message"),
+        s(v.en, "Создать коммит", "Commit changes"), s(v.en, "Вернуться к коду", "Back to editing"),
         h(&file), s(v.en, "Отмена", "Cancel"));
     render(v, Some(r), title, &html)
 }

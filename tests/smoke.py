@@ -28,11 +28,14 @@ def check(condition, message):
 class Controls(HTMLParser):
     def __init__(self, html):
         super().__init__()
+        self.links = []
         self.controls = []
         self.feed(html)
         self.close()
 
     def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.links.append(dict(attrs).get("href", ""))
         if tag in ("input", "button"):
             self.controls.append(dict(attrs))
 
@@ -99,7 +102,7 @@ class Browser:
         check(response.status == expected, f"{route} gave {response.status}, expected {expected}")
         if redirect is not None:
             check(response.getheader("Location") == redirect, f"Wrong redirect after {route}")
-        if path != "/style.css":
+        if path not in ("/style.css", "/editor.js"):
             check(response.getheader("Cache-Control") == "private, no-store", f"No cache policy on {route}")
             check(response.getheader("Referrer-Policy") == "strict-origin", f"Unexpected referrer policy on {route}")
             check("frame-ancestors 'none'" in response.getheader("Content-Security-Policy", ""),
@@ -221,6 +224,11 @@ def repository_content(owner, root):
     file = PRIVATE + "/file?" + urlencode({"ref": "main", "path": name})
     page = owner.request(file)
     check("A &lt; B &amp;&amp; B &gt; C" in page, "Escaped source missing")
+    check('/editor.js' in page and 'showModal' in owner.request('/editor.js'), "Local editor script missing")
+    edit, = [href for href in Controls(page).links if href.startswith(PRIVATE + "/edit?")]
+    editor = owner.request(edit)
+    check('class="confirm-edit"' in editor and 'name="message"' in editor and '/editor.js' in editor,
+          "Editor confirmation missing")
     check(Controls(page).value("path") == name, "Branch selector lost the file")
     other = PRIVATE + "/file?" + urlencode({"ref": "feature/one", "path": name})
     check("Файл недоступен" in owner.request(other), "Missing file on another branch")

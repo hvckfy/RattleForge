@@ -17,8 +17,12 @@ appearance follows the operating system. User-provided content is not translated
   Touch layouts add visible labels; standard choice fields keep keyboard and
   native picker semantics. The hand-drawn file glyphs indicate types visually;
   the actual file name remains the link text.
-- A writer can edit an **existing regular text file only**. The editor offers
-  a commit message and binds the write to the displayed branch and commit;
+- A writer can edit an **existing regular text file only**. Choose **Commit changes…** to
+  enter a message, then confirm. Escape returns to the editor with your draft.
+  Without JavaScript the message field expands inline. The local script colors
+  common source and configuration files up to 256 Ki characters, including
+  YAML workflow expressions. This is lexical highlighting, not validation.
+  The editor binds the write to the displayed branch and commit;
   concurrent changes return a conflict rather than overwriting them. Large
   files, mixed line endings, links, submodules and binary files are not editable
   here. Use your Git client for those, and for creating or renaming paths.

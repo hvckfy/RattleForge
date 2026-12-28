@@ -1,0 +1,113 @@
+// Local progressive enhancement. File contents only become text nodes.
+pub const JS: &str = r###"
+(() => {
+  'use strict';
+  const area = document.querySelector('.file-editor');
+  const ru = document.documentElement.lang === 'ru';
+  if (area && typeof HTMLDialogElement !== 'undefined' && HTMLDialogElement.prototype.showModal) {
+    const form = area.form;
+    const details = form.querySelector('.confirm-edit');
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'primary';
+    open.textContent = details.querySelector('summary').textContent;
+    open.setAttribute('aria-haspopup','dialog');
+    const dialog = document.createElement('dialog');
+    dialog.className = 'commit-dialog';
+    dialog.setAttribute('aria-labelledby','commit-title');
+    dialog.append(details.querySelector('.commit-fields'));
+    details.replaceWith(open, dialog);
+    const back = dialog.querySelector('button[type=button]');
+    const message = dialog.querySelector('input');
+    const bytes = new TextEncoder();
+    back.hidden = false;
+    back.onclick = () => dialog.close();
+    open.onclick = () => {
+      dialog.showModal();
+      message.focus();
+    };
+    message.oninput = () => {
+      const bad = !message.value.trim() || bytes.encode(message.value).length > 240;
+      message.setCustomValidity(bad ? (ru ? 'Введите сообщение до 240 байт UTF-8.' : 'Enter a message up to 240 UTF-8 bytes.') : '');
+    };
+    form.addEventListener('submit', event => {
+      if (!dialog.open) { event.preventDefault(); open.click(); }
+    });
+    function update() {
+      open.disabled = area.value === area.defaultValue.replace(/\r\n?/g, '\n');
+      open.title = open.disabled ? (ru ? 'Нет изменений' : 'No changes') : '';
+    }
+    area.addEventListener('input', update);
+    window.addEventListener('pageshow', update);
+    update();
+  }
+
+  const name = document.querySelector('.editor-heading h1, .file-bar b')?.textContent.toLowerCase() || '';
+  const ext = name.split('.').pop();
+  const config = ['yml','yaml','toml','ini','json','jsonc'].includes(ext);
+  const hash = ['yml','yaml','toml','ini','py','rb','sh','bash','zsh','dockerfile'].includes(ext);
+  if (!config && !hash && !['rt','rs','js','jsx','ts','tsx','go','java','c','h','cpp','hpp','css','cs','swift','kt'].includes(ext)) return;
+  const words = new Set(('as async await break case catch class const continue def default do else enum export extern false fn for from func function if impl import in interface let match mod move mut new null None of package private pub public return self static struct switch throw trait true try type use var void while yield True False').split(' '));
+  const tokens = /\$\{\{.*?\}\}|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60[^\x60]*\x60|\/\/|#|[A-Za-z_$][\w$-]*|\b\d+(?:\.\d+)?\b/g;
+  function paint(node, text) {
+    const fragment = document.createDocumentFragment();
+    let start = 0;
+    for (const match of text.matchAll(tokens)) {
+      let token = match[0], type = '';
+      const pos = match.index;
+      const comment = hash ? token === '#' && (!pos || /\s/.test(text[pos-1])) : token === '//';
+      if (comment) { token = text.slice(pos); type = 'comment'; }
+      else if (token.startsWith('$'+'{{')) type = 'expr';
+      else if (config && /^\s*[:=]/.test(text.slice(pos + token.length))) type = 'key';
+      else if (/^["'\x60]/.test(token)) type = 'string';
+      else if (/^\d/.test(token)) type = 'number';
+      else if (words.has(token)) type = 'keyword';
+      else if (text[pos+token.length] === '(') type = 'call';
+      if (!type) continue;
+      if (pos > start) fragment.append(text.slice(start, pos));
+      const mark = document.createElement('i');
+      mark.className = 'syn-' + type;
+      mark.textContent = token;
+      fragment.append(mark);
+      start = pos + token.length;
+      if (comment) break;
+    }
+    fragment.append(text.slice(start));
+    node.replaceChildren(fragment);
+  }
+  if (!area) {
+    const source = document.querySelector('.source code');
+    if (!source || source.textContent.length > 262144) return;
+    for (const row of source.children) {
+      const line = document.createElement('bdi');
+      paint(line, row.textContent);
+      row.replaceChildren(line);
+    }
+    return;
+  }
+  const layer = document.createElement('pre');
+  layer.className = 'syntax-layer';
+  layer.setAttribute('aria-hidden','true');
+  area.before(layer);
+  function sync() {
+    layer.scrollTop = area.scrollTop;
+    layer.scrollLeft = area.scrollLeft;
+  }
+  function draw() {
+    const content = document.createDocumentFragment();
+    for (const line of area.value.split('\n')) {
+      const row = document.createElement('bdi');
+      paint(row,line);
+      content.append(row,'\n');
+    }
+    layer.replaceChildren(content);
+    sync();
+  }
+  draw();
+  area.parentElement.classList.add('highlighted');
+  area.addEventListener('scroll',sync);
+  area.addEventListener('input',draw);
+  window.addEventListener('pageshow',draw);
+  if (window.ResizeObserver) new ResizeObserver(sync).observe(area);
+})();
+"###;

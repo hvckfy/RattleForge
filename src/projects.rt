@@ -317,7 +317,7 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
                 }
                 body.push_str("</div>");
                 body.push_str(&preview(en, &raw, false));
-                body.push_str("</div>");
+                body.push_str(r#"</div><script src="/editor.js" defer></script>"#);
             },
             Err(git::Error::Limit) => body.push_str(crate::i18n::s(en, "<p>Предпросмотр доступен для файлов до 1 МиБ.</p>", "<p>Preview is available for files up to 1 MiB.</p>")),
             Err(git::Error::Git) => body.push_str(crate::i18n::s(en, "<p>Файл недоступен в этой ветке. Выберите «Файлы», чтобы перейти в корень.</p>", "<p>This file is not available on this branch. Select Files to return to the root.</p>")),
