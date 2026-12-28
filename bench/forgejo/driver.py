@@ -15,14 +15,11 @@ import time
 from threading import RLock
 from urllib.parse import urlencode, urlsplit
 
-KIND=sys.argv[1]
-if KIND not in ("rattleforge","forgejo"): raise SystemExit(2)
-RF=KIND=="rattleforge"
-SSL=ssl.create_default_context(cafile="/ca.pem")
+RF=False
 ORIGIN="https://localhost:8443"; RP="/bench/example"; REMOTE=ORIGIN+RP+".git"
 CTX={"cookies":{}}
 LOCK=RLock()
-PW=Path("password").read_text()
+
 def check(condition, message):
     if not condition:raise RuntimeError(message)
 def emit(**v):print(json.dumps(v,allow_nan=False),flush=True)
@@ -30,18 +27,22 @@ def barrier():
     if sys.stdin.readline().strip()!="go": raise RuntimeError("Host stopped")
 class Form(HTMLParser):
     def __init__(self,body):
-        super().__init__();self.inputs=[];self.forms=[];self.current=None;self.feed(body.decode())
+        super().__init__();self.inputs=[];self.forms=[];self.stack=[];self.templates=0;self.feed(body.decode());self.close()
     def handle_starttag(self,tag,attrs):
+        # Forgejo renders additional controls inside the issue page. Keep
+        # independent forms separate, including their CSRF inputs.
+        if tag=="template":self.templates+=1
+        if self.templates:return
         attrs=dict(attrs)
         if tag=="form":
-            check(self.current is None,"Nested forms are ambiguous")
-            self.current={"attrs":attrs,"controls":[]}
+            self.stack.append({"attrs":attrs,"controls":[]})
         elif tag in ("input","textarea","button"):
             if tag=="input":self.inputs.append(attrs)
-            if self.current is not None:self.current["controls"].append((tag,attrs))
+            if self.stack:self.stack[-1]["controls"].append((tag,attrs))
     def handle_endtag(self,tag):
-        if tag=="form" and self.current is not None:
-            self.forms.append(self.current);self.current=None
+        if tag=="template" and self.templates:self.templates-=1
+        if not self.templates and tag=="form" and self.stack:
+            self.forms.append(self.stack.pop())
 def issue_form(page, expected, creation):
     """Choose one rendered form for the fixture issue action, never a URL from arbitrary content."""
     textkey="body" if RF else "content"
@@ -272,6 +273,12 @@ def transfers(w,base):
         for i in ids:check(git("rev-parse","FETCH_HEAD",cwd=Path(f"fetch{i}"))==oids[i],"Bad fetched tip")
     window("one-commit-fetch",n,1,fetch,verify_fetch)
 def main():
+    global KIND, RF, SSL, PW
+    KIND=sys.argv[1]
+    if KIND not in ("rattleforge","forgejo"): raise SystemExit(2)
+    RF=KIND=="rattleforge"
+    SSL=ssl.create_default_context(cafile="/ca.pem")
+    PW=Path("password").read_text()
     ready();w,oid=seed()
     time.sleep(3);emit(phase="idle",oid=oid,product=KIND);barrier()
     get=browse(w,oid)
