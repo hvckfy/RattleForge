@@ -1,5 +1,13 @@
 name: Compare local Git forges
 on:
+  workflow_call:
+    inputs:
+      rattle_release:
+        required: true
+        type: string
+      kanban_probe:
+        default: false
+        type: boolean
   workflow_dispatch:
     inputs:
       rattle_release:
@@ -17,7 +25,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   compare:
-    if: github.repository == 'hvckfy/RattleForge' && github.ref == 'refs/heads/main'
+    if: github.repository == 'hvckfy/RattleForge' && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && inputs.rattle_release == github.ref_name))
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:

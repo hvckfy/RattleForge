@@ -126,3 +126,12 @@ jobs:
           gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "RattleForge $VERSION" "${options[@]}" --notes-file notes.md \
             rattleforge-*.tar.gz SHA256SUMS image-digests.txt
+
+  compare-forgejo:
+    needs: [build, publish]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/compare-forges.yml
+    with:
+      rattle_release: ${{ needs.build.outputs.version }}
