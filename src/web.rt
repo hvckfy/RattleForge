@@ -108,6 +108,10 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
         Err(e) => return Err(access(e)),
     };
     let viewer = Viewer { state, token, user, en: display.en, display };
+    if path == "/mcp-token" {
+        let auth = state.mcp.as_ref().ok_or(Error::NotFound)?;
+        return crate::mcp_profile::manage(auth, &viewer, req, post);
+    }
     if path == "/password" { return crate::settings::password(&viewer, req, post); }
     if path == "/runners" || path == "/server-runners" {
         return crate::actions::runners(&viewer, None, req, post, path == "/server-runners");
@@ -155,7 +159,6 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
             forge_access::Error::Unavailable => Error::ServiceUnavailable,
             _ => Error::NotFound,
         })?;
-    if path.ends_with("/mcp") { return crate::mcp::manage(&viewer, &repo, req, post); }
     if path.ends_with("/settings") { return crate::settings::repository(&viewer,&repo,req,post); }
     if path.ends_with("/edit") { return crate::edit_file::page(&viewer,&repo,req,post); }
     if post && (path.ends_with("/members") || path.contains("/pulls") ||
@@ -191,12 +194,12 @@ fn protect(reply: Reply, display: crate::i18n::Display) -> Reply {
 pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     app.get(b"/style.css", |_, _| Response::binary(Status::Ok, b"text/css; charset=utf-8", style::CSS.as_bytes().to_vec()))?;
     app.get(b"/favicon.svg", |_, _| Response::binary(Status::Ok, b"image/svg+xml", crate::icons::FAVICON.as_bytes().to_vec()))?;
-    let get = ["/password","/:owner/:project/edit","/:owner/:project/settings","/:owner/:project/mcp","/profile", "/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new", "/runners", "/server-runners",
+    let get = ["/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/profile", "/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new", "/runners", "/server-runners",
         "/:owner/:project", "/:owner/:project/file", "/:owner/:project/commits",
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/board",
         "/:owner/:project/issues/:number", "/:owner/:project/pulls", "/:owner/:project/pulls/:number",
         "/:owner/:project/actions", "/:owner/:project/actions/:number", "/:owner/:project/runners"];
-    let post = ["/password","/:owner/:project/edit","/:owner/:project/settings","/:owner/:project/mcp","/:owner/:project/board","/preferences", "/profile", "/activity", "/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new", "/runners", "/server-runners",
+    let post = ["/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/:owner/:project/board","/preferences", "/profile", "/activity", "/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new", "/runners", "/server-runners",
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/issues/:number",
         "/:owner/:project/pulls", "/:owner/:project/pulls/:number/comment", "/:owner/:project/pulls/:number/merge",
         "/:owner/:project/actions", "/:owner/:project/actions/:number", "/:owner/:project/runners"];

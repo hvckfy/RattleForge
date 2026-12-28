@@ -9,12 +9,12 @@ mod accounts;
 mod projects;
 mod schema;
 mod ssh;
-mod mcp;
+mod mcp_account;
 #[cfg(test)]
 mod tests;
 
 pub use accounts::ActivityProfile;
-pub use mcp::{McpGrant, McpStatus};
+pub use mcp_account::{McpAccountAuth, McpReadGrant, McpRepo};
 pub use ssh::{SshKey, ssh_key_id, ssh_repo, valid_ed25519};
 use fang_api_auth::{ApiToken, TokenKey};
 use fang_password::{PasswordGate, PasswordHash, MEMORY_KIB};
@@ -60,7 +60,6 @@ pub struct Access {
     sessions: TokenKey,
     invites: TokenKey,
     git: TokenKey,
-    mcp: Option<TokenKey>,
 }
 
 fn text(value: &str) -> Value { Value::Text(String::from(value)) }
@@ -115,20 +114,6 @@ impl Access {
         Self::open(db, session_key, invite_key, git_key)
     }
 
-    /// Enable independent repository-read credentials only where explicitly configured.
-    pub fn new_with_mcp(path: &str, session_key: &[u8], invite_key: &[u8], git_key: &[u8],
-        mcp_key: Option<&[u8]>) -> Result<Self, Error> {
-        let mut access = Self::new(path, session_key, invite_key, git_key)?;
-        if let Some(key) = mcp_key {
-            if key.len() != 64 || !key.iter().all(|b| b.is_ascii_hexdigit()) ||
-                (key.eq_ignore_ascii_case(session_key) || key.eq_ignore_ascii_case(invite_key) || key.eq_ignore_ascii_case(git_key)) {
-                return Err(Error::Invalid);
-            }
-            access.mcp = Some(TokenKey::import(key).map_err(|_| Error::Invalid)?);
-        }
-        Ok(access)
-    }
-
     fn open(mut db: Connection, session_key: &[u8], invite_key: &[u8], git_key: &[u8]) -> Result<Self, Error> {
         if session_key == invite_key || session_key == git_key || invite_key == git_key {
             return Err(Error::Invalid);
@@ -141,8 +126,7 @@ impl Access {
         // account names. This verifier never authorizes a session.
         let missing_account = passwords.hash(b"unassigned account").map_err(|_| Error::Unavailable)?;
         schema::migrate(&mut db)?;
-        mcp::migrate(&mut db)?;
-        Ok(Self { db: Mutex::new(db), passwords, missing_account, sessions, invites, git, mcp: None })
+        Ok(Self { db: Mutex::new(db), passwords, missing_account, sessions, invites, git })
     }
 
     fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Vec<Value>>, Error> {

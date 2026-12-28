@@ -1,0 +1,167 @@
+//! All paths below are supplied by the existing trusted server configuration;
+//! never let a tool call choose a storage root, database path, command or OID.
+use fang::{JsonArray,JsonError,JsonLimits,JsonWriter};
+use forge_access::{Access,McpAccountAuth,McpReadGrant,McpRepo};
+use forge_git as git;
+
+const MAX_SERIALIZED: usize = 524288;
+const MAX_TEXT: usize=65536;
+const MAX_TREE: usize=100;
+const PAGE: usize=25;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ReadFault { Denied, Invalid, Missing, Limit, Unavailable }
+impl From<forge_access::Error> for ReadFault {
+    fn from(e: forge_access::Error)->Self {
+        match e {forge_access::Error::Denied=>Self::Denied,forge_access::Error::Invalid=>Self::Invalid,
+            _=>Self::Unavailable}
+    }
+}
+impl From<git::Error> for ReadFault {
+    fn from(e: git::Error)->Self {
+        match e {git::Error::InvalidInput=>Self::Invalid,git::Error::Git=>Self::Missing,
+            git::Error::Limit|git::Error::InvalidData=>Self::Limit,_=>Self::Unavailable}
+    }
+}
+impl From<forge_work::Error> for ReadFault {
+    fn from(e: forge_work::Error)->Self {
+        match e {forge_work::Error::Denied=>Self::Denied,forge_work::Error::Invalid=>Self::Invalid,
+            forge_work::Error::Missing=>Self::Missing,_=>Self::Unavailable}
+    }
+}
+impl From<JsonError> for ReadFault {
+    fn from(_:JsonError)->Self {Self::Limit}
+}
+
+/// The transport accepts only these operations. There is intentionally
+/// no raw command, write, search, arbitrary revision, runner or external URL.
+pub enum RepoRead<'a> {
+    Metadata,
+    Tree {branch:&'a str,path:&'a str},
+    File {branch:&'a str,path:&'a str},
+    Commits {branch:&'a str},
+    Issues {before:i64},
+    Issue {number:i64},
+}
+
+fn bounds()->JsonLimits {JsonLimits::new(MAX_SERIALIZED).unwrap()}
+fn object()->JsonWriter {JsonWriter::with_limits(bounds())}
+fn array()->JsonArray {JsonArray::with_limits(bounds())}
+fn repo_json(repo:&McpRepo)->Result<JsonWriter,ReadFault> {
+    Ok(object().string("owner",repo.owner.as_bytes())?.string("name",repo.name.as_bytes())?.boolean("private",repo.private)?)
+}
+fn finish(o:JsonWriter)->Result<Vec<u8>,ReadFault> {
+    let body=o.finish();
+    if body.len()>MAX_SERIALIZED{return Err(ReadFault::Limit);}
+    Ok(body)
+}
+
+pub fn list_repos(auth:&McpAccountAuth,a:&Access,wire:&str,after:i64)->Result<Vec<u8>,ReadFault> {
+    let page=auth.repos(a,wire,after)?;
+    let mut list=array();
+    for r in &page.repos {list=list.object(repo_json(r)?)?;}
+    let out=object().array("repositories",list)?;
+    let out=if let Some(cursor)=page.next_after {out.integer("next_after",cursor)?}else{out.null("next_after")?};
+    // Reject a repository page that changed across the read and encoding,
+    // including membership loss or credential revocation/replacement.
+    if auth.repos(a,wire,after)?!=page{return Err(ReadFault::Denied);}
+    finish(out)
+}
+
+fn safe_path(path:&str,allow_root:bool)->bool {
+    if path.is_empty(){return allow_root;}
+    path.len()<=1024 && !path.chars().any(|c|c.is_control()) && !path.contains('\\') && !path.contains(':') &&
+        path.split('/').all(|c|!c.is_empty() && c!="." && c!=".." && !c.eq_ignore_ascii_case(".git"))
+}
+fn branch(store:&str,requested:&str)->Result<(String,String),ReadFault> {
+    let name=if requested.is_empty(){git::default_branch(store)?}else{requested.to_string()};
+    if name.len()>200 || !git::valid_branch(&name){return Err(ReadFault::Invalid);}
+    let oid=git::resolve(store,&name)?;
+    Ok((name,oid))
+}
+fn branch_record(name:&str,oid:&str)->Result<JsonWriter,ReadFault> {
+    Ok(object().string("branch",name.as_bytes())?.string("commit",oid.as_bytes())?)
+}
+fn metadata(grant:&McpReadGrant,store:&str)->Result<JsonWriter,ReadFault> {
+    let head=git::default_branch(store)?;
+    let all=git::branches(store)?;
+    let mut rows=array();
+    for item in all.iter().take(MAX_TREE){rows=rows.string(item.name.as_bytes())?;}
+    Ok(repo_json(&grant.repo)?.string("default_branch",head.as_bytes())?.array("branches",rows)?.boolean("truncated",all.len()>MAX_TREE)?)
+}
+fn tree(store:&str,requested:&str,path:&str)->Result<JsonWriter,ReadFault> {
+    if !safe_path(path,true){return Err(ReadFault::Invalid);}
+    let (name,oid)=branch(store,requested)?;
+    let all=git::tree(store,&oid,path)?;
+    let mut rows=array();
+    for item in all.iter().take(MAX_TREE){
+        rows=rows.object(object().string("name",item.name.as_bytes())?.string("kind",item.kind.as_bytes())?.string("mode",item.mode.as_bytes())?)?;
+    }
+    Ok(branch_record(&name,&oid)?.string("path",path.as_bytes())?.array("entries",rows)?.boolean("truncated",all.len()>MAX_TREE)?)
+}
+fn file(store:&str,requested:&str,path:&str)->Result<JsonWriter,ReadFault> {
+    if !safe_path(path,false){return Err(ReadFault::Invalid);}
+    let (name,oid)=branch(store,requested)?;
+    let (parent,leaf)=path.rsplit_once('/').unwrap_or(("",path));
+    let all=git::tree(store,&oid,parent)?;
+    let entry=all.iter().find(|e|e.name==leaf).ok_or(ReadFault::Missing)?;
+    // Normal tracked text only. Never dereference a Git symlink, submodule,
+    // or an object reached through a host file path.
+    if entry.kind!="blob" || (entry.mode!="100644" && entry.mode!="100755"){return Err(ReadFault::Invalid);}
+    let text=git::blob(store,&oid,path)?;
+    if text.len()>MAX_TEXT || text.contains(&0) || std::str::from_utf8(&text).is_err(){return Err(ReadFault::Limit);}
+    Ok(branch_record(&name,&oid)?.string("path",path.as_bytes())?.string("text",&text)?)
+}
+fn commits(store:&str,requested:&str)->Result<JsonWriter,ReadFault> {
+    let (name,oid)=branch(store,requested)?;
+    let all=git::log(store,&oid,PAGE+1)?;
+    let mut rows=array();
+    for c in all.iter().take(PAGE){
+        rows=rows.object(object().string("commit",c.oid.as_bytes())?.string("author",c.author.as_bytes())?.string("subject",c.subject.as_bytes())?.integer("timestamp",c.timestamp)?)?;
+    }
+    Ok(branch_record(&name,&oid)?.array("commits",rows)?.boolean("truncated",all.len()>PAGE)?)
+}
+fn issue_meta(i:&forge_work::Issue)->Result<JsonWriter,ReadFault> {
+    Ok(object().integer("number",i.number)?.string("title",i.title.as_bytes())?.string("stage",i.stage.as_bytes())?.string("author",i.author.as_bytes())?)
+}
+fn issues(db:&str,grant:&McpReadGrant,before:i64)->Result<JsonWriter,ReadFault> {
+    if before<0{return Err(ReadFault::Invalid);}
+    let mut conn=forge_work::open(db)?;
+    let all=forge_work::list(&mut conn,grant.viewer_id,grant.repo.id,before)?;
+    let mut rows=array();
+    let mut last=0i64;
+    for i in all.iter().take(PAGE){rows=rows.object(issue_meta(i)?)?;last=i.number;}
+    let out=object().array("issues",rows)?;
+    Ok(if all.len()>PAGE{out.integer("next_before",last)?}else{out.null("next_before")?})
+}
+fn issue(db:&str,grant:&McpReadGrant,number:i64)->Result<JsonWriter,ReadFault> {
+    if number<=0{return Err(ReadFault::Invalid);}
+    let mut conn=forge_work::open(db)?;
+    let item=forge_work::get(&mut conn,grant.viewer_id,grant.repo.id,number)?;
+    Ok(issue_meta(&item)?.string("body",item.body.as_bytes())?)
+}
+
+/// Authorize the repository before work and recheck before returning data.
+pub fn read_repo(auth:&McpAccountAuth,a:&Access,server_root:&str,server_db:&str,
+    wire:&str,owner:&str,name:&str,request:RepoRead<'_>)->Result<Vec<u8>,ReadFault> {
+    let granted=auth.repo(a,wire,owner,name)?;
+    let result=match request {
+        RepoRead::Issues{before}=>issues(server_db,&granted,before),
+        RepoRead::Issue{number}=>issue(server_db,&granted,number),
+        other=>{
+            let store=git::repo_path(server_root,granted.repo.id)?;
+            match other {
+                RepoRead::Metadata=>metadata(&granted,&store),
+                RepoRead::Tree{branch,path}=>tree(&store,branch,path),
+                RepoRead::File{branch,path}=>file(&store,branch,path),
+                RepoRead::Commits{branch}=>commits(&store,branch),
+                _=>Err(ReadFault::Invalid),
+            }
+        },
+    };
+    // A grant can change while a Git child or a separate SQLite handle reads.
+    // Re-check the exact credential generation, viewer and repository identity
+    // before data can leave. No read is authorized merely by a previous check.
+    auth.recheck(a,wire,&granted)?;
+    finish(result?)
+}

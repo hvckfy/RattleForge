@@ -1,0 +1,44 @@
+use crate::{i18n::s,views::{page,secret},web::{Reply,Viewer,access,value,go}};
+use fang::{ApplicationError as Error,Request};
+use forge_access::McpAccountAuth;
+
+fn generation(value: &str) -> Result<i64,Error> {
+    if value.is_empty() || value.len()>19 || !value.bytes().all(|b|b.is_ascii_digit()) {
+        return Err(Error::BadRequest);
+    }
+    value.parse::<i64>().map_err(|_|Error::BadRequest)
+}
+
+pub fn manage(auth: &McpAccountAuth,v: &Viewer,req: &Request,post: bool) -> Reply {
+    let a=&v.state.access;
+    let mut reveal=None;
+    let title=s(v.en,"Токен MCP","MCP token");
+    if post {
+        let form=req.form_values().map_err(|_|Error::BadRequest)?;
+        let expected=generation(&value(&form,"generation")?)?;
+        match value(&form,"operation")?.as_str() {
+            "issue"=>reveal=Some(auth.issue(a,v.token,expected).map_err(access)?),
+            "revoke"=>{auth.revoke(a,v.token,expected).map_err(access)?;return go("/mcp-token");},
+            _=>return Err(Error::BadRequest),
+        }
+    }
+    let current=auth.status(a,v.token).map_err(access)?;
+    let id=current.map(|g|g.id).unwrap_or(0);
+    let mut body=format!("<h1>{}</h1><p>{}</p><p>{}</p><p>{}</p>",title,
+        s(v.en,"Этот токен позволяет доверенному агенту читать все репозитории, к которым у вашего аккаунта есть доступ, включая закрытые. Если вы получите доступ к новому репозиторию, токен сможет читать и его.",
+            "This token allows a trusted agent to read every repository currently visible to your account, including private repositories. Newly granted repository access also becomes available to the token."),
+        s(v.en,"Только чтение. Никаких изменений, запуска команд или секретов Actions. Но секреты могут быть сохранены в самом Git; выбирайте доверенного клиента.",
+            "Read-only: no mutations, command execution or Actions secret access. Repository contents may themselves contain committed secrets; choose a trusted client."),
+        s(v.en,"Токен действует 24 часа. Новый токен заменяет прежний; при смене пароля токен отзывается. Отзыв не удаляет уже полученные агентом данные.",
+            "The token lasts 24 hours. Issuing another replaces it; changing your password revokes it. Revocation does not erase data already received by an agent."));
+    body.push_str(&format!("<p><code>{}/mcp</code></p>", crate::views::h(&v.state.origin)));
+    if let Some(active)=current {
+        body.push_str(&format!("<p>{} <code>{}</code></p>",s(v.en,"Истекает (Unix, UTC):","Expires (Unix, UTC):"),active.expires));
+    } else {body.push_str(s(v.en,"<p>Активных токенов нет.</p>","<p>No active token.</p>"));}
+    body.push_str(&format!(r#"<form class="stack" action="/mcp-token" method="post"><input type="hidden" name="generation" value="{}"><input type="hidden" name="operation" value="issue"><button class="primary">{}</button></form>"#,
+        id,s(v.en,"Выдать токен для чтения","Issue read-only token")));
+    if id>0 {body.push_str(&format!(r#"<form action="/mcp-token" method="post"><input type="hidden" name="generation" value="{}"><input type="hidden" name="operation" value="revoke"><button>{}</button></form>"#,
+        id,s(v.en,"Отозвать токен","Revoke token")));}
+    if let Some(wire)=reveal {body.push_str(&secret(s(v.en,"Скопируйте сейчас: токен показывается один раз.","Copy now: the token is displayed once."),&wire));}
+    page(v,None,title,&body)
+}

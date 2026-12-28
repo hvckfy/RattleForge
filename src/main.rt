@@ -14,6 +14,8 @@ mod icons;
 mod edit_file;
 mod settings;
 mod mcp;
+mod mcp_profile;
+mod mcp_reader;
 mod i18n;
 
 use fang::{App, ConcurrentConfig, ReferrerPolicy, ServerConfig};
@@ -28,6 +30,7 @@ struct State {
     db: String,
     root: String,
     access: Arc<Access>,
+    mcp: Option<forge_access::McpAccountAuth>,
     actions: forge_actions::Actions,
     creation: Mutex<()>,
 }
@@ -60,10 +63,10 @@ fn main() -> io::Result<()> {
     let data = setting("RF_DATA")?;
     if !data.starts_with('/') || data.ends_with('/') { return Err(invalid("RF_DATA")); }
     let db = format!("{}/forge.db", data);
-    let mcp_key = env::var("RF_MCP_KEY").ok().filter(|key| !key.is_empty());
-    let access = Arc::new(Access::new_with_mcp(&db, setting("RF_SESSION_KEY")?.as_bytes(),
-        setting("RF_INVITE_KEY")?.as_bytes(), setting("RF_GIT_KEY")?.as_bytes(),
-        mcp_key.as_ref().map(|key| key.as_bytes()))
+    let session_key = setting("RF_SESSION_KEY")?;
+    let invite_key = setting("RF_INVITE_KEY")?;
+    let git_key = setting("RF_GIT_KEY")?;
+    let access = Arc::new(Access::new(&db, session_key.as_bytes(), invite_key.as_bytes(), git_key.as_bytes())
         .map_err(|_| invalid("Check database path and keys"))?);
     let args: Vec<String> = env::args().collect();
     if args.len() == 3 && args[1] == "bootstrap" {
@@ -87,16 +90,21 @@ fn main() -> io::Result<()> {
     for name in ["RF_SESSION_KEY", "RF_INVITE_KEY", "RF_GIT_KEY", "RF_RUNNER_KEY"] {
         if secrets_key.eq_ignore_ascii_case(&setting(name)?) { return Err(invalid("Use a separate RF_SECRETS_KEY")); }
     }
-    if let Some(key) = &mcp_key {
-        if key.eq_ignore_ascii_case(&runner_key) || key.eq_ignore_ascii_case(&secrets_key) {
-            return Err(invalid("Use a separate RF_MCP_KEY"));
-        }
-    }
+    let mcp = match env::var("RF_MCP_KEY") {
+        Ok(key) if !key.is_empty() => {
+            let auth = forge_access::McpAccountAuth::new(key.as_bytes(), session_key.as_bytes(),
+                invite_key.as_bytes(), git_key.as_bytes(), runner_key.as_bytes(), secrets_key.as_bytes())
+                .map_err(|_| invalid("Use a separate 64-hex RF_MCP_KEY"))?;
+            auth.install(&access).map_err(|_| invalid("Could not initialize MCP"))?;
+            Some(auth)
+        },
+        _ => None,
+    };
     let actions = forge_actions::Actions::new(&db, runner_key.as_bytes(), &secrets_key)
         .map_err(|_| invalid("Could not initialize Actions"))?;
     forge_git::version().map_err(|_| invalid("Cannot run Git"))?;
     let state = Arc::new(State {
-        origin: origin()?, db, root: format!("{}/repos", data), access, actions, creation: Mutex::new(()),
+        origin: origin()?, db, root: format!("{}/repos", data), access, mcp, actions, creation: Mutex::new(()),
     });
 
     let mut app = App::new();

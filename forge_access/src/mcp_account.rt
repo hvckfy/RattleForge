@@ -1,0 +1,173 @@
+//! Account-scoped read authorization, separate from sessions and Git.
+use crate::{Access, Error, TokenKey, digest, flag, issue, one, text};
+use fang_sqlite::{Transaction, Value};
+
+const PAGE: usize = 50;
+const WIRE_PREFIX: &str = "rfm1_";
+
+pub struct McpAccountAuth { key: TokenKey }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct McpTokenStatus { pub id: i64, pub expires: i64 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpRepo { pub id: i64, pub owner: String, pub name: String, pub private: bool }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpReadGrant { pub credential_id: i64, pub viewer_id: i64, pub repo: McpRepo }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpPage { pub repos: Vec<McpRepo>, pub next_after: Option<i64> }
+
+fn repo_row(row: &[Value]) -> Result<McpRepo,Error> {
+    match row {
+        [Value::Integer(id),Value::Text(owner),Value::Text(name),Value::Integer(private)] if *id>0 =>
+            Ok(McpRepo{id:*id,owner:owner.clone(),name:name.clone(),private:flag(*private)?}),
+        _ => Err(Error::Unavailable),
+    }
+}
+
+impl McpAccountAuth {
+    /// A separately configured 64-hex ASCII key. The startup integration must
+    /// supply all five other keys for comparison; never reuse an existing key.
+    pub fn new(key: &[u8], session: &[u8], invitation: &[u8], git: &[u8], runner: &[u8], vault: &[u8]) -> Result<Self,Error> {
+        if key.len()!=64 || !key.iter().all(|b|b.is_ascii_hexdigit()) ||
+            key.eq_ignore_ascii_case(session) || key.eq_ignore_ascii_case(invitation) ||
+            key.eq_ignore_ascii_case(git) || key.eq_ignore_ascii_case(runner) || key.eq_ignore_ascii_case(vault) {
+            return Err(Error::Invalid);
+        }
+        Ok(Self{key:TokenKey::import(key).map_err(|_|Error::Invalid)?})
+    }
+
+    /// Install the optional token schema after the Access store is ready.
+    /// Password replacement revokes grants automatically in the same DB tx.
+    pub fn install(&self, a: &Access) -> Result<(),Error> {
+        a.transaction(|tx| {
+            tx.execute("CREATE TABLE IF NOT EXISTS rf_mcp_account_schema(version INTEGER PRIMARY KEY) STRICT",&[])?;
+            let v=tx.query("SELECT version FROM rf_mcp_account_schema",&[])?;
+            match v.as_slice() {
+                [] => {
+                    tx.execute("CREATE TABLE rf_mcp_account_tokens(
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL UNIQUE REFERENCES rf_users(id) ON DELETE CASCADE,
+                        digest BLOB NOT NULL UNIQUE CHECK(length(digest)=32),
+                        expires INTEGER NOT NULL
+                    ) STRICT",&[])?;
+                    tx.execute("CREATE TRIGGER rf_mcp_account_password AFTER UPDATE OF password_hash ON rf_users
+                        WHEN NEW.password_hash<>OLD.password_hash BEGIN
+                            DELETE FROM rf_mcp_account_tokens WHERE user_id=OLD.id;
+                        END",&[])?;
+                    tx.execute("INSERT INTO rf_mcp_account_schema(version) VALUES(1)",&[])?;
+                },
+                [v] if matches!(v.as_slice(),[Value::Integer(1)]) => (),
+                _ => return Err(Error::Unavailable),
+            }
+            Ok(())
+        })
+    }
+
+    pub fn status(&self,a: &Access,session: &str) -> Result<Option<McpTokenStatus>,Error> {
+        a.as_user(session,|tx,actor| {
+            let rows=tx.query("SELECT id,expires FROM rf_mcp_account_tokens WHERE user_id=? AND expires>unixepoch()",
+                &[Value::Integer(actor.id)])?;
+            if rows.is_empty(){return Ok(None);}
+            match one(&rows)? {
+                [Value::Integer(id),Value::Integer(expires)] => Ok(Some(McpTokenStatus{id:*id,expires:*expires})),
+                _ => Err(Error::Unavailable),
+            }
+        })
+    }
+
+    /// Expected generation is 0 for no active token. Prior credentials are
+    /// invalidated atomically. Existing secure random/HMAC provider does all
+    /// token generation and hashing; the new prefix is only type separation.
+    pub fn issue(&self,a: &Access,session: &str,expected: i64) -> Result<String,Error> {
+        if expected<0 {return Err(Error::Invalid);}
+        a.as_user(session,|tx,actor| {
+            let rows=tx.query("SELECT id FROM rf_mcp_account_tokens WHERE user_id=? AND expires>unixepoch()",
+                &[Value::Integer(actor.id)])?;
+            let current=if rows.is_empty(){0}else{match one(&rows)?{
+                [Value::Integer(id)]=>*id,_=>return Err(Error::Unavailable),
+            }};
+            if current!=expected{return Err(Error::Conflict);}
+            let (wire,tag)=issue(&self.key)?;
+            tx.execute("DELETE FROM rf_mcp_account_tokens WHERE user_id=?",&[Value::Integer(actor.id)])?;
+            tx.execute("INSERT INTO rf_mcp_account_tokens(user_id,digest,expires) VALUES(?,?,unixepoch()+86400)",
+                &[Value::Integer(actor.id),tag])?;
+            Ok(format!("{}{}",WIRE_PREFIX,wire))
+        })
+    }
+
+    pub fn revoke(&self,a: &Access,session: &str,expected: i64) -> Result<(),Error> {
+        if expected<=0{return Err(Error::Invalid);}
+        a.as_user(session,|tx,actor| {
+            tx.execute("DELETE FROM rf_mcp_account_tokens WHERE user_id=? AND id=?",
+                &[Value::Integer(actor.id),Value::Integer(expected)])?;
+            if !matches!(one(&tx.query("SELECT changes()",&[])?)?,[Value::Integer(1)]) {
+                return Err(Error::Conflict);
+            }
+            Ok(())
+        })
+    }
+
+    /// Never synthesize a browser session or call the Git-token auth path.
+    /// Authenticate and perform the dependent current-ACL query in one snapshot.
+    fn as_reader<T,F: FnOnce(&mut Transaction<'_>,i64,i64)->Result<T,Error>>(
+        &self,a: &Access,wire: &str,op: F) -> Result<T,Error> {
+        let inner=wire.strip_prefix(WIRE_PREFIX).ok_or(Error::Denied)?;
+        let tag=digest(&self.key,inner)?;
+        a.transaction(|tx| {
+            let rows=tx.query("SELECT t.id,u.id FROM rf_mcp_account_tokens t
+                JOIN rf_users u ON u.id=t.user_id WHERE t.digest=? AND t.expires>unixepoch()",&[tag])?;
+            match one(&rows)? {
+                [Value::Integer(credential),Value::Integer(viewer)] if *credential>0 && *viewer>0 => op(tx,*credential,*viewer),
+                _ => Err(Error::Unavailable),
+            }
+        })
+    }
+
+    pub fn identity(&self, a: &Access, wire: &str) -> Result<(i64, i64), Error> {
+        self.as_reader(a, wire, |_, credential, viewer| Ok((credential, viewer)))
+    }
+
+    /// Fixed-size page, using the same current rf_visible relation as the
+    /// authenticated browser directory. Never return credentials or write rights.
+    pub fn repos(&self,a: &Access,wire: &str,after: i64) -> Result<McpPage,Error> {
+        if after<0{return Err(Error::Invalid);}
+        self.as_reader(a,wire,|tx,_,viewer| {
+            let rows=tx.query("SELECT id,owner,name,private FROM rf_visible
+                WHERE viewer_id=? AND id>? ORDER BY id LIMIT 51",
+                &[Value::Integer(viewer),Value::Integer(after)])?;
+            let mut repos=Vec::new();
+            let mut last=after;
+            for row in rows.iter().take(PAGE) {
+                let repo=repo_row(row)?;
+                last=repo.id;
+                repos.push(repo);
+            }
+            Ok(McpPage{repos,next_after:if rows.len()>PAGE{Some(last)}else{None}})
+        })
+    }
+
+    /// Exact owner/name only, no direct ID/path authority supplied by the caller.
+    /// The rf_visible view already enforces published generation, owner/member
+    /// visibility, and no administrator bypass for private repositories.
+    pub fn repo(&self,a: &Access,wire: &str,owner: &str,name: &str) -> Result<McpReadGrant,Error> {
+        if !crate::valid_project_path(owner,name){return Err(Error::Denied);}
+        self.as_reader(a,wire,|tx,credential,viewer| {
+            let rows=tx.query("SELECT id,owner,name,private FROM rf_visible
+                WHERE viewer_id=? AND owner=? AND name=?",
+                &[Value::Integer(viewer),text(owner),text(name)])?;
+            Ok(McpReadGrant{credential_id:credential,viewer_id:viewer,repo:repo_row(one(&rows)?)?})
+        })
+    }
+
+    /// Any future external Git/issue read must call this after the bounded read
+    /// and before constructing a successful response. A recreated repository,
+    /// expired/replaced credential or removed membership rejects the result.
+    pub fn recheck(&self,a: &Access,wire: &str,expected: &McpReadGrant) -> Result<(),Error> {
+        let current=self.repo(a,wire,&expected.repo.owner,&expected.repo.name)?;
+        if &current!=expected{return Err(Error::Denied);}
+        Ok(())
+    }
+}

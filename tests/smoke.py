@@ -537,9 +537,9 @@ def revoke(owner, member):
 
 
 def mcp(owner, member):
-    settings = PRIVATE + "/mcp"
-    member.request(settings, status=403)
-    token = readonly_value(owner.request(settings, {"action": "issue", "grant": "0"}))
+    settings = "/mcp-token"
+    token = readonly_value(owner.request(settings, {"operation": "issue", "generation": "0"}))
+    member_token = readonly_value(member.request(settings, {"operation": "issue", "generation": "0"}))
 
     def rpc(method, params=None, *, credential=token, expected=200, origin=None):
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
@@ -569,13 +569,18 @@ def mcp(owner, member):
     hello = rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                "clientInfo": {"name": "smoke", "version": "1"}})
     check(hello["protocolVersion"] == "2025-11-25", "Wrong MCP version")
-    check(len(rpc("tools/list")["tools"]) == 6, "MCP tool inventory differs")
-    result = rpc("tools/call", {"name": "repository", "arguments": {"repo": "alice/shared"}})
-    check(result["content"][0]["text"].startswith("alice/Demo.v1\n"), "Grant scope changed")
-    result = rpc("tools/call", {"name": "tree", "arguments": {"path": "docs", "branch": "main"}})
+    check(len(rpc("tools/list")["tools"]) == 7, "MCP tool inventory differs")
+    args = {"owner": "alice", "repo": "Demo.v1", "path": "docs", "branch": "main"}
+    listing = rpc("tools/call", {"name": "repositories", "arguments": {}})
+    check(any(r["name"] == "Demo.v1" for r in json.loads(listing["content"][0]["text"])["repositories"]),
+          "MCP repository listing missing visible repository")
+    result = rpc("tools/call", {"name": "tree", "arguments": args})
     check("a+b & 1.txt" in result["content"][0]["text"], "MCP tree read failed")
-    grant = Controls(owner.request(settings)).value("grant")
-    owner.request(settings, {"action": "revoke", "grant": grant})
+    denied = rpc("tools/call", {"name": "tree", "arguments": args}, credential=member_token)
+    check(denied.get("isError"), "MCP retained access after membership removal")
+    current = Controls(owner.request(settings))
+    grant = next(c["value"] for c in current.controls if c.get("name") == "generation")
+    owner.request(settings, {"operation": "revoke", "generation": grant}, redirect=settings)
     rpc("tools/list", expected=401)
 
 
@@ -596,8 +601,8 @@ def main():
             discussion(owner, member)
             review(owner, member, root)
             actions(owner, member, root)
-            mcp(owner, member)
             revoke(owner, member)
+            mcp(owner, member)
     print("RattleForge web smoke checks passed")
 
 
