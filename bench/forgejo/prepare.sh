@@ -14,12 +14,16 @@ mkdir "$RUNNER_TEMP/forge-input" bench-output
 cd "$RUNNER_TEMP/forge-input"
 f=17.0.5
 asset="rattleforge-${RATTLE_RELEASE}-linux-amd64.tar.gz"
-stage=rattleforge_release
-get() { curl --connect-timeout 15 --max-time 150 --max-filesize 536870912 --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 -o "$1" "$2"; }
+stage=rattleforge_release_metadata
+# A just-published tag or asset can briefly return an HTTP error. Only retry
+# acquisition. Digest, revision and signature checks still fail immediately.
+get() { curl --connect-timeout 15 --max-time 150 --max-filesize 536870912 --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --retry-all-errors --retry-delay 5 --retry-max-time 170 -o "$1" "$2"; }
 get release.json "https://api.github.com/repos/hvckfy/RattleForge/releases/tags/$RATTLE_RELEASE"
 digest=$(jq -er --arg f "$asset" --arg tag "$RATTLE_RELEASE" 'select(.draft == false and .tag_name == $tag) | [.assets[] | select(.name==$f) | .digest] | select(length==1) | .[0] | select(type=="string")' release.json)
 [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
+stage=rattleforge_release_archive
 get "$asset" "https://github.com/hvckfy/RattleForge/releases/download/$RATTLE_RELEASE/$asset"
+stage=rattleforge_release_digest
 printf '%s  %s\n' "${digest#sha256:}" "$asset" | sha256sum -c -
 # Select exact regular members, never extract arbitrary paths or links.
 python3 - "$asset" <<'PY'
