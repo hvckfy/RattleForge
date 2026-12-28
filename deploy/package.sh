@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Package the binaries exercised by the smoke tests, on the same Linux runner.
+set -euo pipefail
+: "${VERSION:?}" "${GITHUB_SHA:?}" "${GITHUB_REPOSITORY:?}" "${GITHUB_REPOSITORY_OWNER:?}"
+test "$(uname -sm)" = "Linux x86_64"
+stage=$(mktemp -d)
+mkdir dist
+server=rattleforge-${VERSION}-linux-amd64
+worker=rattleforge-runner-${VERSION}-linux-amd64
+mkdir -p "$stage/$server/bin" "$stage/$worker/runner" "$stage/$server/deploy" "$stage/$worker/deploy"
+install -m755 bin/rattleforge bin/rattleforge_ssh "$stage/$server/bin/"
+install -m755 runner/{rattleforge_runner,linux_executor}.py "$stage/$worker/runner/"
+cp runner/{LINUX,README}.md "$stage/$worker/runner/"
+cp -r deploy/server "$stage/$server/deploy"
+cp -r deploy/runner "$stage/$worker/deploy"
+cp README.md "$stage/$server/"
+cp forge_ssh/README.md "$stage/$server/SSH.md"
+for service in "$server" "$worker"; do
+  printf '%s\n' "$GITHUB_SHA" > "$stage/$service/REVISION"
+  tar --owner=0 --group=0 --numeric-owner -C "$stage" -czf "dist/$service.tar.gz" "$service"
+  tar -tzf "dist/$service.tar.gz"
+done
+(cd dist && sha256sum rattleforge-*.tar.gz > SHA256SUMS)
+registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+images=()
+for component in server runner; do
+  image=rattleforge
+  if [[ $component == runner ]]; then image=rattleforge-runner; fi
+  ref="$registry/$image:$VERSION"
+  docker build --pull --platform=linux/amd64 --file "deploy/$component/Dockerfile" \
+    --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+    --label "org.opencontainers.image.version=$VERSION" \
+    --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$ref" .
+  docker run --rm --network none --entrypoint /bin/sh "$ref" -ec 'test "$(id -u)" != 0 && git --version'
+  if [[ $component == runner ]]; then
+    docker run --rm --network none "$ref" --help
+  else
+    docker run --rm --network none --entrypoint /bin/sh "$ref" -ec '
+      for binary in rattleforge rattleforge_ssh; do
+        file=$(command -v "$binary")
+        test -x "$file"
+        if ldd "$file" 2>&1 | grep -q "not found"; then exit 1; fi
+      done'
+  fi
+  images+=("$ref")
+done
+docker save "${images[@]}" | gzip -1 > dist/images.tar.gz
+(cd dist && sha256sum images.tar.gz > images.sha256)

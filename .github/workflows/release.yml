@@ -1,0 +1,128 @@
+name: Build and release RattleForge
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Build both service archives and container images
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted && !github.event.forced)
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate source and tag
+        id: check
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version="test-${GITHUB_SHA:0:12}"
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            [[ $GITHUB_REF_NAME =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$ ]]
+            test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
+            git merge-base --is-ancestor HEAD origin/main
+            version="$GITHUB_REF_NAME"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Install pinned Rattle compiler and sources
+        uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Compile server and SSH helper
+        run: |
+          set -euo pipefail
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --keep_going \
+            --sandbox_default_allow_network=false //:rattleforge //forge_ssh:rattleforge_ssh
+          mkdir -p bin
+          install -m755 bazel-bin/rattleforge bazel-bin/forge_ssh/rattleforge_ssh bin/
+      - name: Exercise browser, Git, TLS, SSH and runner
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s runner
+          python3 tests/smoke.py bin/rattleforge
+          python3 tests/https.py bin/rattleforge
+          python3 forge_ssh/tests/transport.py bin/rattleforge bin/rattleforge_ssh
+      - name: Package Linux services and container images
+        if: github.event_name == 'push' || inputs.package
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: bash deploy/package.sh
+      - id: upload
+        if: github.event_name == 'push' || inputs.package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rattleforge-${{ steps.check.outputs.version }}-${{ github.run_attempt }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+      - name: Check archives and load the tested images
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS
+          sha256sum --check images.sha256
+          docker load -i images.tar.gz
+          for image in rattleforge rattleforge-runner; do
+            ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$image:$VERSION"
+            test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$ref")" = "$GITHUB_SHA"
+          done
+      - name: Publish to GHCR and GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$VERSION" --jq .sha)" = "$GITHUB_SHA"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          printf 'Linux x86-64 · commit `%s`\n\n' "$GITHUB_SHA" > notes.md
+          for image in rattleforge rattleforge-runner; do
+            ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$image:$VERSION"
+            docker push "$ref"
+            printf -- '- `%s`\n' "$ref" >> notes.md
+            docker image inspect --format '{{index .RepoDigests 0}}' "$ref" >> image-digests.txt
+          done
+          options=()
+          if [[ "$VERSION" == *-* ]]; then
+            options+=(--prerelease --latest=false)
+            printf '\nPilot build. Use a disposable directory and review the service instructions before running projects.\n' >> notes.md
+          fi
+          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "RattleForge $VERSION" "${options[@]}" --notes-file notes.md \
+            rattleforge-*.tar.gz SHA256SUMS image-digests.txt
