@@ -1,6 +1,6 @@
-# Local forge comparison (manual)
+# Local forge comparison
 
-Select **Actions → Compare local Git forges → Run workflow**, select **main**, and enter a published RattleForge Linux server tag. There is deliberately no push, PR, tag or schedule trigger and no release/deploy path. This screen compares a usable slice of two products, not their complete feature sets. No live instance, real repositories, GitHub token, private build, external identity, runner registration or remote load target is needed.
+See the [published measurements](../../docs/forgejo-comparison.md). Tag releases call this workflow after publication. To repeat a comparison, select **Actions → Compare local Git forges → Run workflow**, select **main**, and enter a published RattleForge Linux server tag. The read-only workflow token is scoped to the release metadata and commit lookup step. The timed workload uses disposable installations and needs no live instance or personal credentials.
 
 ## Subjects and scope
 

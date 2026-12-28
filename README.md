@@ -16,6 +16,9 @@ idle listeners wait for connections or a signal. Active TLS sessions still
 occupy their worker until completion or timeout. All Fang modules use the
 same revision pinned in [MODULE.bazel](MODULE.bazel).
 
+See the [measured comparison with Forgejo](docs/forgejo-comparison.md) for
+throughput, CPU, tail latency, memory, Git transfers and the test conditions.
+
 ## What is connected
 
 - A local bootstrap command creates the first administrator. Later accounts
@@ -28,7 +31,9 @@ same revision pinned in [MODULE.bazel](MODULE.bazel).
 - The logo opens the repository directory. Select an owner in a repository
   breadcrumb to open their profile; your name at the top right opens yours.
   The branch menu, file breadcrumbs and Files/History buttons support keyboard
-  navigation. Files, commits and the root README are rendered from Git objects.
+  navigation. Writers can delete a branch from the picker after confirming
+  its name. The default, protected and last remaining branches are excluded.
+  Files, commits and the root README are rendered from Git objects.
   Writers can create, edit, move and delete regular UTF-8 files (up to 32 KiB).
   They can commit directly or create a branch and open a PR. A changed branch tip cannot silently overwrite a push.
   See [Git limits](forge_git/README.md).
@@ -36,8 +41,8 @@ same revision pinned in [MODULE.bazel](MODULE.bazel).
   Raw, Copy, History and Blame. Repository navigation includes tags, releases
   with a small attachment, and owner-managed branch protection.
 - **Notifications** shows mentions and replies to your issues and PRs.
-- On your profile, choose English or Russian and light, dark or system appearance.
-  Your private calendar counts new commits sent via your SSH keys by UTC
+- In **Settings → Language and theme**, choose English or Russian and light, dark or system appearance.
+  Your private profile calendar counts new commits sent via your SSH keys by UTC
   push date across currently accessible repositories. A commit counts once
   per project. This measures delivery, not authorship. Older pushes without
   attribution and HTTPS pushes are excluded. Upgrade both server and SSH helper.
@@ -47,11 +52,11 @@ same revision pinned in [MODULE.bazel](MODULE.bazel).
   name. Project metadata is deleted; the numbered Git directory is retained on
   the server rather than recursively erased. Back up the database **and** Git
   storage before destructive changes. There is no restore button.
-- Under **Change password**, confirm the current password and the new one.
+- Under **Settings → Password**, confirm the current password and the new one.
   All browser sessions are revoked, including the current one. Git credentials
   (HTTPS tokens and SSH keys) are managed separately.
-- **Доступ к Git** issues one revocable HTTPS token per user and manages
-  Ed25519 public keys. [OpenSSH](forge_ssh/README.md) runs separately.
+- **Settings → HTTPS token** issues one revocable Git token per user.
+  **Settings → SSH keys** manages Ed25519 public keys. [OpenSSH](forge_ssh/README.md) runs separately.
   The SSH clone URL assumes the web hostname, user `git` and port 22.
 - **Issues** and **Board** share one discussion and status per issue. Writers
   can edit titles/descriptions and move cards. A repository owner can delete
@@ -164,7 +169,7 @@ in a browser. They are separate from the live server and its data.
 
 Set `RF_MCP_KEY` to an independent 32-byte random key encoded as 64 hex
 characters and restart RattleForge. Use HTTPS at the public endpoint. The
-account's **MCP token** page issues a 24-hour Bearer token for repositories
+account's **Settings → MCP token** page issues a 24-hour Bearer token for repositories
 currently visible to that account. Reissuing the token revokes the previous one. The owner can also
 revoke it from the same tab.
 
