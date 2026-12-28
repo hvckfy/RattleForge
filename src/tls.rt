@@ -1,0 +1,59 @@
+//! Optional direct listener for installations without a reverse proxy.
+use crate::{invalid, setting};
+use fang::{Router, ServerConfig};
+use fang_https_openssl::{HttpsServer, MAX_CERTIFICATE_BYTES, MAX_KEY_BYTES, Outcome};
+use std::fs::File;
+use std::io::{self, Read};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+struct Key(Vec<u8>);
+
+impl Drop for Key {
+    fn drop(&mut self) { fang_tls_openssl::cleanse(&mut self.0); }
+}
+
+fn listen(config: ServerConfig) -> io::Result<HttpsServer> {
+    let address = setting("RF_TLS_LISTEN")?.parse::<SocketAddr>().map_err(|_| invalid("RF_TLS_LISTEN"))?;
+    if address.port() == 0 { return Err(invalid("Expected a fixed TLS port")); }
+    let mut chain = Vec::new();
+    File::open(setting("RF_TLS_CERT")?.as_str())?.take((MAX_CERTIFICATE_BYTES + 1) as u64)
+        .read_to_end(&mut chain)?;
+    if chain.len() > MAX_CERTIFICATE_BYTES { return Err(invalid("RF_TLS_CERT")); }
+    let mut key = Key(Vec::with_capacity(MAX_KEY_BYTES + 1));
+    File::open(setting("RF_TLS_KEY")?.as_str())?.take((MAX_KEY_BYTES + 1) as u64)
+        .read_to_end(&mut key.0)?;
+    if key.0.len() > MAX_KEY_BYTES { return Err(invalid("RF_TLS_KEY")); }
+    HttpsServer::bind_with_keep_alive(address, config, 4, Duration::from_secs(5), 16, &chain, &key.0)
+}
+
+fn worker(server: &HttpsServer, router: &Router, stop: &AtomicBool) -> io::Result<()> {
+    while !stop.load(Ordering::Acquire) {
+        match server.serve_one_with_stop(router, stop) {
+            Ok(Outcome::Cancelled) => break,
+            Ok(_) => (),
+            Err(e) => {
+                stop.store(true, Ordering::Release);
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn serve(config: ServerConfig, router: Router) -> io::Result<()> {
+    let server = listen(config)?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let a = scope.spawn(|| worker(&server, &router, &stop));
+        let b = scope.spawn(|| worker(&server, &router, &stop));
+        let c = scope.spawn(|| worker(&server, &router, &stop));
+        let d = scope.spawn(|| worker(&server, &router, &stop));
+        a.join().unwrap()?;
+        b.join().unwrap()?;
+        c.join().unwrap()?;
+        d.join().unwrap()
+    })
+}

@@ -12,6 +12,8 @@ rattle_binary(
         "//forge_pull:forge_pull",
         "//forge_work:forge_work",
         "@fang//:fang",
+        "@fang_https_openssl//:fang_https_openssl",
+        "@fang_tls_openssl//:fang_tls_openssl",
         "@fang_sqlite//:fang_sqlite",
         "@rattle//library/std",
     ],

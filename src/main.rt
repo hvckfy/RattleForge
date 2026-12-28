@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-// HTTP/1 on loopback. Only the trusted TLS proxy should reach this listener.
+// The reverse-proxy and direct HTTPS modes share application routes and limits.
+mod tls;
 mod web;
 mod actions;
 mod activity;
@@ -64,8 +65,8 @@ fn main() -> io::Result<()> {
         return access.bootstrap(&args[2], &password)
             .map_err(|_| invalid("Could not create first administrator"));
     }
-    if args.len() != 2 || args[1] != "serve" {
-        return Err(invalid("Usage: rattleforge bootstrap USER | serve"));
+    if args.len() != 2 || (args[1] != "serve" && args[1] != "serve-tls") {
+        return Err(invalid("Usage: rattleforge bootstrap USER | serve | serve-tls"));
     }
     let mut work = forge_work::open(&db).map_err(|_| invalid("Cannot open database"))?;
     forge_work::install(&mut work).map_err(|_| invalid("Could not initialize issues"))?;
@@ -83,18 +84,20 @@ fn main() -> io::Result<()> {
     });
 
     let mut app = App::new();
-    app.configure(ServerConfig {
+    let config = ServerConfig {
         response_body_limit: forge_git_http::MAX_RESPONSE_BYTES,
         read_timeout: Duration::from_secs(60),
         write_timeout: Duration::from_secs(60),
         ..ServerConfig::default()
-    });
+    };
     app.enable_nosniff();
     // Keep Origin on browser form POSTs without sending paths or invitation queries.
     app.enable_referrer_policy(ReferrerPolicy::StrictOrigin);
     forge_git_http::mount(&mut app, state.access.clone(), &state.root)?;
     actions::mount(&mut app, state.clone())?;
     web::mount(&mut app, state)?;
+    if args[1] == "serve-tls" { return tls::serve(config, app.into_router()?); }
+    app.configure(config);
     app.run_concurrent_on("127.0.0.1:8080", &AtomicBool::new(false),
         ConcurrentConfig { workers: 4, queue_capacity: 32, drain_timeout: Duration::from_secs(30) })
 }

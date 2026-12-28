@@ -42,16 +42,24 @@ point it at existing Forgejo storage.
 
 ## First Linux validation
 
-Target x86-64 Linux, glibc 2.34 or later, Git, Bazel 9.3.1 and the Rattle
+Target x86-64 Linux, glibc 2.34 or later, Git 2.31+, Bazel 9.3.1 and the Rattle
 toolchain. The root module pins Fang, the process fork and Rattle. Keep
 Fang's isolated OpenSSL provider for the password implementation. Its build
-also needs GCC, make, Perl and GnuPG.
+also needs GCC, make, Perl and GnuPG. Use Python 3.9+ for the integration
+fixtures and the OpenSSL command-line tools for the temporary HTTPS certificate.
+The browser fixture expects a free loopback port 8080.
 
 ```sh
 bazel build //:rattleforge //forge_ssh:rattleforge_ssh
 bazel test //forge_access:access_test //forge_work:work_test //forge_git_http:http_test //forge_ssh:ssh_test
 bazel test //forge_pull:pull_test //forge_actions:actions_test
 python3 tests/smoke.py bazel-bin/rattleforge
+python3 tests/https.py bazel-bin/rattleforge
+python3 forge_ssh/tests/transport.py bazel-bin/rattleforge bazel-bin/forge_ssh/rattleforge_ssh
+python3 -m unittest discover -s runner
+bazel build //forge_git:git_probe //forge_git_http:http_probe
+python3 forge_git/tests/test_git.py bazel-bin/forge_git/git_probe
+python3 forge_git_http/tests/test_http.py bazel-bin/forge_git_http/http_probe
 ```
 
 As a dedicated service user, choose a private database and Git storage
@@ -72,11 +80,18 @@ unset RF_BOOTSTRAP_PASSWORD
 bazel-bin/rattleforge serve
 ```
 
-The service binds to `127.0.0.1:8080`. Use a TLS reverse proxy that
+The `serve` command binds to `127.0.0.1:8080`. Use a TLS reverse proxy that
 preserves the browser Origin and the Git Authorization and Git-Protocol
 headers. Set RF_ORIGIN to the exact browser origin with no trailing slash.
 The login cookie is Secure and HttpOnly. Browser form submissions check
 Origin, including login. Keep invitation URLs out of access logs.
+
+For direct HTTPS use `serve-tls` with `RF_TLS_LISTEN` set to a numeric
+address and port, `RF_TLS_CERT` set to a leaf-first PEM chain file and
+`RF_TLS_KEY` set to a protected, unencrypted PKCS#8 PEM key file. Set
+`RF_ORIGIN` to the corresponding HTTPS origin. This mode opens only the
+TLS listener. Four workers serve HTTP/1, up to 16 exchanges per connection.
+Restart the service after replacing the certificate.
 
 The initial Smart HTTP adapter buffers up to 8 MiB per request and per
 response. Use SSH for larger transfers. A new repository defaults to `main`.
