@@ -1,0 +1,76 @@
+#![dialect(Rust)]
+use crate::{Actions,Error,first,text};
+use fang_sqlite::{Connection,Value};
+
+pub fn install(db:&mut Connection)->Result<(),Error>{
+    let mut tx=db.transaction()?;
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS rf_ci(repo INTEGER PRIMARY KEY REFERENCES rf_repos(id) ON DELETE CASCADE,
+         owner INTEGER NOT NULL, config TEXT NOT NULL, revision INTEGER NOT NULL, required TEXT NOT NULL DEFAULT '', snapshot TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS rf_ci_requests(id INTEGER PRIMARY KEY,repo INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
+         owner INTEGER NOT NULL,op TEXT NOT NULL,arg TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS rf_ci_pipes(id INTEGER PRIMARY KEY AUTOINCREMENT,repo INTEGER NOT NULL REFERENCES rf_ci(repo) ON DELETE CASCADE,
+         revision INTEGER NOT NULL,event TEXT NOT NULL,ref TEXT NOT NULL,oid TEXT NOT NULL,pr INTEGER NOT NULL,plan TEXT NOT NULL,status TEXT NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS rf_ci_idx ON rf_ci_pipes(repo,id)",
+        "CREATE TABLE IF NOT EXISTS rf_ci_jobs(pipe INTEGER NOT NULL REFERENCES rf_ci_pipes(id) ON DELETE CASCADE,
+         name TEXT NOT NULL,run INTEGER UNIQUE REFERENCES rf_runs(id) ON DELETE CASCADE,spec TEXT NOT NULL,status TEXT NOT NULL,PRIMARY KEY(pipe,name))",
+        "CREATE TABLE IF NOT EXISTS rf_ci_keys(repo INTEGER REFERENCES rf_repos(id) ON DELETE CASCADE,
+         owner INTEGER NOT NULL,event TEXT NOT NULL,digest BLOB NOT NULL UNIQUE,PRIMARY KEY(repo,event))",
+        "CREATE TRIGGER IF NOT EXISTS rf_ci_transfer AFTER UPDATE OF owner_id,ready ON rf_repos BEGIN
+         DELETE FROM rf_ci_keys WHERE repo=OLD.id; DELETE FROM rf_ci WHERE repo=OLD.id; DELETE FROM rf_ci_requests WHERE repo=OLD.id; END"
+    ]{tx.execute(sql,&[])?;}
+    tx.commit()?;
+    Ok(())
+}
+
+impl Actions {
+    pub fn pipeline(&self,user:i64,repo:i64,request:Option<(&str,&str)>)->Result<(String,String,Vec<(i64,String)>),Error>{
+        self.transaction(|tx|{
+            let args=[Value::Integer(repo),Value::Integer(user)];
+            let rows=tx.query("SELECT 1 FROM rf_repos WHERE id=? AND owner_id=? AND ready=1",&args)?;
+            first(&rows,Error::Denied)?;
+            if let Some((op,arg))=request{
+                if !matches!(op,"apply"|"simulate"|"manual"|"approve"|"retry"|"cancel"|"import"|"disable") || arg.len()>16384 {return Err(Error::Invalid);}
+                tx.execute("INSERT INTO rf_ci_requests(repo,owner,op,arg) VALUES(?,?,?,?)",
+                    &[Value::Integer(repo),Value::Integer(user),text(op),text(arg)])?;
+            }
+            let rows=tx.query("SELECT config,message FROM rf_ci WHERE repo=?",&args[..1])?;
+            let (cfg,msg)=match rows.first().map(|r|r.as_slice()){
+                Some([Value::Text(a),Value::Text(b)])=>(a.clone(),b.clone()),
+                _=>(String::new(),String::new())
+            };
+            let rows=tx.query("SELECT p.id,p.event||' · '||p.ref||' · '||substr(p.oid,1,8)||' · '||p.status||' · '||
+              coalesce((SELECT group_concat(j.name||' '||coalesce(q.status,j.status),' / ') FROM rf_ci_jobs j LEFT JOIN rf_run_state q ON j.run=q.id WHERE j.pipe=p.id),'')
+              FROM rf_ci_pipes p WHERE p.repo=? ORDER BY p.id DESC LIMIT 20",&args[..1])?;
+            let mut list=Vec::new();
+            for row in rows {if let [Value::Integer(id),Value::Text(label)]=row.as_slice(){list.push((*id,label.clone()));}}
+            Ok((cfg,msg,list))
+        })
+    }
+}
+
+impl Actions {
+    pub fn trigger_key(&self,user:i64,repo:i64,event:&str,revoke:bool)->Result<String,Error>{
+        if repo<=0 || !matches!(event,"api"|"webhook"){return Err(Error::Invalid);}
+        self.transaction(|tx|{
+            crate::owner(tx,user,repo)?;
+            tx.execute("DELETE FROM rf_ci_keys WHERE repo=? AND event=?",&[Value::Integer(repo),text(event)])?;
+            if revoke{return Ok(String::new());}
+            let (wire,digest)=self.issue()?;
+            tx.execute("INSERT INTO rf_ci_keys VALUES(?,?,?,?)",&[Value::Integer(repo),Value::Integer(user),text(event),digest])?;
+            Ok(wire)
+        })
+    }
+
+    pub fn trigger(&self,token:&str,event:&str,arg:&str)->Result<(),Error>{
+        if arg.len()>2048 || !matches!(event,"api"|"webhook"){return Err(Error::Invalid);}
+        let digest=self.digest(token)?;
+        self.transaction(|tx|{
+            tx.execute("INSERT INTO rf_ci_requests(repo,owner,op,arg)
+                SELECT k.repo,k.owner,k.event,? FROM rf_ci_keys k JOIN rf_ci c ON c.repo=k.repo AND c.owner=k.owner
+                WHERE k.digest=? AND k.event=? AND c.config<>'' AND
+                (SELECT count(*) FROM rf_ci_requests r WHERE r.repo=k.repo)<32",&[text(arg),digest,text(event)])?;
+            crate::changed(tx,Error::Denied)
+        })
+    }
+}

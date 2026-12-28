@@ -52,3 +52,15 @@ class ExecutorTests(unittest.TestCase):
         self.assertNotIn("private-test-value", str(command))
         self.assertEqual(run.call_args.kwargs["env"][b"RF_INPUT_KEY"], b"private-test-value")
         self.assertTrue(run.call_args.kwargs["check"])
+
+    def test_pipeline_assignment(self):
+        spec=dict(historical=False, tag=True, run="sh ci/test.sh", timeout=30, cpu=12,
+                  memory=128, inputs={"REGION":"eu"})
+        def task():
+            return worker.assignment(io.BytesIO(json.dumps(dict(self.job,pipeline=json.dumps(spec))).encode()))
+        self.assertEqual(task()["pipeline"],spec)
+        with self.assertRaises(worker.Rejected):
+            worker.authorize(self.config,task(),{b"RF_INPUT_REGION":b"lab"})
+        spec["memory"]=513
+        with self.assertRaises(worker.Rejected):
+            task()

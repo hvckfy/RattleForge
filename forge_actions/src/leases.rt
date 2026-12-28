@@ -24,6 +24,10 @@ impl Actions {
     }
 
     pub fn claim_with_secrets(&self, token: &str, allow: bool) -> Result<Option<Job>, Error> {
+        self.claim_pipeline(token,allow,false)
+    }
+
+    pub fn claim_pipeline(&self,token:&str,allow:bool,plans:bool)->Result<Option<Job>,Error>{
         let tag = self.digest(token)?;
         self.transaction(|tx| {
             let rows = tx.query("SELECT r.id,r.paused,r.slots,
@@ -42,7 +46,8 @@ impl Actions {
                 JOIN rf_repos p ON p.id=q.repo_id JOIN rf_users u ON u.id=p.owner_id
                 WHERE r.id=? AND q.state IN ('queued','running') AND q.status='queued'
                 AND (q.target IS NULL OR (q.target=r.id AND ?=1 AND q.author_id=p.owner_id))
-                ORDER BY q.id LIMIT 1", &[Value::Integer(runner),Value::Integer(if allow { 1 } else { 0 })])?;
+                AND (?=1 OR NOT EXISTS(SELECT 1 FROM rf_ci_jobs j WHERE j.run=q.id))
+                ORDER BY q.id LIMIT 1", &[Value::Integer(runner),Value::Integer(if allow { 1 } else { 0 }),Value::Integer(if plans {1}else{0})])?;
             if candidates.is_empty() { return Ok(None); }
             let (mut job, repo, protected) = match first(&candidates, Error::Database)? {
                 [Value::Integer(id), Value::Integer(old), Value::Text(branch), Value::Text(oid),
@@ -50,7 +55,7 @@ impl Actions {
                  Value::Integer(secret)] => (Job {
                     id: *id, attempt: old.checked_add(1).ok_or(Error::Conflict)?,
                     owner: owner.clone(), name: project.clone(), label: label.clone(),
-                    branch: branch.clone(), oid: oid.clone(), env: Vec::new(), secret: None,
+                    branch: branch.clone(), oid: oid.clone(), spec:String::new(), env: Vec::new(), secret: None,
                 }, *repo, *secret != 0),
                 _ => return Err(Error::Database),
             };
@@ -61,6 +66,8 @@ impl Actions {
             changed(tx, Error::Conflict)?;
             tx.execute("INSERT INTO rf_run_attempts(run_id,attempt,runner_id) VALUES(?,?,?)",
                 &[Value::Integer(job.id), Value::Integer(job.attempt), Value::Integer(runner)])?;
+            let specs=tx.query("SELECT spec FROM rf_ci_jobs WHERE run=?",&[Value::Integer(job.id)])?;
+            if let Some([Value::Text(spec)])=specs.first().map(|r|r.as_slice()){job.spec=spec.clone();}
             self.attach(tx, &mut job, repo, protected)?;
             Ok(Some(job))
         })

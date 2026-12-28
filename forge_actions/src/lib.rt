@@ -6,6 +6,7 @@ mod enrollment;
 mod ffi;
 mod inputs;
 mod leases;
+mod pipelines;
 mod vault;
 pub use inputs::{Input, Target};
 mod runners;
@@ -70,6 +71,7 @@ pub struct Job {
     pub branch: String,
     pub oid: String,
     pub label: String,
+    pub spec: String,
     pub env: Vec<(String, String)>,
     pub secret: Option<(String, Vec<u8>)>,
 }
@@ -141,6 +143,7 @@ impl Actions {
         let vault = vault::Key::parse(secrets_key)?;
         let key = TokenKey::import(key).map_err(|_| Error::Invalid)?;
         schema::install(&mut db)?;
+        pipelines::install(&mut db)?;
         Ok(Self { db: Mutex::new(db), key, vault })
     }
 

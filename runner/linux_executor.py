@@ -67,7 +67,17 @@ def valid_branch(name):
 
 def assignment(stream):
     job = document(stream, 4096)
-    require(set(job) == JOB_FIELDS)
+    require(set(job) in (JOB_FIELDS, JOB_FIELDS | {"pipeline"}))
+    if "pipeline" in job:
+        spec = json.loads(job["pipeline"], object_pairs_hook=unique)
+        require(type(spec) is dict and set(spec) == {"run", "historical", "tag", "cpu", "memory", "timeout", "inputs"})
+        require(type(spec["historical"]) is bool and type(spec["tag"]) is bool and type(spec["run"]) is str and 0 < len(spec["run"]) <= 512)
+        for key, cap in (("cpu", 180), ("memory", 512), ("timeout", 300)):
+            require(type(spec[key]) is int and 1 <= spec[key] <= cap)
+        require(type(spec["inputs"]) is dict and len(spec["inputs"]) <= 8)
+        for key, value in spec["inputs"].items():
+            require(INPUT.fullmatch(key) and type(value) is str and len(value) <= 128 and chr(0) not in value)
+        job["pipeline"] = spec
     for key in ("id", "attempt"):
         require(type(job[key]) is int and 1 <= job[key] < 2**63)
     for key in JOB_FIELDS - {"id", "attempt"}:
@@ -112,11 +122,12 @@ def authorize(config, job, environ):
     names, branches = rule["inputs"], rule["input_branches"]
     require(type(names) is list and all(type(n) is str and INPUT.fullmatch(n) for n in names))
     require(type(branches) is list and all(valid_branch(branch) for branch in branches))
+    allowed_ref = ("refs/tags/" if job.get("pipeline",{}).get("tag") else "") + job["branch"]
     inputs = {}
     for name, value in environ.items():
         if not name.startswith(b"RF_INPUT_"):
             continue
-        require(name[9:].decode("ascii") in names and job["branch"] in branches)
+        require(name[9:].decode("ascii") in names and allowed_ref in branches)
         require(1 <= len(value) <= 1024 and all(b >= 32 and b != 127 for b in value))
         value.decode("utf-8")
         inputs[name] = value
@@ -161,7 +172,7 @@ def git(directory, *args, data=b"", auth=None, limit=1024):
         return result
 
 
-def tree_entries(tree, width):
+def tree_entries(tree, width, legacy=True):
     # Refuse symlinks, submodules and ambiguous paths. Use a fresh directory
     # and exclusive writes. Blob names never become Git options or commands.
     require(len(tree) <= MAX_TREE and tree.endswith(b"\0") and tree.count(b"\0") <= MAX_FILES)
@@ -178,7 +189,7 @@ def tree_entries(tree, width):
         require(name not in seen)
         seen.add(name)
         entries.append((name, oid, mode == b"100755"))
-    require(WORKFLOW in seen)
+    require(not legacy or WORKFLOW in seen)
     return entries
 
 
@@ -207,19 +218,33 @@ def snapshot(directory, src, job, url, header):
     # An empty repository and a single shallow v0 want keep Git's request
     # small. The forge accepts identity encoding only. Never fetch more refs.
     target = "refs/rattleforge/snapshot"
-    git(directory, "fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules",
-        "--no-auto-maintenance", "--no-write-fetch-head", url, "refs/heads/" + job["branch"] + ":" + target,
+    historical = job.get("pipeline", {}).get("historical", False)
+    depth = [] if historical else ["--depth=1"]
+    git(directory, "fetch", "--quiet", *depth, "--no-tags", "--no-recurse-submodules",
+        "--no-auto-maintenance", "--no-write-fetch-head", url, ("refs/tags/" if job.get("pipeline", {}).get("tag") else "refs/heads/") + job["branch"] + ":" + target,
         auth=header)
     actual = git(directory, "rev-parse", "--verify", target + "^{commit}")
-    require(actual == oid + b"\n")
+    if historical:
+        git(directory, "merge-base", "--is-ancestor", job["oid"], target)
+    else:
+        require(actual == oid + b"\n")
     tree = git(directory, "ls-tree", "-rz", "--full-tree", job["oid"], limit=MAX_TREE)
-    entries = tree_entries(tree, len(oid))
+    entries = tree_entries(tree, len(oid), "pipeline" not in job)
     ids = b"".join(blob + b"\n" for _, blob, _ in entries)
     blobs = git(directory, "cat-file", "--batch", data=ids, limit=MAX_SOURCE + MAX_FILES * 129)
     materialize(src, entries, io.BytesIO(blobs))
 
 
-def sandbox(src, inputs):
+def sandbox(src, inputs, spec=None):
+    spec = spec or {}
+    for kind, maximum in ((resource.RLIMIT_AS, spec.get("memory", 512) * MIB),
+                          (resource.RLIMIT_CPU, spec.get("cpu", 180))):
+        if spec:
+            soft, hard = resource.getrlimit(kind)
+            cap = min([maximum] + [v for v in (soft, hard) if v != resource.RLIM_INFINITY])
+            resource.setrlimit(kind, (cap, cap))
+    for key, value in spec.get("inputs", {}).items():
+        inputs[b"RF_PARAM_" + key.encode("ascii")] = value.encode("utf-8")
     # No host root, procfs, Git data or credentials are bound into the job.
     # Only the trusted tool tree, read-only snapshot and fresh scratch mounts
     # are visible. Keep secrets in the child environment, outside argv.
@@ -231,10 +256,10 @@ def sandbox(src, inputs):
         "--ro-bind", str(ROOTFS), "/", "--ro-bind", str(src), "/src",
         "--dev", "/dev", "--size", str(32 * MIB), "--tmpfs", "/tmp",
         "--size", str(96 * MIB), "--tmpfs", "/work", "--chdir", "/work",
-        "--", "/bin/sh", "-ec", "cp -R /src/. /work/ && exec /bin/sh .rattleforge/workflow.sh",
+        "--", "/bin/sh", "-ec", 'cp -R /src/. /work/ && exec /bin/sh -ec "$1"' , "pipeline", spec.get("run", "exec /bin/sh .rattleforge/workflow.sh"),
     ]
     subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                   close_fds=True, check=True, timeout=300)
+                   close_fds=True, check=True, timeout=spec.get("timeout", 300))
 
 
 def main():
@@ -253,7 +278,7 @@ def main():
         source.mkdir(mode=0o700)
         store.mkdir(mode=0o700)
         snapshot(store, source, job, url, header)
-        sandbox(source, inputs)
+        sandbox(source, inputs, job.get("pipeline"))
 
 
 if __name__ == "__main__":

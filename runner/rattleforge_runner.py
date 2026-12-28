@@ -81,7 +81,7 @@ def document(raw):
 
 
 def validate_job(job):
-    if type(job) is not dict or set(job) != FIELDS:
+    if type(job) is not dict or set(job) not in (FIELDS, FIELDS | {"pipeline"}) or ("pipeline" in job and type(job["pipeline"]) is not str):
         raise Failure("Invalid job fields")
     for field in ("id", "attempt"):
         if type(job[field]) is not int or not 1 <= job[field] <= 2**63 - 1:
@@ -341,6 +341,8 @@ def execute(path, job, lease, timeout):
     if lease.protected != bool(job["secrets"]):
         raise Failure("Inconsistent job protection")
     metadata = {field: job[field] for field in METADATA}
+    if "pipeline" in job:
+        metadata["pipeline"] = job["pipeline"]
     payload = (json.dumps(metadata, ensure_ascii=False) + "\n").encode("utf-8")
     if len(payload) > 4096:
         raise JobFailure("Job description too large")
@@ -400,9 +402,12 @@ def execute(path, job, lease, timeout):
         proc.wait()
 
 
-def once(client, path, timeout, *, allow_secrets=False):
+def once(client, path, timeout, *, allow_secrets=False, pipelines=False):
     protected_claim = path is not None and allow_secrets
-    job = client.post("claim", {"protected": 1} if protected_claim else None)
+    flags = {"protected": 1} if protected_claim else {}
+    if pipelines and path is not None:
+        flags["pipeline"] = 1
+    job = client.post("claim", flags or None)
     if job is None:
         return None
     validate_job(job)
@@ -434,12 +439,12 @@ def once(client, path, timeout, *, allow_secrets=False):
     return True
 
 
-def work(client, path, timeout, single, *, allow_secrets=False):
+def work(client, path, timeout, single, *, allow_secrets=False, pipelines=False):
     if path is not None:
         executor_path(path)
     while True:
         try:
-            result = once(client, path, timeout, allow_secrets=allow_secrets)
+            result = once(client, path, timeout, allow_secrets=allow_secrets, pipelines=pipelines)
         except Unavailable as error:
             if single:
                 raise
@@ -470,6 +475,7 @@ def main():
     run.add_argument("--executor", type=Path, required=True, help="absolute trusted executable path")
     run.add_argument("--timeout", type=int, default=600, help="executor deadline in seconds (1..3600)")
     run.add_argument("--once", action="store_true", help="claim at most one assignment")
+    run.add_argument("--pipelines", action="store_true", help="accept named pipeline jobs with a compatible executor")
     run.add_argument("--allow-secrets", action="store_true",
                      help="accept protected jobs and pass their inputs to the trusted executor")
     args = parser.parse_args()
@@ -486,7 +492,7 @@ def main():
         return work(client, None, 0, True)
     if not 1 <= args.timeout <= 3600:
         raise Failure("Executor timeout must be between 1 and 3600 seconds")
-    return work(client, args.executor, args.timeout, args.once, allow_secrets=args.allow_secrets)
+    return work(client, args.executor, args.timeout, args.once, allow_secrets=args.allow_secrets, pipelines=args.pipelines)
 
 
 if __name__ == "__main__":

@@ -322,3 +322,15 @@ fn log_offsets_count_bytes_and_both_limits_are_enforced() {
     assert_eq!(a.append_log(&token, id, 1, 3, "late"), Err(Error::Conflict));
     assert_eq!(a.finish(&token, id, 1, false), Err(Error::Conflict));
 }
+
+#[test]
+fn pipeline_keys_are_scoped_to_event_and_owner() {
+    let a=fixture();
+    assert_eq!(a.trigger_key(2,11,"api",false),Err(Error::Denied));
+    let key=a.trigger_key(1,11,"api",false).unwrap();
+    a.db.lock().unwrap().execute("INSERT INTO rf_ci(repo,owner,config,revision) VALUES(11,1,'{}',1)",&[]).unwrap();
+    assert_eq!(a.trigger(&key,"webhook","{}"),Err(Error::Denied));
+    a.trigger(&key,"api","{}").unwrap();
+    a.trigger_key(1,11,"api",true).unwrap();
+    assert_eq!(a.trigger(&key,"api","{}"),Err(Error::Denied));
+}

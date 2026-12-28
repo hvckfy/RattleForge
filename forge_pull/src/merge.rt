@@ -16,9 +16,23 @@ fn guarded<F: FnOnce(&Pull) -> Result<(), Error>>(
     }
     if let Some(path)=store {
         if forge_git::protected(path,&pull.base_ref).map_err(|_|Error::Git)? {
+            let policy=tx.query("SELECT required FROM rf_ci WHERE repo=? AND required<>''",&[Value::Integer(repo)])?;
+            if let Some([Value::Text(required)])=policy.first().map(|r|r.as_slice()){
+                for name in required.split(','){
+                    let results=tx.query("SELECT q.status FROM rf_ci_jobs j JOIN rf_run_state q ON j.run=q.id
+                        WHERE j.name=? AND j.pipe=(SELECT p.id FROM rf_ci_pipes p JOIN rf_ci c ON c.repo=p.repo
+                        WHERE p.repo=? AND p.revision=c.revision AND p.pr=? AND p.ref=? AND p.oid=?
+                        AND p.event='pull_request' ORDER BY p.id DESC LIMIT 1)
+                        AND EXISTS(SELECT 1 FROM rf_ci_pipes t WHERE t.id=j.pipe AND t.status<>'cancelled')",
+                        &[Value::Text(name.to_string()),Value::Integer(repo),Value::Integer(number),
+                          Value::Text(pull.head_ref.clone()),Value::Text(pull.head_oid.clone())])?;
+                    if !matches!(results.first().map(|r|r.as_slice()),Some([Value::Text(status)]) if status=="success"){return Err(Error::Conflict);}
+                }
+            }else{
             let runs=tx.query("SELECT state FROM rf_runs WHERE repo_id=? AND branch=? AND oid=? ORDER BY id DESC LIMIT 1",
                 &[Value::Integer(repo),Value::Text(pull.head_ref.clone()),Value::Text(pull.head_oid.clone())])?;
             if !matches!(runs.first().map(|r|r.as_slice()),Some([Value::Text(state)]) if state=="success"){return Err(Error::Conflict);}
+            }
         }
     }
     tx.execute("UPDATE rf_pulls SET merged=1 WHERE repo_id=? AND number=? AND merged=0",
