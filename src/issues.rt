@@ -251,19 +251,39 @@ fn index(v: &Viewer, repo: &Repo, items: &[Issue], cfg: &Board, board: bool, bef
     views::page(v,Some(repo),title,&html)
 }
 
+fn delete_control(en: bool, path: &str, repo_id: i64, issue: &Issue) -> String {
+    let label = s(en,"Удалить задачу","Delete issue");
+    format!(r#"<button type="button" class="icon-tool issue-delete" popovertarget="delete-issue" title="{0}" aria-label="{0}" aria-haspopup="dialog">{1}</button>
+<div id="delete-issue" class="issue-confirm" popover role="dialog" aria-labelledby="delete-title" aria-describedby="delete-warning">
+<form method="post" class="stack" action="{2}">
+<h2 id="delete-title">{0} #{3}?</h2><p id="delete-warning">{4}</p>
+<input type="hidden" name="delete_version" value="{5}"><label>{6} {3}
+<input name="confirm_number" inputmode="numeric" pattern="{3}" autocomplete="off" required autofocus></label>
+<div class="row"><button type="button" popovertarget="delete-issue" popovertargetaction="hide">{7}</button>
+<button class="danger" type="submit">{8}</button></div></form></div>"#,
+        label,crate::icons::icon("trash"),h(&mutation_path(path,repo_id)),issue.number,
+        s(en,"Задача и все её комментарии будут удалены без возможности восстановления.",
+            "This permanently deletes the issue and all its comments."),
+        issue.version,s(en,"Для подтверждения введите номер","To confirm, enter the number"),
+        s(en,"Отмена","Cancel"),s(en,"Удалить навсегда","Delete permanently"))
+}
+
 fn issue_page(v: &Viewer, repo: &Repo, issue: &Issue, cfg: &Board, thread: &[Comment],
     board: bool, before: i64, after: i64, more: bool) -> Reply {
     let en = v.en;
     let root = base(repo);
     let path = detail(&root,issue.number,board,before,after);
-    let mut html = format!(r#"<p><a href="{}">← {}</a></p><h1>#{} · {}</h1>
-<p>{} · {} &nbsp; {}</p>"#,collection(&root,board,before),
+    let mut html = format!(r#"<p><a href="{}">← {}</a></p><div class="issue-heading"><h1>#{} · {}</h1>"#,collection(&root,board,before),
         if board { s(en,"К доске","Back to board") } else { s(en,"К задачам","Back to issues") },
-        issue.number,h(&issue.title),s(en,"Автор","Author"),h(&issue.author),h(label(en,cfg,&issue.stage)));
+        issue.number,h(&issue.title));
+    if repo.owner==v.user.name && repo.write {
+        html.push_str(&delete_control(en,&path,repo.id,issue));
+    }
+    html.push_str(&format!("</div><p>{} · {} &nbsp; {}</p>",s(en,"Автор","Author"),h(&issue.author),h(label(en,cfg,&issue.stage))));
     if !issue.body.is_empty() { html.push_str(&format!(r#"<div class="issue-text">{}</div>"#,rich(&root,&issue.body,false))); }
     if repo.write {
-        html.push_str(&moves(en,cfg,&path,repo.id,issue));
-        html.push_str(&format!(r#"<details><summary class="btn">{}</summary>{}</details>"#,
+        html.push_str(&format!(r#"<div class="row issue-actions">{}<details><summary class="btn">{}</summary>{}</details></div>"#,
+            moves(en,cfg,&path,repo.id,issue),
             s(en,"Редактировать задачу","Edit issue"),editor(en,&path,repo.id,Some(&issue.title),&issue.body,Some(issue.version))));
     }
     html.push_str(&format!("<h2>{}</h2>",s(en,"Обсуждение","Discussion")));
@@ -294,18 +314,6 @@ fn issue_page(v: &Viewer, repo: &Repo, issue: &Issue, cfg: &Board, thread: &[Com
         }
     }
     if repo.write { html.push_str(&editor(en,&path,repo.id,None,"",None)); }
-    if repo.owner==v.user.name && repo.write {
-        html.push_str(&format!(r#"<details class="danger-zone"><summary>{}</summary>
-<form method="post" class="stack" action="{}"><p>{}</p>
-<input type="hidden" name="delete_version" value="{}"><label>{} {}
-<input name="confirm_number" inputmode="numeric" pattern="{}" autocomplete="off" required></label>
-<button class="danger" type="submit">{}</button></form></details>"#,
-            s(en,"Удалить задачу","Delete issue"),h(&mutation_path(&path,repo.id)),
-            s(en,"Задача и все её комментарии будут удалены без возможности восстановления.",
-                "This permanently deletes the issue and all its comments."),
-            issue.version,s(en,"Для подтверждения введите номер","To confirm, enter the number"),
-            issue.number,issue.number,s(en,"Удалить навсегда","Delete permanently")));
-    }
     views::page(v,Some(repo),s(en,"Задачи","Issues"),&html)
 }
 

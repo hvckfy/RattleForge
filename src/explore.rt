@@ -38,7 +38,7 @@ pub fn tools(en:bool,r:&Repo,root:&str,branch:&str,oid:&str)->String{
             out.push_str(&format!(r#"<details class="ref-menu"><summary class="icon-tool" title="{0}" aria-label="{0}">{1}</summary>
 <form class="popup" method="post" action="{2}"><input type="hidden" name="branch" value="{3}"><input type="hidden" name="at" value="{4}">
 <strong>{0}</strong><small>{3} · {5}</small><input name="name" aria-label="{0}" required maxlength="200" placeholder="{6}"><button class="primary" name="kind" value="{7}">{0}</button></form></details>"#,
-                label,icon(kind),h(&mutation_path(&format!("{}/explore",root),r.id)),h(branch),oid,&oid[..8],
+                label,icon(if kind=="branch" {"new-branch"} else {kind}),h(&mutation_path(&format!("{}/explore",root),r.id)),h(branch),oid,&oid[..8],
                 if kind=="branch"{"feature/task"}else{"v1.0.0"},kind));
         }
     }

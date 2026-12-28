@@ -79,6 +79,10 @@ pub fn render(bytes:&[u8])->String {
 pub const DISCUSSION:&str=r###"
 (()=>{
   const en=document.documentElement.lang==='en';
+  const deletion=document.getElementById('delete-issue');
+  if(deletion) deletion.onbeforetoggle=event=>{
+    if(event.newState==='open') deletion.querySelector('form').reset();
+  };
   for(const b of document.querySelectorAll('.insert-path')) b.onclick=()=>{
     const t=b.form.elements.body, path=prompt(en?'Repository file path':'Путь к файлу в репозитории',t.value.slice(t.selectionStart,t.selectionEnd));
     if(path?.trim()){t.setRangeText('[['+path.trim()+']]',t.selectionStart,t.selectionEnd,'end');t.focus()}

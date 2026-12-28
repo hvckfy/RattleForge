@@ -375,6 +375,13 @@ def discussion(owner, member):
     check("Issue &lt;one&gt;" in page and "Первая строка\r\nA &amp; B" in page,
           "Issue body lost a line break or escaping")
     version = Controls(page).value("version")
+    check('class="issue-heading"' in page and 'class="row issue-actions"' in page and
+          page.index('rf-trash') < page.index('stage-switch') and 'class="danger-zone"' not in page,
+          "Issue controls are not grouped in the header")
+    check('aria-label="Удалить задачу"' in page and 'popovertarget="delete-issue"' in page
+          and 'popovertargetaction="hide"' in page and Controls(page).value("delete_version") == version,
+          "Owner needs a labelled delete control and cancellable confirmation")
+    owner.request(write_item, {"delete_version": version, "confirm_number": "2"}, status=422)
     owner.request(write_item, [("body", "one"), ("body", "two")], status=400)
     draft = owner.request(write_item, {"body": "я" * 4100 + "</textarea>"}, multiline=True, status=422)
     check("&lt;/textarea&gt;" in draft, "Invalid comment lost its escaped draft")
@@ -385,10 +392,17 @@ def discussion(owner, member):
     member.request(PRIVATE + "/actions", {"branch": "main", "label": "linux"}, status=403)
     check("Новая задача" not in member.request(issues), "Read-only issue list exposes write controls")
     check('name="stage"' not in member.request(board), "Read-only board exposes write controls")
+    read_view = member.request(item)
+    check('name="delete_version"' not in read_view and 'issue-actions' not in read_view,
+          "Read-only issue exposes mutation controls")
     member.request(issues, {"title": "Denied"}, status=403)
     member.request(item, {"body": "Denied"}, status=403)
     member.request(item, {"version": version, "stage": "done"}, status=403)
     join(owner, member, "write")
+    writer_view = member.request(item + "?board=1")
+    check('issue-actions' in writer_view and 'issue-delete' not in writer_view and
+          'name="delete_version"' not in writer_view, "Writer should edit but not delete an issue")
+    member.request(write_item, {"delete_version": version, "confirm_number": "1"}, status=403)
     member.request(write_item, {"body": "Review <tag>\r\nLine two"}, multiline=True, redirect=item)
     page = owner.request(item)
     check("Review &lt;tag&gt;\r\nLine two" in page and "<b>bob</b>" in page, "Missing discussion")
@@ -659,6 +673,9 @@ def workspace(owner, root):
     check("README.md" in owner.request(explore + "?mode=files&ref=main&q=README"), "File search")
     check("README.md" in owner.request(explore + "?mode=code&ref=main&q=project"), "Code search")
     check('class="commit-map"' in owner.request(explore+"?mode=graph&ref=main"), "Graph")
+    toolbar = owner.request(PRIVATE)
+    check(all(f'rf-icon rf-{icon}"' in toolbar for icon in ("graph", "branch", "new-branch")),
+          "Graph, branch picker and branch creation must have distinct icons")
     for kind in ("branch", "tag"):
         dest = "fixture-" + kind
         data = dict(kind=kind, branch="main", at=tip("main"), name=dest)

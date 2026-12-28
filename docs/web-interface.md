@@ -13,6 +13,8 @@ appearance follows the operating system. User-provided content is not translated
 - Select a branch from the disclosure beside the file/history buttons. This
   preserves the selected path. If that path does not exist on the new branch, use
   Files to return to the root. Select a directory in the breadcrumb to move up.
+- To create a branch, select the branching arrow in the repository toolbar.
+  The connected dots open the commit graph.
 - The Files, History and Edit icons have accessible names and hover/focus labels.
   Touch layouts add visible labels; standard choice fields keep keyboard and
   native picker semantics. The hand-drawn file glyphs indicate types visually;
@@ -70,8 +72,10 @@ when this version is installed.
 
 ## Manage work and accounts
 
-Writers can edit issues, add comments and move cards. Owners can configure
-the three column labels/order and delete an issue with confirmation. Reference
+Writers can edit issues, add comments and move cards. **Edit issue** sits
+beside the three status controls. Owners can configure the column labels and
+order. To delete an issue, select the trash icon next to its title, enter the
+issue number and choose **Delete permanently**. Reference
 a file as `[[path/to/file]]` in the description or a comment. Links stay in the
 current repository; HTML in user text is never interpreted as application markup.
 
