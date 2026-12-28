@@ -1,0 +1,5 @@
+**
+!bin/
+bin/**
+!bin/rattleforge
+!bin/rattleforge_ssh

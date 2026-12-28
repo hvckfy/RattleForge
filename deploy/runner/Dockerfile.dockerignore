@@ -1,0 +1,10 @@
+**
+!runner
+runner/**
+!runner/rattleforge_runner.py
+!runner/linux_executor.py
+!deploy
+deploy/**
+!deploy/runner
+deploy/runner/**
+!deploy/runner/install-rootfs.sh

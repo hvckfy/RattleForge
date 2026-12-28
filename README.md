@@ -4,7 +4,8 @@ A small, invite-only Git forge for a private domain. The server uses Rattle,
 Fang, SQLite and the system Git executable. It serves HTML in Russian and
 uses no browser-side framework.
 
-**Development snapshot.** The application has not been built or run yet.
+**Pilot for Linux x86-64.** See the [server](deploy/server/README.md) and
+[runner](deploy/runner/README.md) installation guides for systemd and Docker.
 Use a disposable data directory for the first Linux validation. Do not
 point it at existing Forgejo storage.
 
@@ -35,10 +36,27 @@ point it at existing Forgejo storage.
   either branch changes.
 - **Actions** queues a branch tip for a matching external runner. Select
   a branch and label, then open a run to see its attempt, status and log.
-  The owner can enroll, pause or revoke project runners and set their slot
-  limits in **Раннеры**. Runs start manually. The [runner](runner/README.md)
-  needs an operator-provided isolated executor for real workloads. The web
-  service never runs the project's build commands.
+  Owners register project runners under **Раннеры** and personal runners
+  under **Мои раннеры**. Administrators manage **Раннеры сервера**. Internal
+  projects share this last pool. Private projects require explicit opt-in.
+  Each runner has one slot limit across all of its projects. Confirm the
+  second one-use code on the intended machine within ten minutes.
+- The owner manages repository inputs under **Раннеры**. Plain variables
+  are shared with jobs. Secrets use AES-256-GCM with a separate server key.
+  A protected run requires the owner to select the exact commit, one secret
+  and a trusted runner. Output logging is disabled for protected runs.
+  Review the code and runner before granting access. The job can use and
+  disclose any value granted to it. Losing the key loses the stored secrets.
+  Runs start manually. See [the runner](runner/README.md) and its
+  [Linux executor](runner/LINUX.md).
+
+## Releases
+
+A new tag such as `v0.1.0-alpha.1` on main triggers the release workflow.
+It builds both Linux service archives, checks the Docker images and publishes
+the archives, checksums and image digests on GitHub Releases. GHCR image
+names are `ghcr.io/hvckfy/rattleforge` and `ghcr.io/hvckfy/rattleforge-runner`.
+Use the exact tag for both. Manual workflow runs never publish.
 
 ## First Linux validation
 
@@ -63,10 +81,11 @@ python3 forge_git_http/tests/test_http.py bazel-bin/forge_git_http/http_probe
 ```
 
 As a dedicated service user, choose a private database and Git storage
-directory. Use a protected configuration source to supply four different
+directory. Use a protected configuration source to supply five different
 persistent, independently random secrets (for example 32 random bytes
 encoded as hex per secret). Keep them across restarts. The web service
-expects `RF_SESSION_KEY`, `RF_INVITE_KEY`, `RF_GIT_KEY` and `RF_RUNNER_KEY`. Never pass those
+expects `RF_SESSION_KEY`, `RF_INVITE_KEY`, `RF_GIT_KEY`, `RF_RUNNER_KEY`
+and `RF_SECRETS_KEY` (exactly 64 hexadecimal characters). Never pass those
 values to clients, runners or a checked-in file.
 
 ```sh
