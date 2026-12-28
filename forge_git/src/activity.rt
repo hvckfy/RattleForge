@@ -61,7 +61,7 @@ pub fn pushed(repo: &str, marker: &str, before: &[crate::Branch]) -> Result<Vec<
         revisions.push('\n');
     }
     let mut cmd = repository(repo)?;
-    cmd.arg(b"rev-list").arg(b"--stdin");
+    cmd.arg(b"rev-list").arg(b"--stdin").stdin(rattle_process::Stdio::Pipe);
     let bytes = crate::process::run_input(&cmd, revisions.as_bytes(), 8*1024*1024)?;
     let mut commits = Vec::new();
     for oid in text(&bytes)?.lines() {
