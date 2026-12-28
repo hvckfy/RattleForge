@@ -47,6 +47,25 @@ pub const JS:&str=r################"
     const fallback=src.previousElementSibling;
     if(fallback?.classList.contains('fallback'))fallback.hidden=true;
     src.replaceWith(view);
+    const frame=view.closest('.file-frame'), raw=frame?.querySelector('pre.source');
+    if(raw){
+      const bar=frame.querySelector('.file-bar'), wrap=bar.querySelector('.wrap-source');
+      const tabs=document.createElement('div');
+      tabs.className='md-tabs';
+      const en=document.documentElement.lang==='en';
+      function show(code){
+        raw.hidden=!code; view.hidden=code;
+        if(wrap)wrap.hidden=!code;
+        [...tabs.children].forEach((b,i)=>b.setAttribute('aria-pressed',String(i===Number(code))));
+      }
+      for(const name of (en?['Preview','Source']:['Просмотр','Исходник'])){
+        const b=document.createElement('button');b.type='button';b.textContent=name;
+        tabs.append(b);b.onclick=()=>show(b===tabs.lastChild);
+      }
+      bar.prepend(tabs);
+      show(/^#L\d+/.test(location.hash));
+      window.addEventListener('hashchange',()=>{if(/^#L\d+/.test(location.hash)){show(true);document.getElementById(location.hash.slice(1))?.scrollIntoView()}});
+    }
   }
 })();
 "################;
@@ -57,13 +76,68 @@ pub fn render(bytes:&[u8])->String {
     format!(r#"<div hidden class="md-text">{}</div><script src="/markdown.js" defer></script>"#,crate::views::h(text))
 }
 
-pub const BROWSE:&str=r#"
-document.addEventListener('keydown',e=>{
-  if(e.key==='t'&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!e.target.closest('input,textarea,select,[contenteditable]')){
-    document.querySelector('.find-link')?.click();
-  }
-});
-"#;
+pub const DISCUSSION:&str=r###"
+(()=>{
+  const en=document.documentElement.lang==='en';
+  for(const b of document.querySelectorAll('.insert-path')) b.onclick=()=>{
+    const t=b.form.elements.body, path=prompt(en?'Repository file path':'Путь к файлу в репозитории',t.value.slice(t.selectionStart,t.selectionEnd));
+    if(path?.trim()){t.setRangeText('[['+path.trim()+']]',t.selectionStart,t.selectionEnd,'end');t.focus()}
+  };
+  for(const b of document.querySelectorAll('[data-reply]')) b.onclick=()=>{
+    const t=document.querySelector('.issue-editor textarea[required]');
+    if(!t)return;
+    const quote=b.closest('article').querySelector('.issue-text').textContent.trim().slice(0,320).replace(/\r?\n/g,'\n> ');
+    t.setRangeText('@'+b.dataset.reply+'\n> '+quote+'\n\n',0,0,'end');t.focus();
+  };
+  for(const b of document.querySelectorAll('[name=remove_comment]')) b.form.onsubmit=()=>confirm(b.title+'?');
+})();
+"###;
+
+pub const BROWSE:&str=r###"
+(()=>{
+ const f=document.querySelector('.finder');if(!f)return;
+ const q=f.elements.q, box=f.querySelector('.found'),en=document.documentElement.lang==='en';
+ let timer,request;
+ function close(){clearTimeout(timer);request?.abort();box.hidden=true;box.replaceChildren()}
+ function search(){
+   close();if(!q.value.trim())return;
+   const ctrl=request=new AbortController();
+   timer=setTimeout(async()=>{
+     try{
+       const res=await fetch(f.action+'?'+new URLSearchParams(new FormData(f)),{signal:ctrl.signal});
+       if(!res.ok)throw Error();
+       const doc=new DOMParser().parseFromString(await res.text(),'text/html');
+       if(ctrl.signal.aborted)return;
+       for(const item of [...doc.querySelectorAll('a.item')].slice(0,20)){
+         const a=document.createElement('a');a.href=item.href;a.textContent=item.textContent.trim();box.append(a)
+       }
+       if(!box.children.length)box.textContent=en?'No matches':'Нет совпадений';
+     }catch(e){if(ctrl.signal.aborted)return;box.textContent=en?'Search failed':'Ошибка поиска'}
+     box.hidden=false;
+   },180)
+ }
+ const toggle=f.querySelector('.search-mode'), original=q.placeholder;
+ toggle.onclick=()=>{
+   const code=f.elements.mode.value==='files';
+   f.elements.mode.value=code?'code':'files';
+   toggle.setAttribute('aria-pressed',String(code));
+   q.placeholder=code?toggle.title:original;q.setAttribute('aria-label',q.placeholder);
+   q.focus();search()
+ };
+ q.oninput=search;q.onfocus=search;
+ f.onsubmit=e=>{e.preventDefault();box.querySelector('a')?.click()};
+ document.addEventListener('keydown',e=>{
+   if(e.key==='t'&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!e.target.closest('input,textarea,select,[contenteditable]')){e.preventDefault();q.focus();q.select()}
+   if(f.contains(e.target)){
+     if(e.key==='Escape'){q.focus();close()}
+     if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+       e.preventDefault();(e.target===q?box.firstElementChild:e.key==='ArrowDown'?e.target.nextElementSibling:e.target.previousElementSibling||q)?.focus()
+     }
+   }
+ });
+ document.addEventListener('click',e=>{if(!f.contains(e.target))close()});
+})();
+"###;
 
 pub const REFRESH:&str=r#"
 (()=>{

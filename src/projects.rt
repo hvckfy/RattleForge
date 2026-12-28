@@ -276,7 +276,9 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
     body.push_str("</form></details><div class=\"tool-group\">");
     body.push_str(&crate::icons::tool(&format!("{}?ref={}",root,branch),"folder",crate::i18n::s(en, "Файлы", "Files"),!history));
     body.push_str(&crate::icons::tool(&format!("{}/commits?ref={}",root,branch),"history",crate::i18n::s(en, "История", "History"),history));
-    body.push_str("</div></div>");
+    body.push_str("</div>");
+    body.push_str(&crate::explore::tools(en,repo,&root,&current.name,oid));
+    body.push_str("</div>");
     if history {
         body.push_str(crate::i18n::s(en, "<h2>Последние коммиты</h2>", "<h2>Recent commits</h2>"));
         for commit in git::log(&store, oid, 100).map_err(failure)? {
@@ -285,7 +287,7 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
         }
         return page(v, Some(repo), title, &body);
     }
-    body.push_str(&crate::explore::tools(en,repo,&root,&branch,oid));
+
     let mut trail = String::new();
     body.push_str(&format!(r#"<div class="path-trail" role="navigation" aria-label="{ui_0}"><a href="{}?ref={}">{}</a>"#,
         root,branch,h(&repo.name), ui_0=crate::i18n::s(en,"Путь к файлу","File path")));

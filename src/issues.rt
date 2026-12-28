@@ -60,12 +60,13 @@ fn detail(root: &str, number: i64, board: bool, before: i64, after: i64) -> Stri
 }
 
 enum Action {
-    Write(Option<String>, String, Option<i64>, bool), // title, body, existing version, preview
+    Write(Option<String>, String, Option<i64>),
+    RemoveComment(i64),
     Move(i64, String),
     Delete(i64, i64), // version, number typed by owner
 }
 
-// Accept exactly one action; never let a preview button select a write action.
+// Accept exactly one action; reject ambiguous submissions.
 fn action(req: &Request, create: bool) -> Result<Action, Error> {
     let limits = MultipartLimits { fields: 4, files: 0, field_bytes: 32768, file_bytes: 0, total_bytes: 65536 };
     let pairs = match req.multipart(&limits) {
@@ -79,7 +80,7 @@ fn action(req: &Request, create: bool) -> Result<Action, Error> {
     };
     let (mut title, mut body, mut stage, mut version) = (None,None,None,None);
     let (mut edit, mut delete, mut confirm) = (None,None,None);
-    let mut preview = false;
+    let mut remove = None;
     for (name, bytes) in pairs {
         let v = String::from_utf8(bytes).map_err(|_| Error::BadRequest)?;
         match name.as_slice() {
@@ -90,16 +91,17 @@ fn action(req: &Request, create: bool) -> Result<Action, Error> {
             b"edit_version" if edit.is_none() => edit = Some(positive(&v)?),
             b"delete_version" if delete.is_none() => delete = Some(positive(&v)?),
             b"confirm_number" if confirm.is_none() => confirm = Some(positive(&v)?),
-            b"preview" if v == "1" && !preview => preview = true,
+            b"remove_comment" if remove.is_none() => remove = Some(positive(&v)?),
             _ => return Err(Error::BadRequest),
         }
     }
-    match (create,title,body,stage,version,edit,delete,confirm,preview) {
-        (true,Some(t),b,None,None,None,None,None,p) => Ok(Action::Write(Some(t),b.unwrap_or_default(),None,p)),
-        (false,None,Some(b),None,None,None,None,None,p) => Ok(Action::Write(None,b,None,p)),
-        (false,Some(t),Some(b),None,None,Some(e),None,None,p) => Ok(Action::Write(Some(t),b,Some(e),p)),
-        (false,None,None,Some(c),Some(v),None,None,None,false) => Ok(Action::Move(v,c)),
-        (false,None,None,None,None,None,Some(d),Some(n),false) => Ok(Action::Delete(d,n)),
+    match (create,title,body,stage,version,edit,delete,confirm,remove) {
+        (true,Some(t),b,None,None,None,None,None,None) => Ok(Action::Write(Some(t),b.unwrap_or_default(),None)),
+        (false,None,Some(b),None,None,None,None,None,None) => Ok(Action::Write(None,b,None)),
+        (false,Some(t),Some(b),None,None,Some(e),None,None,None) => Ok(Action::Write(Some(t),b,Some(e))),
+        (false,None,None,Some(c),Some(v),None,None,None,None) => Ok(Action::Move(v,c)),
+        (false,None,None,None,None,None,Some(d),Some(n),None) => Ok(Action::Delete(d,n)),
+        (false,None,None,None,None,None,None,None,Some(id)) => Ok(Action::RemoveComment(id)),
         _ => Err(Error::BadRequest),
     }
 }
@@ -154,23 +156,23 @@ fn editor(en: bool, path: &str, repo_id: i64, title: Option<&str>, body: &str, e
     let submit = if expected.is_some() { s(en,"Сохранить изменения","Save changes") }
         else if title.is_some() { s(en,"Создать задачу","Create issue") }
         else { s(en,"Отправить комментарий","Post comment") };
-    form.push_str(&format!(r#"<label>{}<textarea name="body" rows="7" maxlength="{}"{}>
+    form.push_str(&format!(r#"<label>{}<textarea name="body" rows="4" maxlength="{}"{}>
 {}</textarea></label>
-<small>{} <code>[[src/main.rt]]</code></small><div class="row"><button class="primary" type="submit">{}</button>
-<button type="submit" name="preview" value="1" formnovalidate>{}</button></div></form>"#,
+<div class="row"><button type="button" class="insert-path" title="[[src/main.rt]]">{}</button><button class="primary" type="submit">{}</button></div></form>"#,
         field,work::BODY_BYTES,if title.is_none() { " required" } else { "" },h(body),
-        s(en,"Ссылка на файл в основной ветке:","Link a file on the default branch:"),submit,s(en,"Предпросмотр","Preview")));
+        s(en,"Ссылка на файл","Link file"),submit));
+    form.push_str(r#"<script src="/discussion.js" defer></script>"#);
     form
 }
 
 fn moves(en: bool, cfg: &Board, path: &str, repo_id: i64, issue: &Issue) -> String {
-    let mut form = format!(r#"<form class="row" method="post" action="{}">
+    let mut form = format!(r#"<form class="row stage-switch" method="post" action="{}">
 <input type="hidden" name="version" value="{}">"#, h(&mutation_path(path,repo_id)), issue.version);
     for b in cfg.order.bytes() {
         let stage = STAGES[(b-b'0') as usize];
-        if stage == issue.stage.as_str() { continue; }
-        form.push_str(&format!(r#"<button name="stage" value="{}">{} {}</button>"#,stage,
-            s(en,"В колонку","Move to"),h(label(en,cfg,stage))));
+        let current=stage==issue.stage.as_str();
+        form.push_str(&format!(r#"<button name="stage" value="{0}" title="{1}" aria-label="{1}" aria-pressed="{2}" {3}>{4}</button>"#,stage,
+            h(label(en,cfg,stage)),current,if current{"disabled"}else{""},crate::icons::icon(stage)));
     }
     form.push_str("</form>");
     form
@@ -272,8 +274,18 @@ fn issue_page(v: &Viewer, repo: &Repo, issue: &Issue, cfg: &Board, thread: &[Com
         html.push_str(&format!("<p>{}</p>",s(en,"Комментариев пока нет.","No comments yet.")));
     }
     for comment in thread {
-        html.push_str(&format!(r#"<article id="comment-{}"><b>{}</b><div class="issue-text">{}</div></article>"#,
+        html.push_str(&format!(r#"<article id="comment-{}"><b>{}</b><div class="issue-text">{}</div>"#,
             comment.id,h(&comment.author),rich(&root,&comment.body,false)));
+        if repo.write {
+            let reply=s(en,"Ответить","Reply");
+            html.push_str(&format!(r#"<div class="comment-tools"><button type="button" data-reply="{}" title="{1}" aria-label="{1}">{2}</button>"#,h(&comment.author),reply,crate::icons::icon("reply")));
+            if comment.author==v.user.name || repo.owner==v.user.name {
+                let del=s(en,"Удалить комментарий","Delete comment");
+                html.push_str(&format!(r#"<form method="post" action="{}"><button name="remove_comment" value="{}" aria-label="{2}" title="{2}">{3}</button></form>"#,h(&mutation_path(&path,repo.id)),comment.id,del,crate::icons::icon("trash")));
+            }
+            html.push_str("</div>");
+        }
+        html.push_str("</article>");
     }
     if more {
         if let Some(last)=thread.last() {
@@ -323,15 +335,6 @@ fn retry(v: &Viewer, e: work::Error, path: &str, repo_id: i64, title: Option<&st
     feedback(v,status,message,path,&editor(en,path,repo_id,title,body,expected))
 }
 
-fn show_preview(v: &Viewer,root: &str, path: &str, repo_id: i64,title: Option<&str>,body: &str,expected: Option<i64>) -> Reply {
-    if title.unwrap_or("").len()>work::TITLE_BYTES || body.len()>work::BODY_BYTES {
-        return retry(v,work::Error::Invalid,path,repo_id,title,body,expected);
-    }
-    let html=format!(r#"<section class="notice"><h2>{}</h2><div class="issue-text">{}</div></section>{}"#,
-        h(title.unwrap_or("")),rich(root,body,false),editor(v.en,path,repo_id,title,body,expected));
-    feedback(v,Status::Ok,s(v.en,"Предпросмотр · не сохранено","Preview · not saved"),path,&html)
-}
-
 fn save_board(v: &Viewer,repo: &Repo,req: &Request,db: &mut fang_sqlite::Connection,root: &str) -> Reply {
     if repo.owner!=v.user.name { return Err(Error::Forbidden); }
     let form=req.form_values().map_err(|_| Error::BadRequest)?;
@@ -361,9 +364,8 @@ pub fn page(v: &Viewer,repo: &Repo,req: &Request,path: &str,post: bool) -> Reply
     let cfg=work::board(&mut db,viewer,repo.id).map_err(failure)?;
     if path.ends_with("/issues") || path.ends_with("/board") {
         if post {
-            let Action::Write(Some(title),body,None,preview)=action(req,true)? else {return Err(Error::BadRequest);};
+            let Action::Write(Some(title),body,None)=action(req,true)? else {return Err(Error::BadRequest);};
             let path=if board { format!("{}/issues?board=1",root) } else { format!("{}/issues",root) };
-            if preview { return show_preview(v,&root,&path,repo.id,Some(&title),&body,None); }
             return match work::create(&mut db,viewer,repo.id,&title,&body) {
                 Ok(number)=>go(&detail(&root,number,board,0,0)),
                 Err(e)=>retry(v,e,&path,repo.id,Some(&title),&body,None),
@@ -378,14 +380,14 @@ pub fn page(v: &Viewer,repo: &Repo,req: &Request,path: &str,post: bool) -> Reply
     if post {
         let item=detail(&root,number,board,before,after);
         return match action(req,false)? {
-            Action::Write(title,body,expected,true) => {
-                work::get(&mut db,viewer,repo.id,number).map_err(failure)?;
-                show_preview(v,&root,&item,repo.id,title.as_deref(),&body,expected)
-            }
-            Action::Write(None,body,None,false) => match work::comment(&mut db,viewer,repo.id,number,&body) {
+            Action::RemoveComment(id)=>{
+                work::delete_comment(&mut db,viewer,repo.id,number,id).map_err(failure)?;
+                go(&item)
+            },
+            Action::Write(None,body,None) => match work::comment(&mut db,viewer,repo.id,number,&body) {
                 Ok(())=>go(&item),Err(e)=>retry(v,e,&item,repo.id,None,&body,None),
             },
-            Action::Write(Some(title),body,Some(expected),false) => match work::edit_issue(&mut db,viewer,repo.id,number,expected,&title,&body) {
+            Action::Write(Some(title),body,Some(expected)) => match work::edit_issue(&mut db,viewer,repo.id,number,expected,&title,&body) {
                 Ok(())=>go(&item),Err(e)=>retry(v,e,&item,repo.id,Some(&title),&body,Some(expected)),
             },
             Action::Move(version,stage)=> match work::move_issue(&mut db,viewer,repo.id,number,version,&stage) {

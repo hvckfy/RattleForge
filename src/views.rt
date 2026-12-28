@@ -41,7 +41,7 @@ pub fn mutation_path(path: &str, repo_id: i64) -> String {
 pub fn document(d: Display, status: Status, title: &str, body: &str) -> Reply {
     let html = format!(r#"<!doctype html><html lang="{}" data-theme="{}"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{} · RattleForge</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="stylesheet" href="/style.css"></head><body>{}</body></html>"#, if d.en {"en"} else {"ru"}, d.theme, h(title), body);
+<title>{} · RattleForge</title><link rel="icon" type="image/svg+xml" href="/forge-mark.svg"><link rel="stylesheet" href="/style.css"></head><body>{}</body></html>"#, if d.en {"en"} else {"ru"}, d.theme, h(title), body);
     Response::html(status, html.into_bytes())
 }
 

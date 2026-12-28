@@ -4,6 +4,7 @@
 mod tls;
 mod web;
 mod explore;
+mod graph;
 mod inbox;
 mod releases;
 mod markdown;

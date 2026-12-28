@@ -26,10 +26,21 @@ pub fn file_tools(en:bool,root:&str,branch:&str,path:&str,raw:&[u8])->(String,St
 }
 
 pub fn tools(en:bool,r:&Repo,root:&str,branch:&str,oid:&str)->String{
-    let mut out=format!(r#"<div class="row find-tools"><a class="btn find-link" href="{0}/explore?ref={1}&amp;mode=files">{2} <kbd>T</kbd></a>
-<a class="btn" href="{0}/explore?ref={1}&amp;mode=graph">{3}</a>"#,root,branch,s(en,"Найти файл","Find file"),s(en,"Граф","Graph"));
+    use crate::icons::{icon,tool};
+    let mut out=format!(r#"<div class="repo-commands"><form class="finder" action="{}/explore">
+<input type="hidden" name="ref" value="{}"><input type="hidden" name="mode" value="files">
+<label><button class="search-mode" type="button" aria-pressed="false" aria-label="{}" title="{}">{}</button><input type="search" autocomplete="off" name="q" maxlength="200" placeholder="{}" aria-label="{}"><kbd>T</kbd></label>
+<div class="found" hidden></div></form>"#,root,h(branch),s(en,"Искать по коду","Search code"),s(en,"Искать по коду","Search code"),icon("find"),s(en,"Найти файл","Find file"),s(en,"Найти файл","Find file"));
+    out.push_str(&tool(&format!("{}/explore?ref={}&mode=graph",root,url(branch)),"graph",s(en,"Граф","Graph"),false));
     if r.write {
-        out.push_str(&format!(r#"<a class="btn" href="{}/edit?ref={}&amp;at={}">+ {}</a>"#,root,branch,oid,s(en,"Новый файл","New file")));
+        out.push_str(&tool(&format!("{}/edit?ref={}&at={}",root,url(branch),oid),"new",s(en,"Новый файл","New file"),false));
+        for (kind,label) in [("branch",s(en,"Создать ветку","Create branch")),("tag",s(en,"Создать тег","Create tag"))] {
+            out.push_str(&format!(r#"<details class="ref-menu"><summary class="icon-tool" title="{0}" aria-label="{0}">{1}</summary>
+<form class="popup" method="post" action="{2}"><input type="hidden" name="branch" value="{3}"><input type="hidden" name="at" value="{4}">
+<strong>{0}</strong><small>{3} · {5}</small><input name="name" aria-label="{0}" required maxlength="200" placeholder="{6}"><button class="primary" name="kind" value="{7}">{0}</button></form></details>"#,
+                label,icon(kind),h(&mutation_path(&format!("{}/explore",root),r.id)),h(branch),oid,&oid[..8],
+                if kind=="branch"{"feature/task"}else{"v1.0.0"},kind));
+        }
     }
     out.push_str(r#"</div><script src="/browse.js" defer></script>"#);
     out
@@ -46,9 +57,19 @@ pub fn browse(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
     let mut branch=optional(&fields,"ref")?;
     if branch.is_empty(){branch=git::default_branch(&store).map_err(|_|Error::NotFound)?;}
     if post {
-        if v.user.name!=r.owner || !r.write || req.query_u64(b"repo_id").map_err(|_|Error::BadRequest)?!=Some(r.id as u64){return Err(Error::Forbidden);}
+        if !r.write || req.query_u64(b"repo_id").map_err(|_|Error::BadRequest)?!=Some(r.id as u64){return Err(Error::Forbidden);}
         let form=req.form_values().map_err(|_|Error::BadRequest)?;
         let name=value(&form,"branch")?;
+        let kind=optional(&form,"kind")?;
+        if kind=="branch" || kind=="tag" {
+            let at=value(&form,"at")?;
+            let dest=value(&form,"name")?;
+            v.state.access.with_repo_writer(v.token,&r.owner,&r.name,r.id,||git::create_ref(&store,&dest,&name,&at,kind=="tag"))
+                .map_err(access)?.map_err(|_|Error::Conflict)?;
+            if kind=="tag" {return go(&format!("{}/releases",root));}
+            return go(&format!("{}?ref={}",root,url(&dest)));
+        }
+        if v.user.name!=r.owner {return Err(Error::Forbidden);}
         let enabled=match value(&form,"protect")?.as_str(){"1"=>true,"0"=>false,_=>return Err(Error::BadRequest)};
         v.state.access.with_repo_writer(v.token,&r.owner,&r.name,r.id,||git::protect(&store,&name,enabled))
             .map_err(access)?.map_err(|_|Error::Conflict)?;
@@ -108,6 +129,7 @@ pub fn browse(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
             if count==200 || html.len()>1_000_000{html.push_str(s(en,"Уточните запрос","Refine your search"));break;}
         }
         if count==0{html.push_str(s(en,"Нет результатов","No results"));}
-    } else { html.push_str(&format!("<pre>{}</pre>",h(&output))); }
+    } else if mode=="graph" {html.push_str(&crate::graph::render(&output,en));}
+    else { html.push_str(&format!("<pre>{}</pre>",h(&output))); }
     page(v,Some(r),title,&html)
 }

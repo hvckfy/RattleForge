@@ -1,0 +1,48 @@
+// Topological order guarantees that parents appear below the current row.
+// Keep occupied lanes stable until the corresponding parent is reached.
+use crate::views::h;
+use crate::i18n::s;
+
+fn lane<'a>(lanes:&mut Vec<&'a str>,oid:&'a str)->usize{
+    if let Some(i)=lanes.iter().position(|v|*v==oid){return i;}
+    if let Some(i)=lanes.iter().position(|v|v.is_empty()){lanes[i]=oid;return i;}
+    lanes.push(oid);
+    lanes.len()-1
+}
+fn x(i:usize)->usize{16+i*16}
+
+pub fn render(raw:&str,en:bool)->String{
+    let mut lanes:Vec<&str>=Vec::new();
+    let mut rows=String::new();
+    for row in raw.lines(){
+        let fields:Vec<_>=row.splitn(6,'\0').collect();
+        let [oid,parents,refs,date,author,subject]=fields.as_slice() else{continue;};
+        if !forge_git::valid_oid(oid){continue;}
+        let existing=lanes.contains(oid);
+        let col=lane(&mut lanes,oid);
+        let mut svg=String::new();
+        for (i,key) in lanes.iter().enumerate(){
+            if key.is_empty() || (col==i && !existing){continue;}
+            svg.push_str(&format!(r#"<path class="lane{}" d="M{} 0V{}"/>"#,i%6,x(i),if i==col{21}else{42}));
+        }
+        lanes[col]="";
+        for (k,parent) in parents.split_whitespace().enumerate(){
+            if !forge_git::valid_oid(parent){continue;}
+            if k==0 && !lanes.contains(&parent){lanes[col]=parent;}
+            let end=lane(&mut lanes,parent);
+            svg.push_str(&format!(r#"<path class="lane{}" d="M{} 21C{} 35 {} 28 {} 42"/>"#,
+                if k==0{col%6}else{end%6},x(col),x(col),x(end),x(end)));
+        }
+        svg.push_str(&format!(r#"<circle class="lane{}" cx="{}" cy="21" r="4.3"/>"#,col%6,x(col)));
+        let badge=if refs.is_empty(){String::new()}else{format!(r#"<strong title="{}">{}</strong>"#,h(refs),h(refs))};
+        rows.push_str(&format!(r#"<div class="revision"><svg width="{}" height="42" aria-hidden="true">{}</svg>
+<div class="subject">{}<span title="{}">{}</span></div><small>{}</small><code title="{}">{}</code><time>{}</time></div>"#,
+            x(lanes.len()),svg,badge,h(subject),h(subject),h(author),oid,&oid[..8],h(date)));
+        if lanes.len()>64 || rows.len()>2_000_000 {
+            rows.push_str(s(en,"Граф сокращён","Graph truncated"));
+            break;
+        }
+    }
+    format!(r#"<div class="commit-map"><div class="revision legend"><b>{}</b><b>{}</b><b>{}</b><b>SHA</b><b>{}</b></div>{}</div>"#,
+        s(en,"Граф","Graph"),s(en,"Сообщение","Message"),s(en,"Автор","Author"),s(en,"Дата","Date"),rows)
+}

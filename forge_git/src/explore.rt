@@ -20,8 +20,8 @@ pub fn explore(repo:&str,oid:&str,mode:&str,path:&str,query:&str) -> Result<Stri
             cmd.arg(oid.as_bytes()).arg(b"--").arg(path.as_bytes());
         },
         "graph" => {
-            cmd.arg(b"log").arg(b"--graph").arg(b"--no-color").arg(b"--decorate=short").arg(b"--branches")
-                .arg(b"--tags").arg(b"-150").arg(b"--format=%h %d %s - %an");
+            cmd.arg(b"log").arg(b"--topo-order").arg(b"--no-color").arg(b"--decorate=short").arg(b"--branches")
+                .arg(b"--tags").arg(b"-150").arg(b"--format=%H%x00%P%x00%D%x00%as%x00%an%x00%s");
         },
         "tags" => { cmd.arg(b"for-each-ref").arg(b"--sort=-creatordate").arg(b"--count=200")
             .arg(b"--format=%(refname:strip=2)  %(objectname:short)  %(creatordate:short)  %(subject)").arg(b"refs/tags/"); },
@@ -59,8 +59,13 @@ pub fn protected(repo:&str,branch:&str) -> Result<bool,Error> {
 }
 
 pub fn create_tag(repo:&str,tag:&str,branch:&str,oid:&str) -> Result<(),Error> {
+    create_ref(repo,tag,branch,oid,true)
+}
+
+pub fn create_ref(repo:&str,tag:&str,branch:&str,oid:&str,is_tag:bool) -> Result<(),Error> {
+    let kind=if is_tag {"tags"}else{"heads"};
     if !valid_branch(tag) || !valid_branch(branch) || !valid_oid(oid) {return Err(Error::InvalidInput);}
-    let input=format!("start\0verify refs/heads/{}\0{}\0create refs/tags/{}\0{}\0prepare\0commit\0",branch,oid,tag,oid);
+    let input=format!("start\0verify refs/heads/{}\0{}\0create refs/{}/{}\0{}\0prepare\0commit\0",branch,oid,kind,tag,oid);
     let mut cmd=repository(repo)?;
     cmd.arg(b"update-ref").arg(b"--stdin").arg(b"-z").arg(b"--no-deref").stdin(rattle_process::Stdio::Pipe);
     crate::process::run_input(&cmd,input.as_bytes(),128)?;

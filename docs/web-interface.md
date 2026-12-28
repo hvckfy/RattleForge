@@ -105,6 +105,14 @@ Git transports are not forcibly terminated. Keep independent backups.
 The interface follows [Apple's button guidance](https://developer.apple.com/design/human-interface-guidelines/buttons)
 and [GitLab Pajamas buttons](https://design.gitlab.com/components/button/):
 consistent control sizes, concise action labels, keyboard-visible focus and
-semantic links for navigation. The site icon is the original
-[Rattle-Fang favicon](https://github.com/hvckfy/Rattle-Fang/blob/dce855a079850ae300f01f4e996a20fa1ece9ce4/site/public/favicon.svg)
-under [Apache License 2.0](licenses/rattle-fang-favicon-Apache-2.0.txt).
+semantic links for navigation. The tab icon uses the three stripes of the RattleForge mark.
+
+Press T to search the current branch inline. Use the branch or tag icon to
+create a ref at the displayed commit. A moved source or existing destination
+fails without replacing a ref. The graph shows up to 150 commits across branches
+and tags. Markdown files up to 128 KiB open rendered, with a source toggle.
+Line links open the source directly.
+
+Issue replies quote the original text. Writers can delete their own comments,
+and the repository owner can moderate all comments. Existing quotes are independent
+text. Use [[src/main.rt]] to link a path on the default branch.

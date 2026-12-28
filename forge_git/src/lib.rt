@@ -7,7 +7,7 @@
 mod activity;
 mod edit;
 mod explore;
-pub use explore::{explore, protect, protected, protected_refs, create_tag};
+pub use explore::{explore, protect, protected, protected_refs, create_ref, create_tag};
 mod parse;
 mod process;
 mod pull;

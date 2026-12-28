@@ -393,6 +393,12 @@ def discussion(owner, member):
     page = owner.request(item)
     check("Review &lt;tag&gt;\r\nLine two" in page and "<b>bob</b>" in page, "Missing discussion")
     check("Issue &lt;one&gt;" in owner.request("/notifications"), "Missing reply notification")
+    check('name="preview"' not in page and 'data-reply="bob"' in page, "Unexpected comment tools")
+    stages = [c for c in Controls(page).controls if c.get("name") == "stage"]
+    check(len(stages) == 3 and [c["value"] for c in stages if "disabled" in c] == ["todo"], "Stage buttons")
+    comment = Controls(page).value("remove_comment")
+    member.request(write_item, {"remove_comment": comment}, redirect=item)
+    check("Review &lt;tag&gt;" not in owner.request(item), "Comment deletion")
     member.request(write_item, {"version": version, "stage": "doing"}, redirect=item)
     stale = owner.request(write_item, {"version": version, "stage": "done"}, status=409)
     check("В работе" in stale, "Conflict did not show the current column")
@@ -612,7 +618,16 @@ def workspace(owner, root):
     owner.request("/notifications")
     check("README.md" in owner.request(explore + "?mode=files&ref=main&q=README"), "File search")
     check("README.md" in owner.request(explore + "?mode=code&ref=main&q=project"), "Code search")
-    for mode in ("graph", "history", "blame"):
+    check('class="commit-map"' in owner.request(explore+"?mode=graph&ref=main"), "Graph")
+    for kind in ("branch", "tag"):
+        dest = "fixture-" + kind
+        data = dict(kind=kind, branch="main", at=tip("main"), name=dest)
+        owner.request(project_target(explore, generation), data,
+                      redirect=PRIVATE + ("/releases" if kind == "tag" else "?ref=" + dest))
+        owner.request(project_target(explore, generation), data, status=409)
+        ref = ("refs/tags/" if kind == "tag" else "refs/heads/") + dest
+        check(git(root, "ls-remote", "origin", ref).split()[0].decode() == data["at"], "Ref target")
+    for mode in ("history", "blame"):
         owner.request(explore + "?ref=main&path=README.md&mode=" + mode)
     owner.request(project_target(explore, generation), {"branch":"main", "protect":"1"}, redirect=explore+"?mode=rules")
     owner.request(*change("main", "", "blocked.yml"), multiline=True, status=409)

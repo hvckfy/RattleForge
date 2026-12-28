@@ -188,3 +188,15 @@ pub fn configure_board(db: &mut Connection, viewer: i64, repo: i64, expected: i6
     tx.commit()?;
     Ok(())
 }
+
+pub fn delete_comment(db:&mut Connection, viewer:i64, repo:i64, number:i64, id:i64)->Result<(),Error>{
+    let mut tx=db.transaction()?;
+    require_write(&mut tx,viewer,repo)?;
+    let args=[Value::Integer(repo),Value::Integer(number),Value::Integer(id),Value::Integer(viewer),Value::Integer(viewer)];
+    let rows=tx.query("SELECT 1 FROM rf_issue_comments c JOIN rf_repos r ON r.id=c.repo_id
+        WHERE c.repo_id=? AND c.number=? AND c.id=? AND (c.author_id=? OR r.owner_id=?)",&args)?;
+    if rows.len()!=1 {return Err(Error::Denied);}
+    tx.execute("DELETE FROM rf_issue_comments WHERE repo_id=? AND number=? AND id=?",&args[..3])?;
+    tx.commit()?;
+    Ok(())
+}
