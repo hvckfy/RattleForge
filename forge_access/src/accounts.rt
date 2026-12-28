@@ -213,11 +213,11 @@ impl Access {
         self.as_user(session, |tx, user| {
             let uid = Value::Integer(user.id);
             let repo = Value::Integer(repo_id);
-            let gen = Value::Integer(generation);
+            let generation_value = Value::Integer(generation);
             let day = Value::Integer(today);
             one(&tx.query("SELECT 1 FROM rf_profiles p JOIN rf_visible v ON v.viewer_id=p.user_id
                 WHERE p.user_id=? AND p.email<>'' AND p.generation=? AND v.id=? AND ?=unixepoch()/86400",
-                &[uid.clone(), gen.clone(), repo.clone(), day.clone()])?)?;
+                &[uid.clone(), generation_value.clone(), repo.clone(), day.clone()])?)?;
             // A snapshot is good for at most 15 minutes within its UTC day.
             // Simultaneous refreshes do not replace a currently valid result.
             tx.execute("INSERT INTO rf_profile_activity(user_id,repo_id,generation,day,expires,counts)
@@ -225,7 +225,7 @@ impl Access {
                 generation=excluded.generation,day=excluded.day,expires=excluded.expires,counts=excluded.counts
                 WHERE rf_profile_activity.generation<>excluded.generation
                     OR rf_profile_activity.day<>excluded.day OR rf_profile_activity.expires<=unixepoch()",
-                &[uid, repo, gen, day, text(&encoded)])?;
+                &[uid, repo, generation_value, day, text(&encoded)])?;
             Ok(())
         })
     }
