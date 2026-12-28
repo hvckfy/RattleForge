@@ -152,6 +152,7 @@ def running(binary, root, password):
         "PATH": "/usr/bin:/bin", "HOME": str(root), "RF_DATA": str(root), "RF_ORIGIN": ORIGIN,
         "RF_SESSION_KEY": secrets.token_hex(32), "RF_INVITE_KEY": secrets.token_hex(32),
         "RF_GIT_KEY": secrets.token_hex(32), "RF_SECRETS_KEY": secrets.token_hex(32),
+        "RF_MCP_KEY": secrets.token_hex(32),
     }
     subprocess.run([binary, "bootstrap", "alice"], check=True, timeout=30, cwd=root,
                    env=dict(env, RF_BOOTSTRAP_PASSWORD=password))
@@ -535,6 +536,49 @@ def revoke(owner, member):
     member.request("/", redirect="/login")
 
 
+def mcp(owner, member):
+    settings = PRIVATE + "/mcp"
+    member.request(settings, status=403)
+    token = readonly_value(owner.request(settings, {"action": "issue", "grant": "0"}))
+
+    def rpc(method, params=None, *, credential=token, expected=200, origin=None):
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if credential:
+            headers["Authorization"] = "Bearer " + credential
+        if origin is not None:
+            headers["Origin"] = origin
+        message = {"jsonrpc": "2.0", "id": "test", "method": method}
+        if params is not None:
+            message["params"] = params
+        conn = HTTPConnection(*ADDRESS, timeout=15)
+        try:
+            conn.request("POST", "/mcp", json.dumps(message), headers)
+            reply = conn.getresponse()
+            body = reply.read()
+            check(reply.status == expected, f"MCP {method}: expected {expected}, got {reply.status}")
+            if expected == 200:
+                check(reply.getheader("Cache-Control") == "private, no-store", "MCP reply can be cached")
+                result = json.loads(body)
+                check(result["id"] == "test", "MCP lost the JSON-RPC ID")
+                return result["result"]
+        finally:
+            conn.close()
+
+    rpc("tools/list", credential=None, expected=401)
+    rpc("tools/list", origin="https://invalid.example", expected=403)
+    hello = rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                               "clientInfo": {"name": "smoke", "version": "1"}})
+    check(hello["protocolVersion"] == "2025-11-25", "Wrong MCP version")
+    check(len(rpc("tools/list")["tools"]) == 6, "MCP tool inventory differs")
+    result = rpc("tools/call", {"name": "repository", "arguments": {"repo": "alice/shared"}})
+    check(result["content"][0]["text"].startswith("alice/Demo.v1\n"), "Grant scope changed")
+    result = rpc("tools/call", {"name": "tree", "arguments": {"path": "docs", "branch": "main"}})
+    check("a+b & 1.txt" in result["content"][0]["text"], "MCP tree read failed")
+    grant = Controls(owner.request(settings)).value("grant")
+    owner.request(settings, {"action": "revoke", "grant": grant})
+    rpc("tools/list", expected=401)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -552,6 +596,7 @@ def main():
             discussion(owner, member)
             review(owner, member, root)
             actions(owner, member, root)
+            mcp(owner, member)
             revoke(owner, member)
     print("RattleForge web smoke checks passed")
 

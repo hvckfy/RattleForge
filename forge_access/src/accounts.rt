@@ -147,7 +147,7 @@ impl Access {
 
     pub const PASSWORD_MAX_BYTES: usize = MAX_PASSWORD_BYTES;
 
-    /// Replace this user's verifier and revoke every browser session in the
+    /// Replace this user's verifier and revoke every browser session and MCP grant in the
     /// same transaction. Independent Git tokens and SSH keys are unchanged.
     pub fn change_password(&self, session: &str, current: &str, replacement: &str) -> Result<(), Error> {
         let user = self.user(session)?;
@@ -172,6 +172,7 @@ impl Access {
                 return Err(Error::Conflict);
             }
             tx.execute("DELETE FROM rf_sessions WHERE user_id=?", &[Value::Integer(actor.id)])?;
+            tx.execute("DELETE FROM rf_mcp_grants WHERE user_id=?", &[Value::Integer(actor.id)])?;
             Ok(())
         })
     }

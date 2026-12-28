@@ -102,8 +102,8 @@ pub fn page(v: &Viewer, repo: Option<&Repo>, title: &str, body: &str) -> Reply {
         crumb = format!(r#"<span class="crumb" role="navigation" aria-label="{}"><span aria-hidden="true">/</span> <a href="{}">{}</a> <span aria-hidden="true">/</span> <a href="{}">{}</a></span>"#, crate::i18n::s(en,"Путь к репозиторию","Repository breadcrumb"), profile(&r.owner), h(&r.owner), root, h(&r.name));
         for (path, label) in [("", crate::i18n::s(en, "Код", "Code")), ("/commits", crate::i18n::s(en, "Коммиты", "Commits")), ("/issues", crate::i18n::s(en, "Задачи", "Issues")),
             ("/board", crate::i18n::s(en, "Доска", "Board")), ("/pulls", crate::i18n::s(en, "Запросы на слияние", "Pull requests")), ("/actions", "Actions"),
-            ("/runners", crate::i18n::s(en, "Раннеры", "Runners")), ("/members", crate::i18n::s(en, "Участники", "Members")), ("/settings", crate::i18n::s(en, "Настройки репозитория", "Repository settings"))] {
-            if (path == "/members" || path == "/runners" || path == "/settings") && r.owner != v.user.name { continue; }
+            ("/runners", crate::i18n::s(en, "Раннеры", "Runners")), ("/members", crate::i18n::s(en, "Участники", "Members")), ("/settings", crate::i18n::s(en, "Настройки репозитория", "Repository settings")), ("/mcp", "MCP")] {
+            if (path == "/members" || path == "/runners" || path == "/settings" || path == "/mcp") && r.owner != v.user.name { continue; }
             let active = if title == label { " aria-current=\"page\"" } else { "" };
             nav.push_str(&format!(r#"<a href="{}{}"{}>{}</a>"#, root, path, active, label));
         }

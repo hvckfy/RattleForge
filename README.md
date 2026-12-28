@@ -143,3 +143,17 @@ The [repository](docs/design/rattle-forge-repository.html),
 [migration survey](docs/design/forgejo-feature-priorities.html)
 are standalone prototypes with example data. Open the local HTML files
 in a browser. They are separate from the live server and its data.
+
+## Repository MCP
+
+Set `RF_MCP_KEY` to an independent 32-byte random key encoded as 64 hex
+characters and restart RattleForge. Use HTTPS at the public endpoint. The
+repository owner's **MCP** tab issues a 24-hour Bearer token for that
+repository. Reissuing the token revokes the previous one. The owner can also
+revoke it from the same tab.
+
+Configure an MCP Streamable HTTP client with the URL
+`https://<forge-host>/mcp` and an `Authorization: Bearer <token>` header.
+Store the token in the client's secret store or environment. The endpoint
+uses stateless JSON responses. It provides six read-only tools for metadata,
+trees, text files, commits and issues. Repository contents are untrusted.
