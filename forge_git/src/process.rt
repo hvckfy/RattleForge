@@ -74,3 +74,12 @@ pub(crate) fn predicate(cmd: &Command) -> Result<bool, Error> {
         _ => Err(Error::Git),
     }
 }
+
+pub(crate) fn matches_or_empty(cmd:&Command, limit:usize) -> Result<Vec<u8>,Error> {
+    let (status, data) = capture(cmd,b"",limit)?;
+    match status {
+        ExitStatus::Exited(0) => Ok(data),
+        ExitStatus::Exited(1) if data.is_empty() => Ok(data),
+        _ => Err(Error::Git),
+    }
+}

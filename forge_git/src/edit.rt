@@ -168,3 +168,105 @@ impl PreparedEdit {
         }
     }
 }
+
+// Rebuild just the affected directories. Never check out a user path.
+fn splice(repo: &str, tree: &str, path: &str, entry: Option<&str>, width: usize, budget: &mut usize)
+    -> Result<String, EditError> {
+    let (part, rest) = path.split_once('/').unwrap_or((path, ""));
+    let mut out = Vec::new();
+    let mut child = String::new();
+    let mut found = false;
+    if !tree.is_empty() {
+        let mut ls = repository(repo)?;
+        ls.arg(b"ls-tree").arg(b"-z").arg(tree.as_bytes());
+        let raw = run(&ls, MAX_LIST_BYTES.min(*budget))?;
+        *budget -= raw.len();
+        if mktree(repo, &raw, width)? != tree { return Err(Error::InvalidData.into()); }
+        for row in raw.split(|b| *b == 0) {
+            if row.is_empty() { continue; }
+            let tab = row.iter().position(|b| *b == 9).ok_or(Error::InvalidData)?;
+            if &row[tab+1..] != part.as_bytes() {
+                out.extend_from_slice(row);
+                out.push(0);
+                continue;
+            }
+            if found { return Err(Error::InvalidData.into()); }
+            found = true;
+            if rest.is_empty() {
+                if entry.is_some() { return Err(EditError::Conflict); }
+                if !row.starts_with(b"100644 blob ") && !row.starts_with(b"100755 blob ") {
+                    return Err(Error::InvalidInput.into());
+                }
+            } else {
+                child = parse::text(&row[..tab])?.strip_prefix("040000 tree ").ok_or(Error::InvalidInput)?.to_string();
+                if !valid_oid(&child) { return Err(Error::InvalidData.into()); }
+            }
+        }
+    }
+    if entry.is_none() && !found { return Err(EditError::Conflict); }
+    if !rest.is_empty() {
+        let next = splice(repo, &child, rest, entry, width, budget)?;
+        if !next.is_empty() { out.extend_from_slice(format!("040000 tree {}\t{}\0",next,part).as_bytes()); }
+    } else if let Some(header) = entry {
+        out.extend_from_slice(format!("{}\t{}\0",header,part).as_bytes());
+    }
+    if out.is_empty() { return Ok(String::new()); }
+    Ok(mktree(repo, &out, width)?)
+}
+
+pub fn prepare_change(repo:&str, branch:&str, at:&str, from:&str, to:&str, posted:&str, summary:&str, author:&str)
+    -> Result<PreparedEdit,EditError> {
+    if !from.is_empty() && from == to { return prepare_edit(repo,branch,at,from,posted,summary,author); }
+    if from.is_empty() && to.is_empty() { return Err(Error::InvalidInput.into()); }
+    for path in [from,to] {
+        if path.is_empty() { continue; }
+        check_target(branch,at,path)?;
+        if path.split('/').any(|p| p.eq_ignore_ascii_case(".git") || p.contains('\\') || p.ends_with('.') || p.ends_with(' ')) {
+            return Err(Error::InvalidInput.into());
+        }
+    }
+    if author.is_empty() || author.len()>39 || !author.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
+        || summary.trim().is_empty() || summary.len()>240 || summary.chars().any(|c| c.is_control()) {
+        return Err(Error::InvalidInput.into());
+    }
+    if resolve(repo,branch)? != at { return Err(EditError::Conflict); }
+    let mut root = repository(repo)?;
+    root.arg(b"rev-parse").arg(b"--verify").arg(format!("{}^{{tree}}",at).as_bytes());
+    let mut tree = read_oid(&run(&root,65)?,at.len())?;
+    let mut budget = MAX_TREE_INPUT;
+    let mut mode = "100644";
+    let mut content = posted.replace("\r\n","\n");
+    if !from.is_empty() {
+        let old = snapshot(repo,branch,at,from)?;
+        let leaf = old.spine.last().ok_or(Error::InvalidData)?;
+        if leaf.pos>=12 && &leaf.data[leaf.pos-12..leaf.pos]==b"100755 blob " { mode="100755"; }
+        if old.content.contains("\r\n") { content=content.replace("\n","\r\n"); }
+        tree=splice(repo,&tree,from,None,at.len(),&mut budget)?;
+    }
+    if !to.is_empty() {
+        if !editor_text(content.as_bytes()) { return Err(Error::InvalidInput.into()); }
+        let mut hash=repository(repo)?;
+        hash.arg(b"hash-object").arg(b"-w").arg(b"--no-filters").arg(b"--stdin").stdin(Stdio::Pipe);
+        let oid=read_oid(&run_input(&hash,content.as_bytes(),65)?,at.len())?;
+        tree=splice(repo,&tree,to,Some(&format!("{} blob {}",mode,oid)),at.len(),&mut budget)?;
+    }
+    if tree.is_empty() { tree=mktree(repo,&[],at.len())?; }
+    let mut cmd=repository(repo)?;
+    identity(&mut cmd,author);
+    cmd.arg(b"commit-tree").arg(tree.as_bytes()).arg(b"-p").arg(at.as_bytes()).arg(b"-m").arg(summary.as_bytes());
+    Ok(PreparedEdit{repo:repo.to_string(),name:format!("refs/heads/{}",branch),old:at.to_string(),
+        new:read_oid(&run(&cmd,65)?,at.len())?,author:author.to_string()})
+}
+
+impl PreparedEdit {
+    pub fn oid(&self) -> &str { &self.new }
+    pub fn publish_branch(self, name:&str) -> Result<(),EditError> {
+        if !valid_branch(name) { return Err(Error::InvalidInput.into()); }
+        let mut cmd=repository(&self.repo)?;
+        identity(&mut cmd,&self.author);
+        let input=format!("start\0verify {}\0{}\0create refs/heads/{}\0{}\0prepare\0commit\0",self.name,self.old,name,self.new);
+        cmd.arg(b"update-ref").arg(b"--no-deref").arg(b"--stdin").arg(b"-z").stdin(Stdio::Pipe);
+        run_input(&cmd,input.as_bytes(),128).map_err(|_|EditError::Conflict)?;
+        Ok(())
+    }
+}

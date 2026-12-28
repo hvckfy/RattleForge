@@ -1,0 +1,61 @@
+use crate::{repository,valid_oid,valid_branch,validate,Error,MAX_LIST_BYTES};
+use crate::process::{run,matches_or_empty};
+
+pub fn explore(repo:&str,oid:&str,mode:&str,path:&str,query:&str) -> Result<String,Error> {
+    if (mode!="tags" && !valid_oid(oid)) || query.len()>200 || query.contains('\0') { return Err(Error::InvalidInput); }
+    let mut cmd=repository(repo)?;
+    cmd.env(b"GIT_LITERAL_PATHSPECS",b"1").arg(b"-c").arg(b"core.quotePath=false");
+    match mode {
+        "files" => { cmd.arg(b"ls-tree").arg(b"--name-only").arg(b"-r").arg(b"-z").arg(oid.as_bytes()); },
+        "code" if !query.is_empty() => {
+            cmd.arg(b"grep").arg(b"--no-color").arg(b"--no-textconv").arg(b"-I").arg(b"-n").arg(b"-i")
+                .arg(b"-F").arg(b"-z").arg(b"-e").arg(query.as_bytes()).arg(oid.as_bytes()).arg(b"--");
+        },
+        "history" | "blame" if validate::relative(path.as_bytes()) => {
+            if mode=="history" {
+                cmd.arg(b"log").arg(b"--no-patch").arg(b"--follow").arg(b"-100").arg(b"--format=%h  %as  %an  %s");
+            } else {
+                cmd.arg(b"blame").arg(b"--no-textconv").arg(b"--date=short");
+            }
+            cmd.arg(oid.as_bytes()).arg(b"--").arg(path.as_bytes());
+        },
+        "graph" => {
+            cmd.arg(b"log").arg(b"--graph").arg(b"--no-color").arg(b"--decorate=short").arg(b"--branches")
+                .arg(b"--tags").arg(b"-150").arg(b"--format=%h %d %s - %an");
+        },
+        "tags" => { cmd.arg(b"for-each-ref").arg(b"--sort=-creatordate").arg(b"--count=200")
+            .arg(b"--format=%(refname:strip=2)  %(objectname:short)  %(creatordate:short)  %(subject)").arg(b"refs/tags/"); },
+        _ => return Err(Error::InvalidInput),
+    }
+    let out=if mode=="code" { matches_or_empty(&cmd,MAX_LIST_BYTES)? } else { run(&cmd,MAX_LIST_BYTES)? };
+    String::from_utf8(out).map_err(|_|Error::InvalidData)
+}
+
+pub fn protect(repo:&str,branch:&str,enable:bool) -> Result<(),Error> {
+    if !valid_branch(branch) {return Err(Error::InvalidInput);}
+    crate::resolve(repo,branch)?;
+    if protected(repo,branch)?==enable {return Ok(());}
+    let mut cmd=repository(repo)?;
+    cmd.arg(b"config").arg(b"--local");
+    if enable {cmd.arg(b"--add");} else {cmd.arg(b"--fixed-value").arg(b"--unset-all");}
+    cmd.arg(b"receive.hideRefs").arg(format!("refs/heads/{}",branch).as_bytes());
+    run(&cmd,0)?;
+    Ok(())
+}
+
+pub fn protected(repo:&str,branch:&str) -> Result<bool,Error> {
+    let mut cmd=repository(repo)?;
+    cmd.arg(b"config").arg(b"--local").arg(b"--get-all").arg(b"receive.hideRefs");
+    let raw=matches_or_empty(&cmd,65536)?;
+    let target=format!("refs/heads/{}",branch);
+    Ok(crate::parse::text(&raw)?.lines().any(|line|line==target))
+}
+
+pub fn create_tag(repo:&str,tag:&str,branch:&str,oid:&str) -> Result<(),Error> {
+    if !valid_branch(tag) || !valid_branch(branch) || !valid_oid(oid) {return Err(Error::InvalidInput);}
+    let input=format!("start\0verify refs/heads/{}\0{}\0create refs/tags/{}\0{}\0prepare\0commit\0",branch,oid,tag,oid);
+    let mut cmd=repository(repo)?;
+    cmd.arg(b"update-ref").arg(b"--stdin").arg(b"-z").arg(b"--no-deref").stdin(rattle_process::Stdio::Pipe);
+    crate::process::run_input(&cmd,input.as_bytes(),128)?;
+    Ok(())
+}
