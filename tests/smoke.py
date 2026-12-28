@@ -545,6 +545,20 @@ def actions(owner, member, root):
             try:
                 cfg="triggers: {manual: {}}\njobs: {test: {runner: linux, run: echo}}"
                 member.request(post_runs,{"op":"apply","arg":cfg},status=403)
+                owner.request(post_runs, {"op": "apply", "arg": ""}, status=422)
+                owner.request(post_runs, {"op": "import", "arg": "main\nother"}, status=400)
+                owner.request(post_runs, {"op": "apply", "arg": cfg + "\x00"}, status=400)
+                owner.request(post_runs, {"op": "apply", "arg": b"invalid\n\xff"}, status=400)
+                owner.request(post_runs, [("op", "apply"), ("arg", cfg), ("arg", cfg)], status=400)
+                owner.request(post_runs, {"op": "apply", "arg": "x\n" + "x" * 16383}, status=422)
+                check(not db.execute("SELECT 1 FROM rf_ci_requests").fetchone(), "Rejected pipeline queued")
+                # Browsers submit the textarea first, with CRLF line breaks.
+                edited = cfg + "\n# CI + 10% & опции = %0A\n"
+                owner.request(post_runs, {"arg": edited.replace("\n", "\r\n"), "op": "apply"}, redirect=runs)
+                request = db.execute("SELECT op,arg FROM rf_ci_requests").fetchone()
+                check(request and tuple(request) == ("apply", edited), "Multiline editor content changed")
+                tick(db, root)
+                check("Saved" in owner.request(runs), "Browser pipeline configuration rejected")
                 owner.request(post_runs,{"op":"apply","arg":cfg},redirect=runs)
                 tick(db,root)
                 check("Saved" in owner.request(runs),"Pipeline configuration rejected")

@@ -19,6 +19,9 @@ are not replayed. First activation snapshots existing refs without deploying the
 The owner can edit the form under Actions or import .rattleforge/ci.yml from
 a chosen branch. Stored settings are a reviewed snapshot, shown as JSON (valid
 YAML). Editing a branch does not change policy until it is imported again.
+The rules editor accepts multiline UTF-8 input up to 16 KiB after browser
+line endings are normalized. Use the explicit disable action to turn off
+pipelines. Submitting a blank configuration leaves the saved rules intact.
 A successful replacement cancels unfinished pipelines. Refresh after a scheduler
 tick for results. Use the simulator with the saved rules. It does not enqueue jobs.
 

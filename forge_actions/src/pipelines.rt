@@ -30,6 +30,7 @@ impl Actions {
             let rows=tx.query("SELECT 1 FROM rf_repos WHERE id=? AND owner_id=? AND ready=1",&args)?;
             first(&rows,Error::Denied)?;
             if let Some((op,arg))=request{
+                if op == "apply" && arg.trim().is_empty() { return Err(Error::Invalid); }
                 if !matches!(op,"apply"|"simulate"|"manual"|"approve"|"retry"|"cancel"|"import"|"disable") || arg.len()>16384 {return Err(Error::Invalid);}
                 tx.execute("INSERT INTO rf_ci_requests(repo,owner,op,arg) VALUES(?,?,?,?)",
                     &[Value::Integer(repo),Value::Integer(user),text(op),text(arg)])?;

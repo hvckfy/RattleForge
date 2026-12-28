@@ -262,6 +262,53 @@ fn protected_form(html: &mut String, v: &Viewer, r: &Repo, branches: &[forge_git
     Ok(())
 }
 
+fn hex_digit(byte: u8) -> Result<u8, Error> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(Error::BadRequest),
+    }
+}
+
+// Fang rejects control bytes in every form field. Allow line breaks and tabs
+// only in the rules editor's YAML, with exactly its two fields in either order.
+fn multiline_rules(req: &Request) -> Result<String, Error> {
+    let types = req.header_values(b"Content-Type");
+    if types.len() != 1 { return Err(Error::BadRequest); }
+    let suffix = b"; charset=utf-8";
+    let media = if types[0].ends_with(suffix) { &types[0][..types[0].len()-suffix.len()] } else { types[0] };
+    if !media.eq_ignore_ascii_case(b"application/x-www-form-urlencoded") {
+        return Err(Error::BadRequest);
+    }
+    let mut fields = req.body().split(|b| *b == b'&');
+    let first = fields.next().ok_or(Error::BadRequest)?;
+    let second = fields.next().ok_or(Error::BadRequest)?;
+    if fields.next().is_some() { return Err(Error::BadRequest); }
+    let field = if first == b"op=apply" { second } else if second == b"op=apply" { first }
+        else { return Err(Error::BadRequest); };
+    if !field.starts_with(b"arg=") { return Err(Error::BadRequest); }
+    let mut data = Vec::new();
+    let mut bytes = field[4..].iter();
+    while let Some(&next) = bytes.next() {
+        let byte = match next {
+            b'+' => b' ',
+            b'%' => {
+                let high = hex_digit(*bytes.next().ok_or(Error::BadRequest)?)?;
+                let low = hex_digit(*bytes.next().ok_or(Error::BadRequest)?)?;
+                high * 16 + low
+            }
+            other => other,
+        };
+        if (byte < 32 && !matches!(byte, b'\r' | b'\n' | b'\t')) || byte == 127 {
+            return Err(Error::BadRequest);
+        }
+        data.push(byte);
+    }
+    let text = String::from_utf8(data).map_err(|_| Error::BadRequest)?;
+    Ok(text.replace("\r\n", "\n"))
+}
+
 pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Reply {
     let en = v.en;
     if path.ends_with("/runners") { return runners(v, Some(r), req, post, false); }
@@ -293,7 +340,15 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
     if r.write {
         let store = forge_git::repo_path(&v.state.root, r.id).map_err(|_| Error::Internal)?;
         if post {
-            let form = req.form_values().map_err(|_| Error::BadRequest)?;
+            let form = match req.form_values() {
+                Ok(form) => form,
+                Err(_) => {
+                    let source = multiline_rules(req)?;
+                    if v.user.name != r.owner { return Err(Error::Forbidden); }
+                    api.pipeline(user, r.id, Some(("apply", &source))).map_err(failure)?;
+                    return go(&root);
+                }
+            };
             let op=optional(&form,"op")?;
             if !op.is_empty(){
                 if v.user.name!=r.owner{return Err(Error::Forbidden);}
