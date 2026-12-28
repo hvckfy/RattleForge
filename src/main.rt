@@ -134,3 +134,5 @@ fn main() -> io::Result<()> {
     app.run_concurrent_on("127.0.0.1:8080", &AtomicBool::new(false),
         ConcurrentConfig { workers: 4, queue_capacity: 32, drain_timeout: Duration::from_secs(30) })
 }
+
+mod pipeline_ui;

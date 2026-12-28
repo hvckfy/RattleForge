@@ -8,3 +8,7 @@ docs/**
 !docs/licenses/
 docs/licenses/**
 !docs/licenses/rattle-fang-favicon-Apache-2.0.txt
+!ci/
+ci/**
+!ci/planner.py
+!ci/scheduler.py

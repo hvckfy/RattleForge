@@ -13,6 +13,8 @@ install -m755 runner/{rattleforge_runner,linux_executor}.py "$stage/$worker/runn
 cp runner/{LINUX,README}.md "$stage/$worker/runner/"
 cp -r deploy/server "$stage/$server/deploy"
 cp -r deploy/runner "$stage/$worker/deploy"
+mkdir -p "$stage/$server/ci"
+cp ci/{planner.py,scheduler.py,README.md} "$stage/$server/ci/"
 cp README.md "$stage/$server/"
 mkdir -p "$stage/$server/docs/licenses"
 cp docs/web-interface.md "$stage/$server/docs/"

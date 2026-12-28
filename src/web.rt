@@ -201,6 +201,7 @@ fn protect(reply: Reply, display: crate::i18n::Display, editor: bool) -> Reply {
 pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     app.get(b"/markdown.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::markdown::JS.as_bytes().to_vec()))?;
     app.get(b"/browse.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::markdown::BROWSE.as_bytes().to_vec()))?;
+    app.get(b"/pipeline.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::pipeline_ui::SCRIPT.as_bytes().to_vec()))?;
     app.get(b"/discussion.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::markdown::DISCUSSION.as_bytes().to_vec()))?;
     app.get(b"/refresh.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::markdown::REFRESH.as_bytes().to_vec()))?;
     app.get(b"/editor.js", |_, _| Response::binary(Status::Ok, b"text/javascript; charset=utf-8", crate::editor::JS.as_bytes().to_vec()))?;
@@ -218,7 +219,7 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     for (method, routes) in [("GET", &get[..]), ("POST", &post[..])] {
         for &path in routes {
             let shared = state.clone();
-            let editor = method == "GET" && (path.contains("/issues") || path.ends_with("/board") || path.ends_with("/commits") || path.contains("/pulls") || path == "/:owner/:project" || path == "/notifications" || path == "/:owner/:project/actions/:number" || path == "/:owner/:project/edit" || path == "/:owner/:project/file");
+            let editor = method == "GET" && (path.contains("/issues") || path.ends_with("/board") || path.ends_with("/commits") || path.contains("/pulls") || path == "/:owner/:project" || path == "/notifications" || path == "/:owner/:project/actions" || path == "/:owner/:project/actions/:number" || path == "/:owner/:project/edit" || path == "/:owner/:project/file");
             app.route(method.as_bytes(), path.as_bytes(), move |req, _| protect(dispatch(&shared, req, path), crate::i18n::display(req), editor))?;
         }
     }

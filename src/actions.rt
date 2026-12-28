@@ -22,7 +22,9 @@ fn encode(job: &jobs::Job) -> Result<Vec<u8>, JsonError> {
     let mut secrets = JsonWriter::new();
     for (name, value) in &job.env { env = env.string(name, value.as_bytes())?; }
     if let Some((name, value)) = &job.secret { secrets = secrets.string(name, value)?; }
-    Ok(JsonWriter::new().integer("id", job.id)?.integer("attempt", job.attempt)?
+    let mut writer=JsonWriter::new();
+    if !job.spec.is_empty(){writer=writer.string("pipeline",job.spec.as_bytes())?;}
+    Ok(writer.integer("id", job.id)?.integer("attempt", job.attempt)?
         .string("owner", job.owner.as_bytes())?.string("name", job.name.as_bytes())?
         .string("branch", job.branch.as_bytes())?.string("oid", job.oid.as_bytes())?
         .string("label", job.label.as_bytes())?.object("env", env)?.object("secrets", secrets)?.finish())
@@ -53,7 +55,7 @@ fn agent(state: &State, req: &Request, route: &str) -> Reply {
         let allow = match req.query_u64(b"protected").map_err(|_| Error::BadRequest)? {
             None => false, Some(1) => true, _ => return Err(Error::BadRequest),
         };
-        let Some(job) = api.claim_with_secrets(token, allow).map_err(failure)? else { return Ok(Response::no_content()); };
+        let Some(job) = api.claim_pipeline(token, allow,req.query_u64(b"pipeline").map_err(|_|Error::BadRequest)?==Some(1)).map_err(failure)? else { return Ok(Response::no_content()); };
         return Response::json(Status::Ok, encode(&job).map_err(|_| Error::Internal)?)
             .map_err(|_| Error::Internal);
     }
@@ -78,6 +80,23 @@ fn agent(state: &State, req: &Request, route: &str) -> Reply {
 }
 
 pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
+    for (route,event) in [("/_actions/api","api"),("/_actions/webhook","webhook")]{
+        let shared=state.clone();
+        app.post(route.as_bytes(),move |req,_|{
+            let auth=req.header_values(b"Authorization");
+            if auth.len()!=1{return Err(Error::Forbidden);}
+            let token=std::str::from_utf8(auth[0]).map_err(|_|Error::Forbidden)?
+                .strip_prefix("Bearer ").ok_or(Error::Forbidden)?;
+            let form=req.form_values().map_err(|_|Error::BadRequest)?;
+            let mut obj=JsonWriter::new();
+            for key in ["ref","inputs","sha"]{
+                obj=obj.string(key,optional(&form,key)?.as_bytes()).map_err(|_|Error::BadRequest)?;
+            }
+            let arg=String::from_utf8(obj.finish()).map_err(|_|Error::BadRequest)?;
+            shared.actions.trigger(token,event,&arg).map_err(failure)?;
+            Ok(Response::no_content())
+        })?;
+    }
     for route in ["/_runner/register", "/_runner/claim", "/_runner/log", "/_runner/heartbeat", "/_runner/finish"] {
         let shared = state.clone();
         app.post(route.as_bytes(), move |req, _| {
@@ -275,6 +294,25 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
         let store = forge_git::repo_path(&v.state.root, r.id).map_err(|_| Error::Internal)?;
         if post {
             let form = req.form_values().map_err(|_| Error::BadRequest)?;
+            let op=optional(&form,"op")?;
+            if !op.is_empty(){
+                if v.user.name!=r.owner{return Err(Error::Forbidden);}
+                if op=="key" || op=="revoke"{
+                    let event=value(&form,"event")?;
+                    let key=api.trigger_key(user,r.id,&event,op=="revoke").map_err(failure)?;
+                    if key.is_empty(){return go(&root);}
+                    return render(v,Some(r),"Actions",&secret("Bearer · Actions",&key));
+                }
+                let arg=if op=="simulate" || op=="manual" {
+                    let mut obj=JsonWriter::new();
+                    for key in ["event","ref","target","action","files","inputs","sha"]{
+                        obj=obj.string(key,optional(&form,key)?.as_bytes()).map_err(|_|Error::BadRequest)?;
+                    }
+                    String::from_utf8(obj.finish()).map_err(|_|Error::BadRequest)?
+                }else{optional(&form,"arg")?};
+                api.pipeline(user,r.id,Some((&op,&arg))).map_err(failure)?;
+                return go(&root);
+            }
             if optional(&form, "mode")? == "protected" {
                 if r.owner != v.user.name { return Err(Error::Forbidden); }
                 let revision = value(&form, "revision")?;
@@ -292,6 +330,7 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
             let id = api.enqueue(user, r.id, &branch, &oid, &label).map_err(failure)?;
             return go(&format!("{}/{}", root, id));
         }
+        if r.owner==v.user.name {pipeline_panel(v,r,&root,&mut html)?;}
         let branches = forge_git::branches(&store).map_err(|_| Error::ServiceUnavailable)?;
         if branches.is_empty() {
             html.push_str(crate::i18n::s(en, "<p>Отправьте первую ветку, чтобы запустить задание.</p>", "<p>Push the first branch to run a job.</p>"));
@@ -315,4 +354,42 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
             h(&run.oid), h(&run.label), status(en, &run.status)));
     }
     render(v, Some(r), "Actions", &html)
+}
+
+fn pipeline_panel(v:&Viewer,r:&Repo,root:&str,html:&mut String)->Result<(),Error>{
+    let (config,msg,list)=v.state.actions.pipeline(v.user.id,r.id,None).map_err(failure)?;
+    let link=h(&mutation_path(root,r.id));
+    let example=r#"{"triggers":{"push":{"branches":["main"]},"manual":{},"pull_request":{"target":"main"}},"jobs":{"test":{"runner":"linux","run":"sh .rattleforge/workflow.sh"}}}"#;
+    let source=if config.is_empty(){example}else{config.as_str()};
+    html.push_str(&format!(r#"<section class="pipelines"><h2>Пайплайны</h2><p>{}</p>
+<details><summary>Настроить правила запуска</summary>
+<form method="post" class="stack" action="{1}"><label>YAML · .rattleforge/ci.yml<textarea spellcheck="false" rows="14" name="arg" required>{2}</textarea></label>
+<div class="row"><button class="primary" name="op" value="apply">Применить правила</button></div>
+<small>Смена правил отменит незавершённые пайплайны. Требуется служба планировщика.</small></form>
+<form method="post" class="row" action="{1}"><label>Ветка для импорта<input name="arg" value="main" required></label>
+<button name="op" value="import">Импортировать из Git</button></form>
+<form method="post" action="{1}"><button name="op" value="disable">Отключить и отменить пайплайны</button></form></details>
+<details><summary>API и вебхуки</summary>
+<form method="post" class="row" action="{1}"><select aria-label="Событие" name="event"><option>api</option><option>webhook</option></select>
+<button name="op" value="key">Создать или заменить токен</button><button name="op" value="revoke">Отозвать</button></form></details>
+<details><summary>Проверить правило или запустить</summary>
+<form method="post" class="stack" action="{1}"><div class="row">
+<label>Событие симулятора<select name="event"><option>push</option><option>pull_request</option><option>tag</option><option>manual</option><option>schedule</option><option>api</option><option>webhook</option><option>pipeline</option></select></label>
+<label>Ветка или тег<input name="ref" value="main" required></label>
+<label>Целевая ветка PR<input name="target" value="main"></label>
+<label>Действие PR<select name="action"><option>opened</option><option>updated</option><option>merged</option></select></label></div>
+<label>Изменённые файлы через запятую<input name="files" placeholder="src/main.rt"></label>
+<label>SHA в истории ветки (необязательно)<input name="sha"></label>
+<label>Параметры JSON · без секретов<input name="inputs" value="{{}}"></label>
+<div class="row"><button name="op" value="simulate">Симулировать</button>
+<button name="op" value="manual">Запустить вручную</button></div></form></details>"#,h(&msg),link,h(source)));
+    for (id,label) in list {
+        html.push_str(&format!(r#"<form class="row" method="post" action="{}"><input type="hidden" name="arg" value="{}"><span>#{} · {}</span>"#,link,id,id,h(&label)));
+        for (status,op,title) in [("approval","approve","Подтвердить"),("failed","retry","Повторить упавшие"),("active","cancel","Отменить"),("approval","cancel","Отменить")]{
+            if label.split(" · ").nth(3)==Some(status){html.push_str(&format!(r#"<button name="op" value="{}">{}</button>"#,op,title));}
+        }
+        html.push_str("</form>");
+    }
+    html.push_str(r#"</section><script src="/pipeline.js" defer></script>"#);
+    Ok(())
 }

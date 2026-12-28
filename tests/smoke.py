@@ -534,6 +534,32 @@ def actions(owner, member, root):
         check(job["id"] == number and job["secrets"] == {} and job["env"] == {"REGION": "lab"},
               "Wrong pool or leaked secret")
         runner_post(f"finish?id={number}&attempt=1&success=1", 204, pair["token"])
+        if path == "/server-runners":
+            import sys
+            import sqlite3
+            sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"ci"))
+            from scheduler import tick
+            db=sqlite3.connect(root/"forge.db")
+            db.row_factory=sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            try:
+                cfg="triggers: {manual: {}}\njobs: {test: {runner: linux, run: echo}}"
+                member.request(post_runs,{"op":"apply","arg":cfg},status=403)
+                owner.request(post_runs,{"op":"apply","arg":cfg},redirect=runs)
+                tick(db,root)
+                check("Saved" in owner.request(runs),"Pipeline configuration rejected")
+                owner.request(post_runs,{"op":"manual","ref":"main"},redirect=runs)
+                tick(db,root)
+                runner_post("claim",204,pair["token"])
+                assignment=runner_post("claim?pipeline=1",200,pair["token"])
+                check(json.loads(assignment["pipeline"])["run"]=="echo","Pipeline assignment missing")
+                runner_post(f"finish?id={assignment['id']}&attempt=1&success=1",204,pair["token"])
+                tick(db,root)
+                check("test success" in owner.request(runs),"Pipeline did not complete")
+                owner.request(post_runs,{"op":"disable"},redirect=runs)
+                tick(db,root)
+            finally:
+                db.close()
         owner.request(path, {"action": "revoke", "id": worker_id}, redirect=path)
 
 

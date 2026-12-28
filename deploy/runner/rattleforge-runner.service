@@ -11,7 +11,7 @@ WorkingDirectory=/opt/rattleforge-runner
 EnvironmentFile=/etc/rattleforge-runner/runner.env
 ExecStart=/usr/bin/python3 -I /opt/rattleforge-runner/rattleforge_runner.py \
     --origin ${RF_ORIGIN} --token-file /var/lib/rattleforge-runner/token.json \
-    run --executor /opt/rattleforge-runner/linux_executor.py
+    run --pipelines --executor /opt/rattleforge-runner/linux_executor.py
 Restart=on-abnormal
 RestartSec=10s
 TimeoutStopSec=15s

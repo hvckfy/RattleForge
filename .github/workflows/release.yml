@@ -60,7 +60,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest discover -s runner
-          python3 tests/smoke.py bin/rattleforge
+          /usr/bin/python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
+          /usr/bin/python3 -m unittest discover -s ci
+          /usr/bin/python3 tests/smoke.py bin/rattleforge
           python3 tests/https.py bin/rattleforge
           python3 forge_ssh/tests/transport.py bin/rattleforge bin/rattleforge_ssh
       - name: Package Linux services and container images

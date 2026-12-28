@@ -1,0 +1,26 @@
+[Unit]
+Description=RattleForge Actions scheduler
+After=rattleforge.service
+Requires=rattleforge.service
+
+[Service]
+Type=exec
+User=rattleforge
+Group=rattleforge
+Environment=RF_DATA=/var/lib/rattleforge
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -EsB /opt/rattleforge-ci/scheduler.py
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/rattleforge
+PrivateNetwork=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

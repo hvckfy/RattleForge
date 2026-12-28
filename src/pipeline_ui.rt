@@ -1,0 +1,79 @@
+pub const SCRIPT:&str=r###"
+(()=>{
+ const editor=document.querySelector('.pipelines textarea[name=arg]');
+ if(!editor)return;
+ const root=document.createElement('div');
+ editor.closest('label').before(root);
+ const make=(parent,tag,text)=>{
+   const node=document.createElement(tag);node.textContent=text||'';parent.append(node);return node
+ };
+ function draw(){
+   root.replaceChildren();
+   let doc;
+   try{doc=JSON.parse(editor.value)}catch{return}
+   if(!doc?.triggers||!doc?.jobs)return;
+   const update=()=>{editor.value=JSON.stringify(doc,null,2)};
+   function field(row,name,obj,key,initial,kind='text'){
+     const label=make(row,'label',name);
+     const input=make(label,'input');input.type=kind;
+     const value=obj[key]??initial;
+     if(kind==='checkbox'){label.className='row';input.checked=Boolean(value)}
+     else input.value=Array.isArray(value)?value.join(', '):value;
+     input.onchange=()=>{
+       let v=kind==='checkbox'?input.checked:kind==='number'?Number(input.value):input.value;
+       if(Array.isArray(initial))v=v.split(',').map(s=>s.trim()).filter(Boolean);
+       if(v===''||Array.isArray(v)&&!v.length)delete obj[key];else obj[key]=v;
+       update()
+     }
+   }
+   function line(parent){const row=make(parent,'div');row.className='row';return row}
+   const prefs=line(root);
+   field(prefs,'Параллельность',doc,'parallel',4,'number');
+   field(prefs,'Обязательные проверки',doc,'required',[]);
+   field(prefs,'Отменять устаревшие',doc,'cancel_stale',true,'checkbox');
+   field(prefs,'Приоритет PR',doc,'prefer_pr',true,'checkbox');
+   make(root,'h3','События');
+   for(const [event,name,defaults] of [
+      ['push','Push',{}],['pull_request','Pull request',{target:'main'}],['tag','Тег',{pattern:'v*'}],
+      ['manual','Вручную',{}],['schedule','Расписание',{cron:'0 3 * * *',timezone:'UTC',branch:'main'}],
+      ['api','API',{}],['webhook','Вебхук',{}],['pipeline','После пайплайна',{after:'push',status:'success'}]]){
+     const details=make(root,'details'),rule=doc.triggers[event]||defaults;
+     const title=make(details,'summary');
+     function refresh(){title.textContent=name+(doc.triggers[event]&&rule.enabled!==false?' · включено':' · отключено')}
+     refresh();
+     const row=line(details);
+     const label=make(row,'label','Включить');label.className='row';
+     const enabled=make(label,'input');enabled.type='checkbox';enabled.checked=!!doc.triggers[event]&&rule.enabled!==false;
+     function sync(){doc.triggers[event]=rule;rule.enabled=enabled.checked;refresh();update()}
+     row.addEventListener('change',sync);
+     field(row,'Подтверждение',rule,'approval',false,'checkbox');
+     for(const key of Object.keys(defaults))field(row,key,rule,key,defaults[key]);
+     if(event!=='tag'&&event!=='schedule')field(row,'Ветки',rule,'branches',[]);
+     if(event==='pull_request')field(row,'Действия',rule,'actions',[]);
+     if(['push','pull_request','tag'].includes(event))field(row,'Пути',rule,'paths',[]);
+     if(['api','webhook','manual'].includes(event))field(row,'Параметры',rule,'inputs',[]);
+   }
+   make(root,'h3','Задания');
+   for(const [name,job] of Object.entries(doc.jobs)){
+     const d=make(root,'details');make(d,'summary',name);
+     const row=line(d);
+     field(row,'Раннер',job,'runner','linux');field(row,'Зависимости',job,'needs',[]);
+     field(row,'События',job,'on',[]);field(row,'Подтверждение',job,'approval',false,'checkbox');
+     field(d,'Команда',job,'run','');
+     const caps=line(d);
+     field(caps,'CPU, с',job,'cpu',180,'number');field(caps,'Память, МиБ',job,'memory',512,'number');
+     field(caps,'Тайм-аут, с',job,'timeout',300,'number');
+     const del=make(d,'button','Убрать задание');del.type='button';
+     del.onclick=()=>{delete doc.jobs[name];update();draw()}
+   }
+   const add=make(root,'button','Добавить задание');add.type='button';
+   add.onclick=()=>{
+     const name=prompt('Имя задания');
+     if(name&&/^[a-zA-Z0-9._-]{1,64}$/.test(name)&&!(name in doc.jobs)){
+       doc.jobs[name]={runner:'linux',run:'sh .rattleforge/workflow.sh'};update();draw()
+     }
+   }
+ }
+ draw();editor.oninput=draw;
+})();
+"###;

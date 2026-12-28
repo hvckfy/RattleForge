@@ -306,4 +306,7 @@ main:has(.issue-editor) .danger-zone{padding:14px 0;border:none;border-top:1px s
 .subject strong{max-width:45%;background:var(--hover);color:var(--link);padding:2px 6px;border-radius:4px;font-size:12px}
 @media(max-width:850px){.repo-commands{width:100%}.finder{margin-right:auto}.found{left:0;right:auto}.repo-commands .tool-tip{display:none}}
 @media(max-width:500px){.finder{width:100%}.finder input{flex:1}.ref-menu .popup{left:50%;right:auto;transform:translateX(-50%);width:240px}}
+.pipelines{margin:18px 0;padding:16px;border:1px solid var(--line);border-radius:10px}
+.pipelines .stack{max-width:none}.pipelines textarea{font:13px/1.6 monospace;tab-size:2}
+.pipelines summary{cursor:pointer;color:var(--link);padding:8px 0}.pipelines form{margin:10px 0}.pipelines span{flex:1;overflow-wrap:anywhere}
 "#;
