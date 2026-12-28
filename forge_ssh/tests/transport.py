@@ -99,6 +99,9 @@ def exercise(helper, root, db):
     with db:
         db.execute("UPDATE rf_members SET can_write=1 WHERE repo_id=1 AND user_id=2")
     git(root, reader, "-C", "copy", "push", "origin", "HEAD:main")
+    git(root, reader, "-C", "copy", "push", "origin", "HEAD:second")
+    check(db.execute("SELECT user_id,key_id,count(*) FROM rf_push_commits GROUP BY user_id,key_id ORDER BY user_id").fetchall()
+          == [(1, 1, 1), (2, 2, 1)], "SSH push attribution or branch deduplication failed")
     head = git(root, reader, "-C", "copy", "rev-parse", "HEAD")
     check(git(root, owner, "ls-remote", URL, "refs/heads/main").split()[0] == head,
           "Push from a newly granted writer did not reach main")

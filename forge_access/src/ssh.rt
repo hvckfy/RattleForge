@@ -185,3 +185,26 @@ mod tests {
         assert_eq!(resolve(&mut a.db.lock().unwrap(), fresh, &b, "admin", "Private"), Err(Error::Denied));
     }
 }
+
+/// Only the forced command calls this after Git accepted a ref update.
+pub fn record_push(path: &str, key: i64, repo: i64, commits: &[String]) -> Result<(), Error> {
+    let mut db = existing(path)?;
+    for batch in commits.chunks(256) {
+        let mut tx = db.transaction()?;
+        for oid in batch {
+            tx.execute("INSERT INTO rf_push_commits(user_id,repo_id,key_id,oid,day)
+                SELECT user_id,?,id,?,unixepoch()/86400 FROM rf_ssh_keys WHERE id=?
+                ON CONFLICT DO NOTHING", &[Value::Integer(repo), text(oid), Value::Integer(key)])?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+pub fn push_marker(path: &str) -> Result<String, Error> {
+    let rows = existing(path)?.query("SELECT hex(randomblob(16))", &[])?;
+    match one(&rows)? {
+        [Value::Text(n)] => Ok(format!("{}@push.invalid", n)),
+        _ => Err(Error::Unavailable),
+    }
+}

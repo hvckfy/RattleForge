@@ -598,6 +598,9 @@ def main():
             owner, member = accounts(password)
             projects(owner, member, root)
             check('name="email"' in owner.request("/activity"), "Activity form missing")
+            profile = owner.request("/profile")
+            check(365 <= profile.count('<li class="level') <= 371 and 'name="email"' not in profile,
+                  "Expected automatic yearly SSH activity")
             activity(owner, 3)
             activity(owner, 0, "ALICE@example.invalid")
             activity(member, 0)

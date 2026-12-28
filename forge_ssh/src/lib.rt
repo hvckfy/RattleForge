@@ -81,7 +81,19 @@ pub fn run(args: &[String]) -> Result<(), Error> {
             let path = forge_git::repo_path(&format!("{}/repos", data), repo.id).map_err(|_| Error::Denied)?;
             forge_git::check_repo_path(&path).map_err(|_| Error::Denied)?;
             let protocol = env::var("GIT_PROTOCOL").unwrap_or_else(|_| String::new());
-            transport::run(&path, request.write, &protocol)
+            if !request.write { return transport::run(&path, false, &protocol, ""); }
+            let marker = forge_access::push_marker(&db).unwrap_or_default();
+            let before = forge_git::branches(&path);
+            transport::run(&path, true, &protocol, &marker)?;
+            // A reporting failure must never turn an accepted push into a retry.
+            if let Ok(refs) = before {
+                if !marker.is_empty() {
+                    if let Ok(oids) = forge_git::pushed(&path, &marker, &refs) {
+                        let _ = forge_access::record_push(&db, id, repo.id, &oids);
+                    }
+                }
+            }
+            Ok(())
         },
         _ => Err(Error::Denied),
     }

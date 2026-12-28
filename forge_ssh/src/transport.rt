@@ -4,7 +4,7 @@ use crate::Error;
 use rattle_process::{Command, Group, Progress, Stdio, signal, status};
 use std::time::{Duration, Instant};
 
-fn git(path: &str, write: bool, protocol: &str) -> Command {
+fn git(path: &str, write: bool, protocol: &str, marker: &str) -> Command {
     let mut command = Command::new(b"/usr/bin/git");
     // Command starts with an empty environment. Do not copy SSH, shell or
     // arbitrary Git configuration variables from the incoming session.
@@ -24,6 +24,11 @@ fn git(path: &str, write: bool, protocol: &str) -> Command {
         .arg(b"-c").arg(b"receive.fsckObjects=true")
         .arg(b"-c").arg(b"receive.autogc=false");
     if write {
+        if !marker.is_empty() {
+            command.env(b"GIT_COMMITTER_NAME", b"RattleForge")
+                .env(b"GIT_COMMITTER_EMAIL", marker.as_bytes())
+                .arg(b"-c").arg(b"core.logAllRefUpdates=always");
+        }
         command.arg(b"receive-pack");
     } else {
         if matches!(protocol, "version=1" | "version=2") {
@@ -35,10 +40,10 @@ fn git(path: &str, write: bool, protocol: &str) -> Command {
     command
 }
 
-pub(crate) fn run(path: &str, write: bool, protocol: &str) -> Result<(), Error> {
+pub(crate) fn run(path: &str, write: bool, protocol: &str, marker: &str) -> Result<(), Error> {
     let now = Instant::try_now().map_err(|_| Error::Unavailable)?;
     let deadline = now.checked_add(Duration::from_secs(1800)).ok_or(Error::Unavailable)?;
-    let mut child = git(path, write, protocol).spawn().map_err(|_| Error::Unavailable)?;
+    let mut child = git(path, write, protocol, marker).spawn().map_err(|_| Error::Unavailable)?;
     match child.wait_until(Some(deadline)) {
         Ok(Progress::Exited(code)) => {
             if status::success(code) { return Ok(()); }
@@ -56,8 +61,8 @@ pub(crate) fn run(path: &str, write: bool, protocol: &str) -> Result<(), Error> 
 #[test]
 fn argument_vectors_are_fixed_except_for_the_resolved_path() {
     let path = "/srv/rattle/repos/91.git";
-    let push = git(path, true, "").argv();
-    let fetch = git(path, false, "version=2").argv();
+    let push = git(path, true, "", "test@push.invalid").argv();
+    let fetch = git(path, false, "version=2", "").argv();
     assert_eq!(push[0].as_slice(), b"/usr/bin/git");
     assert_eq!(push[push.len()-2].as_slice(), b"receive-pack");
     assert_eq!(push[push.len()-1].as_slice(), path.as_bytes());

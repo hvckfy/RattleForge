@@ -38,3 +38,35 @@ pub fn activity(repo: &str, author_email: &str, today: i64) -> Result<Vec<i64>, 
     }
     Ok(days)
 }
+
+/// Count only new history from refs accepted by this specific receive-pack.
+pub fn pushed(repo: &str, marker: &str, before: &[crate::Branch]) -> Result<Vec<String>, Error> {
+    let mut logs = repository(repo)?;
+    logs.arg(b"log").arg(b"-g").arg(b"--all").arg(b"--max-count=4096")
+        .arg(b"--format=%H %ge").arg(b"--no-patch").arg(b"--");
+    let raw = run(&logs, MAX_LIST_BYTES)?;
+    let mut revisions = String::new();
+    for line in text(&raw)?.lines() {
+        if let Some((oid, who)) = line.split_once(' ') {
+            if who == marker && crate::valid_oid(oid) {
+                revisions.push_str(oid);
+                revisions.push('\n');
+            }
+        }
+    }
+    if revisions.is_empty() { return Ok(Vec::new()); }
+    for branch in before {
+        revisions.push('^');
+        revisions.push_str(&branch.oid);
+        revisions.push('\n');
+    }
+    let mut cmd = repository(repo)?;
+    cmd.arg(b"rev-list").arg(b"--stdin");
+    let bytes = crate::process::run_input(&cmd, revisions.as_bytes(), 8*1024*1024)?;
+    let mut commits = Vec::new();
+    for oid in text(&bytes)?.lines() {
+        if !crate::valid_oid(oid) { return Err(Error::InvalidData); }
+        commits.push(String::from(oid));
+    }
+    Ok(commits)
+}

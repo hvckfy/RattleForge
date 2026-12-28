@@ -18,6 +18,7 @@ pub struct ActivityProfile {
     pub last: String,
     pub repos: Vec<crate::Repo>,
     pub counts: Vec<i64>,
+    pub pushes: Vec<i64>,
     pub completed: usize,
     pub fresh: usize,
     pub total: usize,
@@ -250,7 +251,7 @@ impl Access {
                 name: String::from(name), own, email: if own { email.clone() } else { String::new() },
                 share, configured, generation: if own { *generation } else { 0 }, today: *today,
                 first: first.clone(), last: last.clone(), repos: Vec::new(),
-                counts: vec![0i64; ACTIVITY_DAYS], completed: 0, fresh: 0, total: 0, pending: Vec::new(),
+                pushes: Vec::new(), counts: vec![0i64; ACTIVITY_DAYS], completed: 0, fresh: 0, total: 0, pending: Vec::new(),
             };
             let mut after = 0i64;
             loop {
@@ -292,6 +293,19 @@ impl Access {
                         profile.total += 1;
                     }
                     if cached.len()<256 { break; }
+                }
+            }
+            if own {
+                let length = 365 + (*today + 4) % 7;
+                let start = *today - length + 1;
+                profile.pushes = vec![0i64; length as usize];
+                let rows = tx.query("SELECT c.day,count(*) FROM rf_push_commits c
+                    JOIN rf_visible v ON v.id=c.repo_id AND v.viewer_id=c.user_id
+                    WHERE c.user_id=? AND c.day BETWEEN ? AND ? GROUP BY c.day",
+                    &[Value::Integer(actor.id),Value::Integer(start),Value::Integer(*today)])?;
+                for row in &rows {
+                    let [Value::Integer(day), Value::Integer(n)] = row.as_slice() else { return Err(Error::Unavailable); };
+                    profile.pushes[(*day - start) as usize] = *n;
                 }
             }
             Ok(profile)

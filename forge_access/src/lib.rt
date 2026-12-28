@@ -15,7 +15,7 @@ mod tests;
 
 pub use accounts::ActivityProfile;
 pub use mcp_account::{McpAccountAuth, McpReadGrant, McpRepo};
-pub use ssh::{SshKey, ssh_key_id, ssh_repo, valid_ed25519};
+pub use ssh::{push_marker, record_push, SshKey, ssh_key_id, ssh_repo, valid_ed25519};
 use fang_api_auth::{ApiToken, TokenKey};
 use fang_password::{PasswordGate, PasswordHash, MEMORY_KIB};
 use fang_sqlite::{Connection, Transaction, Value};

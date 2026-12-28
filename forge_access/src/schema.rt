@@ -8,6 +8,12 @@ use fang_sqlite::{Connection, Transaction, Value};
 pub(crate) fn migrate(db: &mut Connection) -> Result<(), Error> {
     let mut tx = db.transaction()?;
     tx.execute("CREATE TABLE IF NOT EXISTS rf_access_schema(version INTEGER PRIMARY KEY) STRICT", &[])?;
+    tx.execute("CREATE TABLE IF NOT EXISTS rf_push_commits(
+        user_id INTEGER NOT NULL REFERENCES rf_users(id) ON DELETE CASCADE,
+        repo_id INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
+        key_id INTEGER NOT NULL, oid TEXT NOT NULL, day INTEGER NOT NULL,
+        PRIMARY KEY(user_id,repo_id,oid)) STRICT", &[])?;
+    tx.execute("CREATE INDEX IF NOT EXISTS rf_push_days ON rf_push_commits(user_id,day)", &[])?;
     let versions = tx.query("SELECT version FROM rf_access_schema", &[])?;
     match versions.as_slice() {
         [] => {

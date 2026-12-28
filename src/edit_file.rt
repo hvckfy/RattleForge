@@ -80,9 +80,9 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, post: bool) -> Reply {
     }
     let content = git::editable_file(&repo, &branch, &at, &path).map_err(fail)?;
     let title = s(v.en, "Редактировать файл", "Edit file");
-    let html = format!(r#"<h1>{}</h1><p><code>{}</code> · <strong>{}</strong> · <code>{}</code></p>
-<form class="stack" method="post" enctype="multipart/form-data" action="{}/edit?ref={}&amp;path={}&amp;at={}&amp;repo_id={}">
-<label>{}<textarea class="file-editor" name="content" rows="22" spellcheck="false" wrap="soft">
+    let html = format!(r#"<div class="editor-heading"><small>{}</small><h1>{}</h1><strong>{}</strong><code>{}</code></div>
+<form class="stack edit-form" method="post" enctype="multipart/form-data" action="{}/edit?ref={}&amp;path={}&amp;at={}&amp;repo_id={}">
+<label class="editor-pane"><span>{}</span><textarea class="file-editor" autocapitalize="off" autocomplete="off" autocorrect="off" name="content" rows="14" spellcheck="false" wrap="soft">
 {}</textarea></label>
 <small>{}</small><label>{}<input name="message" maxlength="240" required></label>
 <div class="row"><button class="primary">{}</button><a class="btn" href="{}">{}</a></div></form>"#,

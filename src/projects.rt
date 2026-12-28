@@ -142,7 +142,18 @@ fn preview(en: bool, bytes: &[u8], markdown: bool) -> String {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return String::from(crate::i18n::s(en, "<p>Предпросмотр доступен для текста UTF-8.</p>", "<p>Preview is available for UTF-8 text.</p>"));
     };
-    if !markdown { return format!("<pre><code>{}</code></pre>", h(text)); }
+    if !markdown {
+        let mut out = String::from(r#"<pre class="source" tabindex="0"><code>"#);
+        if text.lines().take(20001).count() > 20000 {
+            out.push_str(&h(text));
+        } else {
+            for line in text.lines() {
+                out.push_str(&format!("<span>{}</span>", h(line)));
+            }
+        }
+        out.push_str("</code></pre>");
+        return out;
+    }
     // A small text-only Markdown subset. Never interpret repository HTML.
     let mut html = String::new();
     let mut code = false;
@@ -292,13 +303,21 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
     if file {
         match git::blob(&store, oid, &path) {
             Ok(raw) => {
+                let lines = raw.iter().filter(|b| **b == 10).count() + if raw.is_empty() || raw.ends_with(b"\n") { 0 } else { 1 };
+                body.push_str(&format!(r#"<div class="file-frame"><div class="file-bar"><b>{}</b><small>{} {} · {} B</small>"#,
+                    h(path.rsplit_once('/').map(|(_,name)| name).unwrap_or(path.as_str())), crate::i18n::s(en,"Строк","Lines"), lines, raw.len()));
+                if !raw.contains(&0) && std::str::from_utf8(&raw).is_ok() {
+                    body.push_str(&format!(r#"<label class="wrap-source"><input type="checkbox">{}</label>"#, crate::i18n::s(en,"Перенос строк","Wrap lines")));
+                }
                 if repo.write && git::editor_text(&raw) {
                     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
                     if git::tree(&store, oid, parent).map(|list| list.iter().any(|e| e.name == name && e.kind == "blob" && (e.mode == "100644" || e.mode == "100755"))).unwrap_or(false) {
                         body.push_str(&crate::icons::tool(&format!("{}/edit?ref={}&path={}&at={}",root,branch,url(&path),oid),"edit",crate::i18n::s(en, "Редактировать файл", "Edit file"),false));
                     }
                 }
+                body.push_str("</div>");
                 body.push_str(&preview(en, &raw, false));
+                body.push_str("</div>");
             },
             Err(git::Error::Limit) => body.push_str(crate::i18n::s(en, "<p>Предпросмотр доступен для файлов до 1 МиБ.</p>", "<p>Preview is available for files up to 1 MiB.</p>")),
             Err(git::Error::Git) => body.push_str(crate::i18n::s(en, "<p>Файл недоступен в этой ветке. Выберите «Файлы», чтобы перейти в корень.</p>", "<p>This file is not available on this branch. Select Files to return to the root.</p>")),

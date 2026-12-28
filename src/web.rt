@@ -199,7 +199,7 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/board",
         "/:owner/:project/issues/:number", "/:owner/:project/pulls", "/:owner/:project/pulls/:number",
         "/:owner/:project/actions", "/:owner/:project/actions/:number", "/:owner/:project/runners"];
-    let post = ["/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/:owner/:project/board","/preferences", "/profile", "/activity", "/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new", "/runners", "/server-runners",
+    let post = ["/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/:owner/:project/board","/preferences", "/activity", "/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new", "/runners", "/server-runners",
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/issues/:number",
         "/:owner/:project/pulls", "/:owner/:project/pulls/:number/comment", "/:owner/:project/pulls/:number/merge",
         "/:owner/:project/actions", "/:owner/:project/actions/:number", "/:owner/:project/runners"];

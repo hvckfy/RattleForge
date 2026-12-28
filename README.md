@@ -25,6 +25,10 @@ point it at existing Forgejo storage.
   to the visible branch. A changed branch tip cannot silently overwrite a push.
   See [Git limits](forge_git/README.md).
 - On your profile, choose English or Russian and light, dark or system appearance.
+  Your private calendar counts new commits sent via your SSH keys by UTC
+  push date across currently accessible repositories. A commit counts once
+  per project. This measures delivery, not authorship. Older pushes without
+  attribution and HTTPS pushes are excluded. Upgrade both server and SSH helper.
   Other people’s file names, issue text, commit messages and custom board column
   names are displayed as written, never translated.
 - Owners can remove a project in **Repository settings**, after typing its full
