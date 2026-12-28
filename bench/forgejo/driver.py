@@ -278,7 +278,13 @@ def main():
     comment,verify,refresh=issue_work()
     mixed_reads_and_writes(get,comment,verify,refresh)
     transfers(w,oid)
+    # Baseline is complete before optional diagnostics. Host snapshots its disk
+    # footprint before sending go; a probe cannot change the measured workload.
     emit(phase="complete")
+    if len(sys.argv)==3 and sys.argv[2]=="kanban-probe":
+        barrier()
+        from kanban_probe import probe
+        emit(phase="kanban-probe",evidence=probe(KIND,req,post,Form,CTX.get("repo_generation")))
 if __name__=="__main__":
     try:main()
     except Exception:

@@ -13,6 +13,7 @@ import threading
 import time
 from contextlib import contextmanager
 from protocol import PROFILE,SCHEMA,ROSTER,MEM_KEYS,digest,identity,receipt,timed,memory,require,hexid,disk
+from kanban_probe import validate_probe
 
 HERE = Path(__file__).resolve().parent
 IN = Path(os.environ["RUNNER_TEMP"])/"forge-input"
@@ -147,7 +148,7 @@ class Client:
     def finish(self):
         require(not self.buf and self.p.wait(timeout=15)==0,"Invalid client completion")
         require(not self.p.stdout.read(1),"Unexpected client output after completion")
-def block(root, which, idx, cert, facts, identity_hash, rc, profile_limits):
+def block(root, which, idx, cert, facts, identity_hash, rc, profile_limits, kanban_probe):
     inst=root/f"{which}-{idx}"
     state=inst/"state"; client=inst/"client"; local=inst/"config"; inst.mkdir()
     for p in (state,client,local):p.mkdir(mode=0o700)
@@ -218,7 +219,9 @@ MODE = console
         client_name="rf-bench-"+secrets.token_hex(12)
         cli=["docker","run","--rm","-i","--name",client_name,"--network",f"container:{c}","--cpuset-cpus",CSV(CPU[2:4]),*common,
              "-v",f"{client}:/state:rw","-v",f"{cert/'cert.pem'}:/ca.pem:ro","-v",f"{HERE/'driver.py'}:/opt/driver.py:ro",
+             "-v",f"{HERE/'kanban_probe.py'}:/opt/kanban_probe.py:ro",
              "-w","/state",IMAGE,"python3","-u","/opt/driver.py",which]
+        if kanban_probe:cli.append("kanban-probe")
         with Client(cli,client_name) as proc:
             read,ack=proc.read,proc.ack
             require(read(45).get("phase")=="waiting","No startup barrier")
@@ -249,10 +252,22 @@ MODE = console
                 data["windows"].append({**result,**costs,"postcondition":"verified"})
                 ack()
             require(read(15)=={"phase":"complete"},"Unexpected extra or incomplete windows")
-            proc.finish()
             require(digest(IN/which)==subject_hash and checked_limits(cg,pid,CPU[:2])==server_limits,"Server identity or bounds changed")
             data["final_data"]=size(state);disk(data["seeded_data"]);disk(data["final_data"])
             data["complete"]=True
+            if kanban_probe:
+                # The full timed roster passed; nothing the diagnostic does
+                # later enters a timing or size receipt or changes admission.
+                try:
+                    ack()
+                    diagnostic=read(150)
+                    require(set(diagnostic)=={"phase","evidence"} and diagnostic["phase"]=="kanban-probe","Invalid optional diagnostic")
+                    evidence=validate_probe(which,diagnostic["evidence"])
+                    proc.finish()
+                    data["kanban_probe"]=evidence
+                except Exception:
+                    data["kanban_probe"]={"status":"kanban_probe_unavailable","timed":False}
+            else:proc.finish()
             save(f"{idx:02d}-{which}.json",data)
             return initial["oid"]
     finally:
@@ -260,10 +275,13 @@ MODE = console
 def main():
     facts=json.loads((OUT/"identity.json").read_text()); identity_hash=digest(OUT/"identity.json")
     identity(facts,os.environ["GITHUB_SHA"],os.environ["GITHUB_RUN_ID"],os.environ["GITHUB_RUN_ATTEMPT"])
+    flag=os.environ.get("KANBAN_PROBE","false")
+    require(flag in ("true","false"),"Invalid optional diagnostic flag")
+    kanban_probe=(flag=="true")
     seed=int(os.environ["GITHUB_RUN_ID"]); orders=[["rattleforge","forgejo"],["forgejo","rattleforge"]]*2
     random.Random(seed).shuffle(orders)
     save("environment.json",{"schema":SCHEMA,"identity_sha256":identity_hash,"workflow_sha":facts["workflow_sha"],"run":facts["run"],"attempt":facts["attempt"],"cpuinfo":run("lscpu","--json"),"kernel":run("uname","-srmo"),"cpus":CPU,"orders":orders,"seed":seed,
-        "profile":PROFILE,
+        "profile":PROFILE,"kanban_probe":kanban_probe,
         "image_id":run("docker","image","inspect",IMAGE,"-f","{{.Id}}")})
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as d:
         root=Path(d);cert=root/"tls";cert.mkdir()
@@ -271,7 +289,7 @@ def main():
             "-keyout",cert/"key.pem","-out",cert/"cert.pem")
         oid=None;baseline_limits={}
         for i,pair in enumerate(orders):
-            for target in pair:oid=block(root,target,i,cert,facts,identity_hash,oid,baseline_limits)
+            for target in pair:oid=block(root,target,i,cert,facts,identity_hash,oid,baseline_limits,kanban_probe)
     run("python3", HERE/"report.py")
 if __name__=="__main__":
     try:main()

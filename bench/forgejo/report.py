@@ -6,6 +6,7 @@ from pathlib import Path
 from statistics import median
 import sys
 from protocol import SCHEMA,PROFILE,PRODUCTS,ROSTER,identity,hexid,digest,require,exact_int,finite,roster_key,timed,memory,disk
+from kanban_probe import validate_probe
 OUT=Path("bench-output")
 def obj(pairs):
     out={}
@@ -76,11 +77,18 @@ def main():
         else:
             require(type(image["amd64_manifest"]) is str and image["amd64_manifest"].startswith("sha256:") and hexid(image["amd64_manifest"][7:],64)
                 and exact_int(image["registry_layer_bytes"],1) and exact_int(image["config_bytes"],1),"Invalid OCI size receipt")
-    pairs=[];groups={};first_oid=None;first_limits=None;baselines=[];rss_unavailable=[]
+    pairs=[];groups={};first_oid=None;first_limits=None;baselines=[];rss_unavailable=[];kanban=[]
+    require(type(manifest["kanban_probe"]) is bool,"Missing diagnostic flag")
     for i,order in enumerate(orders):
         data={s:read(OUT/f"{i:02d}-{s}.json") for s in order}
         for s,row in data.items():
             check_row(row,i,s,facts,source,cpus)
+            if manifest["kanban_probe"]:
+                # This lane is explicitly non-ranking. Invalid diagnostics do not
+                # erase complete, unrelated paired benchmark receipts.
+                try:e=validate_probe(s,row["kanban_probe"])
+                except Exception:e={"status":"kanban_probe_unavailable","timed":False}
+                kanban.append({"pair":i,"product":s,"evidence":e})
             if first_oid is None:first_oid=row["fixture_oid"];first_limits=row["limits"]
             require(row["fixture_oid"]==first_oid and row["limits"]==first_limits,"Fixture or limits differ across pairs")
         a,b=(data[k] for k in PRODUCTS)
@@ -111,7 +119,7 @@ def main():
                 "forgejo_median":median(b for a,b in nums),"median_paired_difference_pct":median(ratios) if len(ratios)==4 else None,
                 "observed_paired_range_pct":[min(ratios),max(ratios)] if len(ratios)==4 else None})
     result={"schema":SCHEMA,"identity_sha256":source,"pairs":pairs,"seeded_baselines":baselines,"footprint":footprint,
-        "descriptive_only":summary,"unqualified":unqualified,"rss_unavailable":rss_unavailable,"excluded":["kanban","ssh","lfs","large pack","browser rendering"]}
+        "descriptive_only":summary,"unqualified":unqualified,"rss_unavailable":rss_unavailable,"kanban":{"comparison":"N/A: equivalent Forgejo card provisioning/move unverified","diagnostics":kanban},"excluded":["kanban","ssh","lfs","large pack","browser rendering"]}
     (OUT/"paired.json").write_text(json.dumps(result,indent=2,allow_nan=False))
     with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as out:
         print("### Paired loopback comparison\n",file=out)
@@ -122,7 +130,8 @@ def main():
             clients=r["concurrency"] or "—"
             print(f"|{r['scenario']}|{clients}|{r['metric']}|{r['rf_median']:.3f}|{r['forgejo_median']:.3f}|{value}|",file=out)
         print("\nActual executable, normalized gzip, archive and published OCI bytes are separate; see the attached footprint receipt.",file=out)
-        print("P99 is omitted below 1,000 observations per window. Kanban is excluded; no equivalent project-board fixture yet.",file=out)
+        print("P99 is omitted below 1,000 observations per window. Kanban: N/A; equivalent Forgejo project-board fixture not yet verified.",file=out)
+        if kanban:print("Optional untimed Kanban diagnostics are attached; their results do not affect the baseline.",file=out)
         if rss_unavailable:
             unavailable=sorted({f"{r['scenario']} / {r['concurrency']}" for r in rss_unavailable})
             print("\\nRSS unavailable (short windows, not ranked): "+", ".join(unavailable),file=out)

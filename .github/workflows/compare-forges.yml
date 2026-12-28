@@ -6,6 +6,10 @@ on:
         description: Published RattleForge tag (e.g. v0.1.0-alpha.1); server package only
         required: true
         type: string
+      kanban_probe:
+        description: Optional untimed Kanban fixture/schema discovery (no ranking)
+        default: false
+        type: boolean
 permissions:
   contents: read
 concurrency:
@@ -25,6 +29,8 @@ jobs:
           RATTLE_RELEASE: ${{ inputs.rattle_release }}
         run: bash bench/forgejo/prepare.sh
       - name: Run paired local comparisons
+        env:
+          KANBAN_PROBE: ${{ inputs.kanban_probe }}
         run: python3 bench/forgejo/compare.py
       - name: Upload measurements, never work directories
         if: always()
