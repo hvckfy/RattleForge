@@ -104,7 +104,7 @@ def exercise(base, server):
     git(work, "add", "file.bin")
     git(work, "commit", "-m", "Binary transfer")
     git(work, "push", url, "main", auth=writer)
-    for version in (0, 2):
+    for version in (0, 1, 2):
         clone = base / f"reader{version}"
         git(base, "clone", url, clone, auth=reader, version=version)
         assert (clone / "file.bin").read_bytes() == payload
@@ -118,6 +118,12 @@ def exercise(base, server):
     git(clone, "pull", "--ff-only", auth=reader)
     assert git(clone, "rev-parse", "HEAD") == git(work, "rev-parse", "HEAD")
 
+    bare, = (base / "repos").glob("*.git")
+    git(bare, "config", "http.uploadpack", "false")
+    request(PROJECT + "/git-upload-pack", 403, reader, b"0000",
+            **{"Content-Type": "application/x-git-upload-pack-request"})
+    git(bare, "config", "--unset", "http.uploadpack")
+
     server.stdin.write(b"r")
     server.stdin.flush()
     assert message(server) == "revoked"
@@ -129,7 +135,6 @@ def exercise(base, server):
     (work / "large.bin").write_bytes(os.urandom(7 * 1024 * 1024))
     git(work, "add", "large.bin")
     git(work, "commit", "-m", "Beyond response limit")
-    bare, = (base / "repos").glob("*.git")
     git(work, "push", bare, "main")
     git(base, "clone", url, base / "oversize", auth=writer, fails=True)
 

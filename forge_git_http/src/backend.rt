@@ -1,9 +1,24 @@
 use crate::{Endpoint, Grant, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, cgi};
 use fang::{Request, Status};
 use rattle_process::{Buffer, Child, Command, Group, Keep, Progress, Stdio, signal, status};
+use std::fs::File;
+use std::io::Read;
 use std::time::{Duration, Instant};
 
-const CAPTURE: usize = MAX_RESPONSE_BYTES + cgi::MAX_HEADERS;
+// Only skip CGI for the ordinary bare repositories created by the service.
+// Let Git interpret any custom sections (including HTTP service switches,
+// includes and worktree configuration), unusual syntax or oversized files.
+fn standard_config(repo: &str) -> bool {
+    let mut bytes = Vec::new();
+    let file = match File::open(format!("{}/config", repo).as_str()) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    if file.take(65537).read_to_end(&mut bytes).is_err() || bytes.len() > 65536 { return false; }
+    let text = match std::str::from_utf8(&bytes) { Ok(s) => s, Err(_) => return false };
+    text.starts_with("[core]\n") && !text.contains('\\') && text.lines().all(|line|
+        !line.contains('[') || line == "[core]" || line == "[receive]")
+}
 
 fn cancel(child: &mut Child) {
     drop(child.take_stdin());
@@ -15,12 +30,12 @@ fn cancel(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn capture(req: &Request, cmd: &Command, input: &[u8]) -> Result<Vec<u8>, Status> {
+fn capture(req: &Request, cmd: &Command, input: &[u8], limit: usize) -> Result<Vec<u8>, Status> {
     if req.interruption().is_some() { return Err(Status::ServiceUnavailable); }
     let now = Instant::try_now().map_err(|_| Status::ServiceUnavailable)?;
     let end = now.checked_add(Duration::from_secs(30)).ok_or(Status::ServiceUnavailable)?;
     let mut child = cmd.spawn().map_err(|_| Status::ServiceUnavailable)?;
-    let mut out = Buffer::new(Keep::Head(CAPTURE));
+    let mut out = Buffer::new(Keep::Head(limit));
     let mut err = Buffer::new(Keep::Nothing);
     let mut remaining = input;
     loop {
@@ -36,7 +51,7 @@ fn capture(req: &Request, cmd: &Command, input: &[u8]) -> Result<Vec<u8>, Status
         let next = now.checked_add(Duration::from_millis(250)).unwrap_or(end);
         let deadline = if next < end { next } else { end };
         match child.communicate_with_input(&mut remaining, &mut out, &mut err, Some(deadline)) {
-            Ok(Progress::TimedOut) if out.total() <= CAPTURE as u64 => continue,
+            Ok(Progress::TimedOut) if out.total() <= limit as u64 => continue,
             Ok(Progress::Exited(code)) => {
                 if !status::success(code) || out.total() != out.bytes().len() as u64 {
                     return Err(Status::BadGateway);
@@ -55,10 +70,6 @@ pub(crate) fn execute(req: &Request, root: &str, grant: &Grant, endpoint: Endpoi
     protocol: Option<&[u8]>, body: &[u8]) -> Result<Vec<u8>, Status> {
     let repo = forge_git::repo_path(root, grant.id).map_err(|_| Status::ServiceUnavailable)?;
     forge_git::check_repo_path(&repo).map_err(|_| Status::ServiceUnavailable)?;
-    // The path below root comes only from the authorized numeric ID.
-    let mut path = String::from(&repo.as_str()[root.len()..]);
-    path.push_str(endpoint.suffix());
-    let method: &[u8] = if endpoint.discovery() { b"GET" } else { b"POST" };
     let mut cmd = Command::new(b"git");
     cmd.cwd(b"/")
         .env(b"PATH", b"/usr/bin:/bin")
@@ -67,7 +78,24 @@ pub(crate) fn execute(req: &Request, root: &str, grant: &Grant, endpoint: Endpoi
         .env(b"GIT_CONFIG_NOSYSTEM", b"1")
         .env(b"GIT_TERMINAL_PROMPT", b"0")
         .env(b"GIT_NO_REPLACE_OBJECTS", b"1")
-        .env(b"GIT_HTTP_EXPORT_ALL", b"1")
+        .arg(b"-c").arg(b"core.hooksPath=/dev/null")
+        .stdin(Stdio::Pipe)
+        .stdout(Stdio::Pipe)
+        .stderr(Stdio::Pipe)
+        .group(Group::NewGroup);
+    if matches!(endpoint, Endpoint::Upload) && standard_config(&repo) {
+        // The authorized upload RPC already has a validated body and type.
+        // Pass packet lines directly and return the owned output buffer.
+        if let Some(value) = protocol { cmd.env(b"GIT_PROTOCOL", value); }
+        cmd.arg(b"upload-pack").arg(b"--strict").arg(b"--stateless-rpc").arg(repo.as_bytes());
+        return capture(req, &cmd, body, MAX_RESPONSE_BYTES);
+    }
+
+    // Discovery and receive-pack still need Git's HTTP service handling.
+    let mut path = String::from(&repo.as_str()[root.len()..]);
+    path.push_str(endpoint.suffix());
+    let method: &[u8] = if endpoint.discovery() { b"GET" } else { b"POST" };
+    cmd.env(b"GIT_HTTP_EXPORT_ALL", b"1")
         .env(b"GIT_HTTP_MAX_REQUEST_BUFFER", MAX_REQUEST_BYTES.to_string().as_bytes())
         .env(b"GIT_PROJECT_ROOT", root.as_bytes())
         .env(b"PATH_INFO", path.as_bytes())
@@ -78,17 +106,12 @@ pub(crate) fn execute(req: &Request, root: &str, grant: &Grant, endpoint: Endpoi
     if !endpoint.discovery() { cmd.env(b"CONTENT_TYPE", endpoint.request_type()); }
     if let Some(value) = protocol { cmd.env(b"HTTP_GIT_PROTOCOL", value); }
     let receive: &[u8] = if endpoint.writes() { b"http.receivepack=true" } else { b"http.receivepack=false" };
-    cmd.arg(b"-c").arg(b"core.hooksPath=/dev/null")
-        .arg(b"-c").arg(b"http.getanyfile=false")
+    cmd.arg(b"-c").arg(b"http.getanyfile=false")
         .arg(b"-c").arg(receive)
         .arg(b"-c").arg(b"receive.fsckObjects=true")
         .arg(b"-c").arg(b"receive.autoGC=false")
         .arg(b"-c").arg(b"receive.maxInputSize=8388608")
-        .arg(b"http-backend")
-        .stdin(Stdio::Pipe)
-        .stdout(Stdio::Pipe)
-        .stderr(Stdio::Pipe)
-        .group(Group::NewGroup);
-    let output = capture(req, &cmd, body)?;
+        .arg(b"http-backend");
+    let output = capture(req, &cmd, body, MAX_RESPONSE_BYTES + cgi::MAX_HEADERS)?;
     cgi::parse(&output, endpoint.response_type())
 }

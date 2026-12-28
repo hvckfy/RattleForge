@@ -61,10 +61,20 @@ def transfer(root, url, token):
     git("-C", "work", "-c", "user.name=Alice", "-c", "user.email=alice@example.invalid",
         "commit", "-m", "TLS transfer")
     git("-C", "work", "push", url, "main")
-    git("clone", "--template=", url, "clone")
-    check(git("-C", "clone", "rev-parse", "HEAD") == git("-C", "work", "rev-parse", "HEAD"),
-          "Cloned a different commit")
-    check((root / "clone/file.bin").read_bytes() == data, "Binary payload changed")
+    for version in (0, 1, 2):
+        client = f"clone-{version}"
+        git("-c", f"protocol.version={version}", "clone", "--template=", url, client)
+        check(git("-C", client, "rev-parse", "HEAD") == git("-C", "work", "rev-parse", "HEAD"),
+              "Cloned a different commit")
+        check((root / client / "file.bin").read_bytes() == data, "Binary payload changed")
+    git("-C", "work", "-c", "user.name=Alice", "-c", "user.email=alice@example.invalid",
+        "commit", "--allow-empty", "-m", "Incremental TLS fetch")
+    git("-C", "work", "push", url, "main")
+    for version in (0, 1, 2):
+        client = f"clone-{version}"
+        git("-C", client, "-c", f"protocol.version={version}", "fetch", "origin")
+        check(git("-C", client, "rev-parse", "origin/main") == git("-C", "work", "rev-parse", "HEAD"),
+              "Incremental fetch did not transfer the new commit")
 
 
 def exercise(root, server, origin, port, password):

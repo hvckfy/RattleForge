@@ -7,9 +7,14 @@ Git token when Git asks for credentials. Keep tokens out of URLs and logs.
 
 The adapter exposes two RPC services and their discovery requests. It
 checks access on every request and again after reading each POST. Both the
-advertisement and the RPC for receive-pack require write access. The CGI
-path is built from the database ID. Git receives a fresh environment with
-the authenticated user and the negotiated protocol version.
+advertisement and the RPC for receive-pack require write access. The repository
+path comes from the authorized database ID. Discovery and pushes use
+`git http-backend`. For standard bare repositories, the read RPC runs
+`git upload-pack --strict --stateless-rpc` directly with the validated
+protocol version in `GIT_PROTOCOL`. This avoids a waiting CGI process and
+the copy used to remove CGI response headers. Custom configuration sections,
+including HTTP switches and includes, fall back to the CGI path. Both paths
+use a fresh environment and the same cancellation and concurrency limits.
 
 The adapter buffers one exchange. Requests and responses each have an 8 MiB
 limit. The CGI header block has a separate 16 KiB limit. Two exchanges can
@@ -21,7 +26,7 @@ larger transfers. Disk growth and Git's CPU and memory need host-level limits.
 
 The Linux fixture opens an ephemeral loopback port and uses a temporary
 database, disposable accounts and system Git. It checks access, token
-revocation, binary push, v0 and v2 clone, pull and size limits. TLS and the
+revocation, binary push, v0, v1 and v2 clone, pull and size limits. TLS and the
 production proxy are outside this fixture.
 
 ```sh
