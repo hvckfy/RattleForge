@@ -595,6 +595,37 @@ def mcp(owner, member):
     rpc("tools/list", expected=401)
 
 
+def workspace(owner, root):
+    generation = project_generation(owner)
+    explore = PRIVATE + "/explore"
+    def tip(branch):
+        return git(root, "ls-remote", "origin", "refs/heads/" + branch).split()[0].decode()
+    def change(branch, src, dest, new="", delete=False):
+        target = PRIVATE + "/edit?" + urlencode({"ref": branch, "at": tip(branch), "path": src, "repo_id": generation})
+        fields = dict(destination=dest, branch=new, content="example: true", message="Edit fixture")
+        if delete:
+            fields["delete"] = "1"
+        return target, fields
+    owner.request("/notifications")
+    check("README.md" in owner.request(explore + "?mode=files&ref=main&q=README"), "File search")
+    check("README.md" in owner.request(explore + "?mode=code&ref=main&q=project"), "Code search")
+    for mode in ("graph", "history", "blame"):
+        owner.request(explore + "?ref=main&path=README.md&mode=" + mode)
+    owner.request(project_target(explore, generation), {"branch":"main", "protect":"1"}, redirect=explore+"?mode=rules")
+    owner.request(*change("main", "", "blocked.yml"), multiline=True, status=409)
+    owner.request(*change("main", "", "docs/demo.yml", "proposal"), multiline=True, redirect=PRIVATE+"/pulls/3")
+    owner.request(project_target(PRIVATE+"/pulls/3/merge", generation), {}, status=409)
+    owner.request(*change("proposal", "docs/demo.yml", "renamed.yml"), multiline=True,
+                  redirect=PRIVATE + "/file?ref=proposal&path=renamed.yml")
+    check(owner.request(explore+"?mode=raw&ref=proposal&path=renamed.yml") == "example: true", "Raw")
+    owner.request(*change("proposal", "renamed.yml", "renamed.yml", delete=True), multiline=True,
+                  redirect=PRIVATE + "?ref=proposal")
+    releases = PRIVATE + "/releases"
+    owner.request(project_target(releases,generation), {"tag":"v1.0", "branch":"main:"+tip("main"), "notes":"Fixture release"},
+                  multiline=True, redirect=releases)
+    check("Fixture release" in owner.request(releases), "Release missing")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -616,6 +647,7 @@ def main():
             review(owner, member, root)
             actions(owner, member, root)
             mcp(owner, member)
+            workspace(owner, root)
     print("RattleForge web smoke checks passed")
 
 

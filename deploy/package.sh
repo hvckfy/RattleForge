@@ -16,7 +16,7 @@ cp -r deploy/runner "$stage/$worker/deploy"
 cp README.md "$stage/$server/"
 mkdir -p "$stage/$server/docs/licenses"
 cp docs/web-interface.md "$stage/$server/docs/"
-cp docs/licenses/rattle-fang-favicon-Apache-2.0.txt "$stage/$server/docs/licenses/"
+cp docs/licenses/markdown-it-MIT.txt docs/licenses/rattle-fang-favicon-Apache-2.0.txt "$stage/$server/docs/licenses/"
 cp forge_ssh/README.md "$stage/$server/SSH.md"
 for service in "$server" "$worker"; do
   printf '%s\n' "$GITHUB_SHA" > "$stage/$service/REVISION"

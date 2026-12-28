@@ -267,6 +267,7 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
         }
         html.push_str(&format!(r#"<h2>{ui_0}</h2><pre>{}</pre><a href="{}/{}">{ui_1}</a>"#,
             h(&run.log), root, id, ui_0=crate::i18n::s(en,"Журнал","Log"), ui_1=crate::i18n::s(en,"Обновить","Refresh")));
+        if run.status=="queued" || run.status=="running" {html.push_str(r#"<script src="/refresh.js" defer></script>"#);}
         return render(v, Some(r), "Actions", &html);
     }
     let mut html = String::from("<h1>Actions</h1>");

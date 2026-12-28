@@ -1,0 +1,112 @@
+use crate::views::{page,base,h,url,mutation_path};
+use crate::web::{Viewer,Reply,optional,value,go,access};
+use crate::i18n::s;
+use fang::{ApplicationError as Error,Request,Response,Status};
+use forge_access::Repo;
+use forge_git as git;
+
+fn image(raw:&[u8])->Option<&'static [u8]> {
+    if raw.starts_with(b"\x89PNG\r\n\x1a\n"){Some(b"image/png")}
+    else if raw.starts_with(b"\xff\xd8\xff"){Some(b"image/jpeg")}
+    else if raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a"){Some(b"image/gif")}
+    else if raw.starts_with(b"RIFF") && raw.get(8..12)==Some(b"WEBP".as_slice()){Some(b"image/webp")}
+    else {None}
+}
+
+pub fn file_tools(en:bool,root:&str,branch:&str,path:&str,raw:&[u8])->(String,String) {
+    let target=format!("{}/explore?ref={}&amp;path={}&amp;mode=",root,branch,url(path));
+    let mut bar=format!(r#"<a href="{0}raw">Raw</a><a href="{0}history">{1}</a><a href="{0}blame">Blame</a>"#,target,s(en,"История","History"));
+    let mut preview=String::new();
+    if image(raw).is_some(){
+        preview=format!(r#"<div class="picture"><img src="{}image" alt="{}"></div>"#,target,h(path));
+    }else if !raw.contains(&0) && std::str::from_utf8(raw).is_ok(){
+        bar.push_str(&format!(r#"<button type="button" class="copy-file" hidden data-url="{}raw">{}</button>"#,target,s(en,"Копировать","Copy")));
+    }
+    (bar,preview)
+}
+
+pub fn tools(en:bool,r:&Repo,root:&str,branch:&str,oid:&str)->String{
+    let mut out=format!(r#"<div class="row find-tools"><a class="btn find-link" href="{0}/explore?ref={1}&amp;mode=files">{2} <kbd>T</kbd></a>
+<a class="btn" href="{0}/explore?ref={1}&amp;mode=graph">{3}</a>"#,root,branch,s(en,"Найти файл","Find file"),s(en,"Граф","Graph"));
+    if r.write {
+        out.push_str(&format!(r#"<a class="btn" href="{}/edit?ref={}&amp;at={}">+ {}</a>"#,root,branch,oid,s(en,"Новый файл","New file")));
+    }
+    out.push_str(r#"</div><script src="/browse.js" defer></script>"#);
+    out
+}
+
+pub fn browse(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
+    let en=v.en;
+    let root=base(r);
+    let store=git::repo_path(&v.state.root,r.id).map_err(|_|Error::Internal)?;
+    let fields=req.query_values().map_err(|_|Error::BadRequest)?;
+    let mode=optional(&fields,"mode")?;
+    let path=optional(&fields,"path")?;
+    let query=optional(&fields,"q")?;
+    let mut branch=optional(&fields,"ref")?;
+    if branch.is_empty(){branch=git::default_branch(&store).map_err(|_|Error::NotFound)?;}
+    if post {
+        if v.user.name!=r.owner || !r.write || req.query_u64(b"repo_id").map_err(|_|Error::BadRequest)?!=Some(r.id as u64){return Err(Error::Forbidden);}
+        let form=req.form_values().map_err(|_|Error::BadRequest)?;
+        let name=value(&form,"branch")?;
+        let enabled=match value(&form,"protect")?.as_str(){"1"=>true,"0"=>false,_=>return Err(Error::BadRequest)};
+        v.state.access.with_repo_writer(v.token,&r.owner,&r.name,r.id,||git::protect(&store,&name,enabled))
+            .map_err(access)?.map_err(|_|Error::Conflict)?;
+        return go(&format!("{}/explore?mode=rules",root));
+    }
+    let link=format!("{}/explore",root);
+    if mode=="rules" && v.user.name==r.owner {
+        let title=s(en,"Защита веток","Branch protection");
+        let mut html=format!("<h1>{}</h1><p>{}</p>",title,s(en,"Защищённые ветки принимают изменения только через PR после успешного запуска Actions на его исходном коммите.","Protected branches require a PR with a successful Actions run on the source commit."));
+        for b in git::branches(&store).map_err(|_|Error::Internal)?{
+            let locked=git::protected(&store,&b.name).map_err(|_|Error::Internal)?;
+            html.push_str(&format!(r#"<form class="item" method="post" action="{}"><input type="hidden" name="branch" value="{}"><b>{}</b><button name="protect" value="{}">{}</button></form>"#,
+                h(&mutation_path(&link,r.id)),h(&b.name),h(&b.name),if locked{"0"}else{"1"},
+                if locked{s(en,"Снять защиту","Unprotect")}else{s(en,"Защитить","Protect")}));
+        }
+        return page(v,Some(r),title,&html);
+    }
+    let oid=git::resolve(&store,&branch).map_err(|_|Error::NotFound)?;
+    if mode=="raw" || mode=="image" {
+        let data=git::blob(&store,&oid,&path).map_err(|_|Error::NotFound)?;
+        if mode=="image" {
+            return Response::binary(Status::Ok,image(&data).ok_or(Error::NotFound)?,data);
+        }
+        if data.contains(&0) || std::str::from_utf8(&data).is_err(){
+            return Response::attachment(b"download.bin",data);
+        }
+        return Response::binary(Status::Ok,b"text/plain; charset=utf-8",data);
+    }
+    let title=match mode.as_str(){
+        "graph"=>s(en,"Граф коммитов","Commit graph"), "history"=>s(en,"История файла","File history"),
+        "blame"=>"Blame","code"|"files"=>s(en,"Поиск","Search"), _=>return Err(Error::NotFound),
+    };
+    let mut html=format!("<h1>{}</h1><p><code>{} {}</code></p>",title,h(&branch),h(&path));
+    let search=mode=="files" || mode=="code";
+    if search {
+        html.push_str(&format!(r#"<form class="row"><input type="hidden" name="ref" value="{}"><input type="search" name="q" value="{}" maxlength="200" autofocus aria-label="{}"><button name="mode" value="files">{}</button><button name="mode" value="code">{}</button></form>"#,h(&branch),h(&query),title,s(en,"Файлы","Files"),s(en,"Код","Code")));
+    }
+    let output=if mode=="code" && query.is_empty(){String::new()}else{
+        git::explore(&store,&oid,&mode,&path,&query).map_err(|_|Error::UnprocessableContent)?
+    };
+    if search {
+        let mut count=0;
+        let needle=query.to_lowercase();
+        let sep=if mode=="code"{'\n'}else{'\0'};
+        for row in output.split(sep) {
+            if row.is_empty(){continue;}
+            let mut pieces=row.splitn(3,'\0');
+            let name=pieces.next().unwrap_or("");
+            let name=if mode=="code"{name.split_once(':').map(|(_,n)|n).unwrap_or("")}else{name};
+            if name.is_empty() || name.chars().any(|c|c.is_control()) || (mode=="files" && !name.to_lowercase().contains(needle.as_str())){continue;}
+            let number=pieces.next().unwrap_or("");
+            let snippet=pieces.next().unwrap_or("");
+            html.push_str(&format!(r#"<a class="item" href="{}/file?ref={}&amp;path={}#L{}"><b>{}</b><code>{} {}</code></a>"#,
+                root,url(&branch),url(name),h(number),h(name),h(number),h(snippet)));
+            count+=1;
+            if count==200 || html.len()>1_000_000{html.push_str(s(en,"Уточните запрос","Refine your search"));break;}
+        }
+        if count==0{html.push_str(s(en,"Нет результатов","No results"));}
+    } else { html.push_str(&format!("<pre>{}</pre>",h(&output))); }
+    page(v,Some(r),title,&html)
+}

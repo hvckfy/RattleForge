@@ -1,8 +1,8 @@
-//! An editor for existing, bounded regular text files on one branch.
+//! Bounded text changes and branch publication.
 //! The router verifies session + Origin. No repository path is opened by the UI.
 use crate::i18n::s;
 use crate::views::{base, document, h, page as render, url};
-use crate::web::{Reply, Viewer, access, go, value};
+use crate::web::{Reply, Viewer, access, go, optional, value};
 use fang::{ApplicationError as Error, MultipartLimits, Request, Status};
 use forge_access::Repo;
 use forge_git::{self as git, EditError};
@@ -29,73 +29,109 @@ fn conflict(v: &Viewer, file: &str, body: &str, message: &str) -> Reply {
     document(v.display, Status::Conflict, title, &html)
 }
 
-fn fields(req: &Request) -> Result<(String, String), Error> {
+fn fields(req: &Request) -> Result<(String, String, String, String, bool), Error> {
     // Multipart preserves blank text and avoids silently truncating URL-encoded fields.
     // Browsers transport each textarea newline as CRLF, including for an LF file.
-    let limits = MultipartLimits { fields: 2, files: 0, field_bytes: git::MAX_EDIT_BYTES * 2,
+    let limits = MultipartLimits { fields: 5, files: 0, field_bytes: git::MAX_EDIT_BYTES * 2,
         file_bytes: 0, total_bytes: git::MAX_EDIT_BYTES * 2 + 8192 };
     let parts = req.multipart(&limits).map_err(|_| Error::BadRequest)?;
     let mut body = None;
     let mut message = None;
+    let mut dst = None;
+    let mut head = None;
+    let mut delete = false;
     for part in parts {
         let text = String::from_utf8(part.data).map_err(|_| Error::BadRequest)?;
         match part.name.as_slice() {
+            b"destination" if dst.is_none() && text.len() <= 4095 => dst = Some(text),
+            b"branch" if head.is_none() && text.len() <= 200 => head = Some(text),
+            b"delete" if !delete && text == "1" => delete = true,
             b"content" if body.is_none() => body = Some(text),
             b"message" if message.is_none() && text.len() <= 240 => message = Some(text),
             _ => return Err(Error::BadRequest),
         }
     }
-    Ok((body.ok_or(Error::BadRequest)?, message.ok_or(Error::BadRequest)?))
+    Ok((body.ok_or(Error::BadRequest)?, message.ok_or(Error::BadRequest)?, dst.unwrap_or_default(), head.unwrap_or_default(), delete))
 }
 
 pub fn page(v: &Viewer, r: &Repo, req: &Request, post: bool) -> Reply {
     if !r.write { return Err(Error::Forbidden); }
     let params = req.query_values().map_err(|_| Error::BadRequest)?;
     let branch = value(&params, "ref")?;
-    let path = value(&params, "path")?;
+    let path = optional(&params, "path")?;
     let at = value(&params, "at")?;
     if !git::valid_branch(&branch) || !git::valid_oid(&at) { return Err(Error::BadRequest); }
     let repo = git::repo_path(&v.state.root, r.id).map_err(|_| Error::Internal)?;
-    let file = format!("{}/file?ref={}&path={}", base(r), url(&branch), url(&path));
+    let mut file = format!("{}/file?ref={}&path={}", base(r), url(&branch), url(&path));
+    if path.is_empty() { file = format!("{}?ref={}",base(r),url(&branch)); }
     if post {
         // A retired repository's old editor must not address a new project
         // with that name, even if both repositories have the same commit.
         let expected = req.query_u64(b"repo_id").map_err(|_| Error::BadRequest)?;
         if r.id <= 0 || expected != Some(r.id as u64) { return Err(Error::Conflict); }
-        let (body, message) = fields(req)?;
-        let prepared = match git::prepare_edit(&repo, &branch, &at, &path, &body, &message, &v.user.name) {
+        let (body, message, destination, head, delete) = fields(req)?;
+        let to = if delete { "" } else if destination.is_empty() { path.as_str() } else { destination.as_str() };
+        if !head.is_empty() && !git::valid_branch(&head) { return Err(Error::BadRequest); }
+        let prepared = match git::prepare_change(&repo, &branch, &at, &path, to, &body, &message, &v.user.name) {
             Ok(p) => p,
             Err(EditError::Conflict) => return conflict(v, &file, &body, &message),
             Err(e) => return Err(fail(e)),
         };
         // Recheck the session, exact repository ID and write permission under
         // the database lock only for the final atomic reference update.
+        let new_oid = prepared.oid().to_string();
         let result = v.state.access.with_repo_writer(v.token, &r.owner, &r.name, r.id,
-            || prepared.publish()).map_err(access)?;
+            || {
+                if !head.is_empty() { return prepared.publish_branch(&head); }
+                if git::protected(&repo,&branch)? { return Err(EditError::Conflict); }
+                prepared.publish()
+            }).map_err(access)?;
         match result {
-            Ok(()) => return go(&file),
+            Ok(()) => {
+                if !head.is_empty() {
+                    let mut db = forge_pull::open(&v.state.db).map_err(|_| Error::ServiceUnavailable)?;
+                    return match forge_pull::create(&mut db,v.user.id,r.id,&message,&branch,&at,&head,&new_oid) {
+                        Ok(n) => go(&format!("{}/pulls/{}",base(r),n)),
+                        Err(_) => render(v,Some(r),"PR",&format!(r#"<p>{} <code>{}</code></p><a href="{}/pulls">Pull requests</a>"#,
+                            s(v.en,"Коммит сохранён, создайте PR вручную из ветки","Commit saved. Open a PR manually from"),h(&head),base(r))),
+                    };
+                }
+                if delete { return go(&format!("{}?ref={}",base(r),url(&branch))); }
+                return go(&format!("{}/file?ref={}&path={}",base(r),url(&branch),url(to)));
+            },
             Err(EditError::Conflict) => return conflict(v, &file, &body, &message),
             Err(e) => return Err(fail(e)),
         }
     }
-    let content = git::editable_file(&repo, &branch, &at, &path).map_err(fail)?;
-    let title = s(v.en, "Редактировать файл", "Edit file");
+    let content = if path.is_empty() { String::new() } else { git::editable_file(&repo, &branch, &at, &path).map_err(fail)? };
+    let locked = git::protected(&repo,&branch).map_err(|_|Error::ServiceUnavailable)?;
+    let remove = if path.is_empty() {String::new()} else {
+        format!(r#"<label class="row"><input type="checkbox" name="delete" value="1">{}</label>"#,s(v.en,"Удалить файл","Delete file"))
+    };
+    let title = if path.is_empty() { s(v.en,"Новый файл","New file") } else { s(v.en, "Редактировать файл", "Edit file") };
     let html = format!(r#"<div class="editor-heading"><small>{}</small><h1>{}</h1><strong>{}</strong><code>{}</code></div>
 <form class="stack edit-form" method="post" enctype="multipart/form-data" action="{}/edit?ref={}&amp;path={}&amp;at={}&amp;repo_id={}">
+<label>{}<input name="destination" value="{}" required maxlength="4095" placeholder="src/example.rt"></label>
 <label class="editor-pane"><span>{}</span><textarea class="file-editor" autocapitalize="off" autocomplete="off" autocorrect="off" name="content" rows="14" spellcheck="false" wrap="soft">
 {}</textarea></label>
-<small>{}</small>
+<small>{}</small>{}
 <div class="row edit-actions"><details class="confirm-edit"><summary class="btn primary">{}</summary>
 <div class="stack commit-fields"><h2 id="commit-title">{}</h2><code>{}</code>
 <label>{}<input name="message" autocomplete="off" maxlength="240" required></label>
+<label>{}<input name="branch" maxlength="200" {} placeholder="feature/change"></label>
 <div class="row"><button type="submit" class="primary">{}</button><button type="button" hidden>{}</button></div></div></details>
 <a class="btn" href="{}">{}</a></div></form><script src="/editor.js" defer></script>"#,
         title, h(&path), h(&branch), h(&at[..8]), base(r), url(&branch), url(&path), at, r.id,
+        s(v.en,"Путь к файлу","File path"), h(&path),
         s(v.en, "Содержимое файла", "File contents"), h(&content),
         s(v.en, "До 32 КиБ UTF-8. Коммит сохранится в показанной ветке, только если она не изменилась.",
             "Up to 32 KiB of UTF-8. The commit goes to the branch shown above only if its tip is unchanged."),
+        remove,
         s(v.en, "Сохранить изменения…", "Commit changes…"), s(v.en, "Подтвердить изменения", "Confirm changes"),
         h(&format!("{} · {}", branch, path)), s(v.en, "Сообщение коммита", "Commit message"),
+        if locked { s(v.en,"Защищённая ветка · новая ветка для PR","Protected branch · new branch for PR") }
+        else { s(v.en,"Новая ветка и PR (необязательно)","New branch and PR (optional)") },
+        if locked { "required" } else { "" },
         s(v.en, "Создать коммит", "Commit changes"), s(v.en, "Вернуться к коду", "Back to editing"),
         h(&file), s(v.en, "Отмена", "Cancel"));
     render(v, Some(r), title, &html)

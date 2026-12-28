@@ -1,0 +1,83 @@
+use crate::views::{base,h,page,mutation_path};
+use crate::web::{Viewer,Reply,go};
+use crate::i18n::s;
+use fang::{ApplicationError as Error, MultipartLimits, Request,Response};
+use fang_sqlite::{Connection,Value};
+use forge_access::Repo;
+
+pub fn install(db:&mut Connection)->Result<(),fang_sqlite::Error>{
+    db.execute("CREATE TABLE IF NOT EXISTS rf_releases(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,repo_id INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
+        tag TEXT NOT NULL,oid TEXT NOT NULL,notes TEXT NOT NULL,filename TEXT NOT NULL,data BLOB NOT NULL,
+        UNIQUE(repo_id,tag)) STRICT",&[])
+}
+
+pub fn show(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
+    let en=v.en;
+    let title=s(en,"Релизы","Releases");
+    let store=forge_git::repo_path(&v.state.root,r.id).map_err(|_|Error::Internal)?;
+    let link=format!("{}/releases",base(r));
+    let mut db=forge_work::open(&v.state.db).map_err(|_|Error::Internal)?;
+    let id=Value::Integer(r.id);
+    if post{
+        if !r.write || req.query_u64(b"repo_id").map_err(|_|Error::BadRequest)?!=Some(r.id as u64){return Err(Error::Forbidden);}
+        let mut tag=String::new();
+        let mut notes=String::new();
+        let mut branch=String::new();
+        let mut name=String::new();
+        let mut bytes=Vec::new();
+        let limits=MultipartLimits{fields:3,files:1,field_bytes:8192,file_bytes:49152,total_bytes:61000};
+        for part in req.multipart(&limits).map_err(|_|Error::UnprocessableContent)?{
+            if part.name.as_slice()==b"asset" {
+                if !part.data.is_empty(){
+                    name=String::from_utf8(part.filename.ok_or(Error::BadRequest)?).map_err(|_|Error::BadRequest)?;
+                    if name.is_empty() || name.len()>128 || !name.as_bytes()[0].is_ascii_alphanumeric() ||
+                        !name.bytes().all(|b|b.is_ascii_alphanumeric() || b"._-".contains(&b)){return Err(Error::BadRequest);}
+                    bytes=part.data;
+                }
+                continue;
+            }
+            let val=String::from_utf8(part.data).map_err(|_|Error::BadRequest)?;
+            match part.name.as_slice(){b"tag"=>tag=val,b"notes"=>notes=val,b"branch"=>branch=val,_=>return Err(Error::BadRequest)}
+        }
+        let (source,oid)=branch.split_once(':').ok_or(Error::BadRequest)?;
+        if !forge_git::valid_branch(&tag) || !forge_git::valid_oid(oid){return Err(Error::BadRequest);}
+        let mut tx=db.transaction().map_err(|_|Error::Internal)?;
+        if tx.query("SELECT 1 FROM rf_visible WHERE viewer_id=? AND id=? AND can_write=1",
+            &[Value::Integer(v.user.id),id.clone()]).map_err(|_|Error::Internal)?.is_empty(){return Err(Error::Forbidden);}
+        tx.execute("INSERT INTO rf_releases(repo_id,tag,oid,notes,filename,data) VALUES(?,?,?,?,?,?)",
+            &[id,Value::Text(tag.clone()),Value::Text(oid.to_string()),Value::Text(notes),Value::Text(name),Value::Blob(bytes)])
+            .map_err(|_|Error::Conflict)?;
+        forge_git::create_tag(&store,&tag,source,oid).map_err(|_|Error::Conflict)?;
+        tx.commit().map_err(|_|Error::Internal)?;
+        return go(&link);
+    }
+    if let Some(asset)=req.query_u64(b"asset").map_err(|_|Error::BadRequest)?{
+        let rows=db.query("SELECT filename,data FROM rf_releases WHERE repo_id=? AND id=? AND filename<>''",
+            &[id,Value::Integer(asset as i64)]).map_err(|_|Error::Internal)?;
+        let [Value::Text(name),Value::Blob(bytes)]=rows.first().ok_or(Error::NotFound)?.as_slice() else{return Err(Error::Internal);};
+        return Response::attachment(name.as_bytes(),bytes.clone());
+    }
+    let mut html=format!("<h1>{}</h1>",title);
+    let branches=forge_git::branches(&store).map_err(|_|Error::Internal)?;
+    if r.write && !branches.is_empty(){
+        html.push_str(&format!(r#"<details><summary class="btn primary">{}</summary><form method="post" class="stack" enctype="multipart/form-data" action="{}"><label>{}<select name="branch">"#,
+            s(en,"Новый релиз","New release"),h(&mutation_path(&link,r.id)),s(en,"Ветка","Branch")));
+        for b in &branches{html.push_str(&format!(r#"<option value="{}:{}">{} · {}</option>"#,h(&b.name),b.oid,h(&b.name),&b.oid[..8]));}
+        html.push_str(&format!(r#"</select></label><label>{}<input name="tag" required placeholder="v1.0.0" maxlength="128"></label>
+<label>{}<textarea name="notes" maxlength="2000"></textarea></label><label>{}<input type="file" name="asset"></label>
+<button class="primary">{}</button></form></details>"#,s(en,"Тег","Tag"),s(en,"Описание","Notes"),
+            s(en,"Вложение до 48 КиБ · имя латиницей","Attachment up to 48 KiB · ASCII filename"),s(en,"Опубликовать","Publish")));
+    }
+    let rows=db.query("SELECT id,tag,oid,notes,filename FROM rf_releases WHERE repo_id=? ORDER BY id DESC LIMIT 50",&[id]).map_err(|_|Error::Internal)?;
+    for row in rows{
+        if let [Value::Integer(n),Value::Text(tag),Value::Text(oid),Value::Text(notes),Value::Text(name)]=row.as_slice(){
+            html.push_str(&format!(r#"<article><h2>{}</h2><code>{}</code><pre>{}</pre>"#,h(tag),h(oid),h(notes)));
+            if !name.is_empty(){html.push_str(&format!(r#"<a href="{}?asset={}">↓ {}</a>"#,link,n,h(name)));}
+            html.push_str("</article>");
+        }
+    }
+    let tags=forge_git::explore(&store,"","tags","","").map_err(|_|Error::Internal)?;
+    html.push_str(&format!("<h2>{}</h2><pre>{}</pre>",s(en,"Теги","Tags"),h(&tags)));
+    page(v,Some(r),title,&html)
+}

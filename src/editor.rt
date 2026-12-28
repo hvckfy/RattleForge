@@ -33,8 +33,79 @@ pub const JS: &str = r###"
     form.addEventListener('submit', event => {
       if (!dialog.open) { event.preventDefault(); open.click(); }
     });
+    const path = form.elements.destination, remove = form.elements.delete;
+    const preview = document.createElement('button');
+    preview.type = 'button';
+    preview.textContent = ru ? 'Изменения' : 'Preview diff';
+    const patch = document.createElement('pre');
+    patch.className = 'diff edit-preview';
+    patch.hidden = true;
+    area.parentElement.after(patch);
+    open.before(preview);
+    function diff() {
+      const before = path.defaultValue ? area.defaultValue.split('\n') : [];
+      const after = remove?.checked ? [] : area.value.split('\n');
+      let first=0, tail=0;
+      while(first<Math.min(before.length,after.length) && before[first]===after[first]) first++;
+      while(tail<Math.min(before.length,after.length)-first && before.at(-1-tail)===after.at(-1-tail)) tail++;
+      const a=before.slice(first,before.length-tail), b=after.slice(first,after.length-tail);
+      patch.textContent='--- '+(path.defaultValue || '/dev/null')+'\n+++ '+(remove?.checked ? '/dev/null' : path.value)+'\n';
+      const row=(prefix,value,kind)=>{
+        const el=document.createElement('span');
+        el.className=kind; el.textContent=prefix+value+'\n';patch.append(el);
+      };
+      row('@@ ','-'+(first+1)+','+a.length+' +'+(first+1)+','+b.length+' @@','');
+      if(!a.length || !b.length || a.length*b.length>500000) {
+        for(const x of a) row('-',x,'del');
+        for(const x of b) row('+',x,'add');
+        return;
+      }
+      const lcs=Array.from({length:a.length+1},()=>new Uint16Array(b.length+1));
+      for(let i=a.length-1;i>=0;i--)for(let j=b.length-1;j>=0;j--)
+        lcs[i][j]=a[i]===b[j]?1+lcs[i+1][j+1]:Math.max(lcs[i+1][j],lcs[i][j+1]);
+      let i=0,j=0;
+      while(i<a.length || j<b.length) {
+        if(i<a.length && j<b.length && a[i]===b[j]) {row(' ',a[i++],'');j++;}
+        else if(j===b.length || (i<a.length && lcs[i+1][j]>=lcs[i][j+1])) row('-',a[i++],'del');
+        else row('+',b[j++],'add');
+      }
+    }
+    preview.onclick=()=>{
+      patch.hidden=!patch.hidden;
+      area.parentElement.hidden=!patch.hidden;
+      preview.textContent=patch.hidden?(ru?'Изменения':'Preview diff'):(ru?'К редактору':'Edit');
+      if(!patch.hidden)diff();
+    };
+    path.oninput=update;
+    if(remove)remove.onchange=update;
+    const gutter=document.createElement('pre');
+    gutter.className='line-numbers';
+    gutter.setAttribute('aria-hidden','true');
+    area.before(gutter);
+    area.wrap='off';
+    area.parentElement.classList.add('numbered');
+    area.addEventListener('scroll',()=>gutter.scrollTop=area.scrollTop);
+    area.addEventListener('keydown',e=>{
+      if(e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey)return;
+      if(e.key!=='Tab' && e.key!=='Enter')return;
+      const left=area.value.slice(0,area.selectionStart).split('\n').pop();
+      const indent=left.match(/^[ \t]*/)[0];
+      const unit=/\.(ya?ml|json|js|ts|html|css)$/i.test(path.value)?'  ':'    ';
+      e.preventDefault();
+      const insertion=e.key==='Tab'?unit:'\n'+indent+(/[:{[(]\s*$/.test(left)?unit:'');
+      if(!document.execCommand('insertText',false,insertion)){
+        area.setRangeText(insertion,area.selectionStart,area.selectionEnd,'end');
+        area.dispatchEvent(new Event('input'));
+      }
+    });
     function update() {
-      open.disabled = area.value === area.defaultValue.replace(/\r\n?/g, '\n');
+      gutter.textContent=area.value.split('\n').map((_,i)=>i+1).join('\n');
+      gutter.scrollTop=area.scrollTop;
+      open.disabled = !path.value || (!remove?.checked && path.value===path.defaultValue && area.value===area.defaultValue);
+      if(!patch.hidden) diff();
+      const dest=remove?.checked ? path.defaultValue : path.value;
+      dialog.querySelector('code').textContent=document.querySelector('.editor-heading strong').textContent+' · '+dest;
+      dialog.querySelector('button[type=submit]').textContent=remove?.checked?(ru?'Удалить файл':'Delete file'):(ru?'Создать коммит':'Commit changes');
       open.title = open.disabled ? (ru ? 'Нет изменений' : 'No changes') : '';
     }
     area.addEventListener('input', update);
@@ -42,6 +113,18 @@ pub const JS: &str = r###"
     update();
   }
 
+  const copy = document.querySelector('.copy-file');
+  if(copy && navigator.clipboard) {
+    copy.hidden=false;
+    copy.onclick=async()=>{
+      try {
+        const response=await fetch(copy.dataset.url);
+        if(!response.ok || response.redirected) throw Error();
+        await navigator.clipboard.writeText(await response.text());
+        copy.textContent=ru?'Скопировано':'Copied';
+      } catch {copy.textContent=ru?'Ошибка':'Failed';}
+    };
+  }
   const name = document.querySelector('.editor-heading h1, .file-bar b')?.textContent.toLowerCase() || '';
   const ext = name.split('.').pop();
   const config = ['yml','yaml','toml','ini','json','jsonc'].includes(ext);

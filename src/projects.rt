@@ -147,8 +147,8 @@ fn preview(en: bool, bytes: &[u8], markdown: bool) -> String {
         if text.lines().take(20001).count() > 20000 {
             out.push_str(&h(text));
         } else {
-            for line in text.lines() {
-                out.push_str(&format!("<span>{}</span>", h(line)));
+            for (i,line) in text.lines().enumerate() {
+                out.push_str(&format!(r#"<span id="L{}">{}</span>"#, i+1, h(line)));
             }
         }
         out.push_str("</code></pre>");
@@ -212,7 +212,9 @@ fn directory(en: bool,store: &str, oid: &str, path: &str, root: &str, branch: &s
     out.push_str("</div>");
     if path.is_empty() {
         match git::readme(store, oid) {
-            Ok(Some(bytes)) => out.push_str(&format!(r#"<article><small>README</small>{}</article>"#, preview(en, &bytes, true))),
+            Ok(Some(bytes)) => {
+                out.push_str(&format!(r#"<article class="readme"><small>README</small><div class="fallback">{}</div>{}</article>"#,preview(en,&bytes,true),crate::markdown::render(&bytes)));
+            },
             Ok(None) => (),
             Err(_) => out.push_str(crate::i18n::s(en, "<p>Не удалось показать README.</p>", "<p>Could not display the README.</p>")),
         }
@@ -283,6 +285,7 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
         }
         return page(v, Some(repo), title, &body);
     }
+    body.push_str(&crate::explore::tools(en,repo,&root,&branch,oid));
     let mut trail = String::new();
     body.push_str(&format!(r#"<div class="path-trail" role="navigation" aria-label="{ui_0}"><a href="{}?ref={}">{}</a>"#,
         root,branch,h(&repo.name), ui_0=crate::i18n::s(en,"Путь к файлу","File path")));
@@ -306,6 +309,8 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
                 let lines = raw.iter().filter(|b| **b == 10).count() + if raw.is_empty() || raw.ends_with(b"\n") { 0 } else { 1 };
                 body.push_str(&format!(r#"<div class="file-frame"><div class="file-bar"><b>{}</b><small>{} {} · {} B</small>"#,
                     h(path.rsplit_once('/').map(|(_,name)| name).unwrap_or(path.as_str())), crate::i18n::s(en,"Строк","Lines"), lines, raw.len()));
+                let (bar,picture)=crate::explore::file_tools(en,&root,&branch,&path,&raw);
+                body.push_str(&bar);
                 if !raw.contains(&0) && std::str::from_utf8(&raw).is_ok() {
                     body.push_str(&format!(r#"<label class="wrap-source"><input type="checkbox">{}</label>"#, crate::i18n::s(en,"Перенос строк","Wrap lines")));
                 }
@@ -316,7 +321,8 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
                     }
                 }
                 body.push_str("</div>");
-                body.push_str(&preview(en, &raw, false));
+                if picture.is_empty() {body.push_str(&preview(en,&raw,false));} else {body.push_str(&picture);}
+                if path.to_ascii_lowercase().ends_with(".md") {body.push_str(&crate::markdown::render(&raw));}
                 body.push_str(r#"</div><script src="/editor.js" defer></script>"#);
             },
             Err(git::Error::Limit) => body.push_str(crate::i18n::s(en, "<p>Предпросмотр доступен для файлов до 1 МиБ.</p>", "<p>Preview is available for files up to 1 MiB.</p>")),

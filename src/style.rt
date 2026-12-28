@@ -248,5 +248,23 @@ button,.btn{justify-content:center;text-align:center;overflow-wrap:anywhere;gap:
 .syn-string{color:light-dark(#0a3069,#a5d6ff)}.syn-number{color:light-dark(#0550ae,#79c0ff)}
 .syn-keyword{color:light-dark(#cf222e,#ff7b72)}.syn-comment{color:light-dark(#59636e,#9198a1)}
 @media(forced-colors:active){.highlighted .syntax-layer{display:none}.highlighted .file-editor{color:CanvasText}}
+[hidden]{display:none!important}
+.numbered .line-numbers{position:absolute;inset:0 auto 0 0;grid-area:2/1;width:54px;padding:16px 10px 16px 0;
+  background:var(--panel);margin:0;text-align:right;font:14px/1.65 var(--mono);color:var(--sub);overflow:hidden;
+  pointer-events:none;z-index:2;border-right:1px solid var(--line);border-radius:0 0 0 8px}
+.numbered{position:relative}
+.numbered .file-editor,.numbered .syntax-layer{grid-area:2/1;white-space:pre;padding-left:68px;font:14px/1.65 var(--mono);tab-size:4;overflow-wrap:normal}
+.numbered .file-editor{min-width:0;width:100%}
+.edit-preview{min-height:280px;max-height:60vh;margin:0;background:var(--panel);border:1px solid var(--line)}
+.edit-preview span{display:block;min-width:100%;width:max-content}
+.source span:target{background:light-dark(#fff2c2,#534821)}
+.find-tools{gap:6px}.find-tools .btn,.file-bar button{min-height:30px;font-size:12px}
+kbd{font:11px var(--mono);color:var(--sub);border:1px solid var(--edge);border-radius:4px;padding:1px 5px}
+.picture{padding:24px;text-align:center}.picture img{max-width:100%;max-height:70vh}
+.md-body{padding:16px;line-height:1.6;overflow:auto}
+.md-body h1,.md-body h2{padding-bottom:.35em;border-bottom:1px solid var(--line);margin:20px 0 12px}
+.md-body table{border-collapse:collapse}.md-body td,.md-body th{padding:6px 12px;border:1px solid var(--edge)}
+.md-body tr:nth-child(even),.md-body :not(pre)>code{background:var(--hover)}
+.md-body blockquote{margin-left:0;padding-left:16px;color:var(--sub);border-left:4px solid var(--edge)}
 @media(forced-colors:active){select{appearance:auto;background:none}.heat li{border-color:CanvasText}.icon-tool[aria-current]{outline:1px solid Highlight}.heat li span{position:static;width:auto;height:auto;clip-path:none}}
 "#;

@@ -1,0 +1,66 @@
+use crate::views::{page,h,url};
+use crate::web::{Viewer,Reply,go,value};
+use crate::i18n::s;
+use fang::{ApplicationError as Error,Request};
+use fang_sqlite::{Connection,Value};
+
+// Store only event pointers. Always join against current visibility and live content.
+pub fn install(db:&mut Connection)->Result<(),fang_sqlite::Error>{
+    db.execute("CREATE TABLE IF NOT EXISTS rf_events(id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,kind TEXT NOT NULL,
+        number INTEGER NOT NULL,comment INTEGER NOT NULL,actor INTEGER NOT NULL,stamp TEXT NOT NULL) STRICT",&[])?;
+    db.execute("CREATE TABLE IF NOT EXISTS rf_seen(viewer INTEGER PRIMARY KEY REFERENCES rf_users(id) ON DELETE CASCADE,
+        last_id INTEGER NOT NULL) STRICT",&[])?;
+    for (table,kind,comment) in [("rf_issues","issues","0"),("rf_issue_comments","issues","NEW.id"),
+        ("rf_pulls","pulls","0"),("rf_pull_comments","pulls","NEW.id")] {
+        db.execute(&format!("CREATE TRIGGER IF NOT EXISTS notify_{} AFTER INSERT ON {}
+            BEGIN INSERT INTO rf_events(repo,kind,number,comment,actor,stamp)
+            VALUES(NEW.repo_id,'{}',NEW.number,{},NEW.author_id,datetime('now')); END",table,table,kind,comment),&[])?;
+    }
+    Ok(())
+}
+
+pub fn show(v:&Viewer,req:&Request,post:bool)->Reply{
+    let mut db=forge_work::open(&v.state.db).map_err(|_|Error::Internal)?;
+    let user=Value::Integer(v.user.id);
+    if post{
+        let form=req.form_values().map_err(|_|Error::BadRequest)?;
+        let n=value(&form,"seen")?.parse::<i64>().map_err(|_|Error::BadRequest)?;
+        db.execute("INSERT INTO rf_seen(viewer,last_id) VALUES(?,min(?,coalesce((SELECT max(id) FROM rf_events),0)))
+            ON CONFLICT(viewer) DO UPDATE SET last_id=max(last_id,excluded.last_id)",&[user,Value::Integer(n)]).map_err(|_|Error::Internal)?;
+        return go("/notifications");
+    }
+    let en=v.en;
+    let title=s(en,"Уведомления","Notifications");
+    let rows=db.query("SELECT e.id,v.owner,v.name,e.kind,e.number,u.name,e.stamp,coalesce(i.title,p.title),
+        coalesce(ic.body,pc.body,i.body,p.title),coalesce(i.author_id,p.author_id),coalesce(seen.last_id,0)
+        FROM rf_events e JOIN rf_visible v ON v.id=e.repo AND v.viewer_id=?
+        JOIN rf_users u ON u.id=e.actor LEFT JOIN rf_seen seen ON seen.viewer=v.viewer_id
+        LEFT JOIN rf_issues i ON e.kind='issues' AND i.repo_id=e.repo AND i.number=e.number
+        LEFT JOIN rf_pulls p ON e.kind='pulls' AND p.repo_id=e.repo AND p.number=e.number
+        LEFT JOIN rf_issue_comments ic ON e.kind='issues' AND ic.id=e.comment AND ic.repo_id=e.repo
+        LEFT JOIN rf_pull_comments pc ON e.kind='pulls' AND pc.id=e.comment AND pc.repo_id=e.repo
+        WHERE e.actor<>v.viewer_id AND (i.number IS NOT NULL OR p.number IS NOT NULL)
+        AND (e.comment=0 OR ic.id IS NOT NULL OR pc.id IS NOT NULL)
+        AND (coalesce(i.author_id,p.author_id)=v.viewer_id OR instr(coalesce(ic.body,pc.body,i.body,p.title),'@'||?)>0
+            OR (e.comment=0 AND instr(coalesce(i.title,p.title),'@'||?)>0))
+        ORDER BY e.id DESC LIMIT 100",&[user,Value::Text(v.user.name.clone()),Value::Text(v.user.name.clone())]).map_err(|_|Error::Internal)?;
+    let mut html=format!("<h1>{}</h1>",title);
+    let mut newest=0;
+    for row in rows{
+        if let [Value::Integer(id),Value::Text(owner),Value::Text(repo),Value::Text(kind),Value::Integer(n),Value::Text(actor),
+            Value::Text(stamp),Value::Text(subject),Value::Text(body),Value::Integer(author),Value::Integer(seen)]=row.as_slice(){
+            let mentioned=[body,subject].iter().any(|text|text.split('@').skip(1).any(|rest|
+                rest.split(|c:char|!c.is_ascii_alphanumeric() && c!='-' && c!='_').next()==Some(v.user.name.as_str())));
+            if !mentioned && *author!=v.user.id{continue;}
+            if newest==0{newest=*id;}
+            html.push_str(&format!(r#"<a class="item" href="/{}/{}/{}/{}"><b>{}{} · {} #{}</b><span>{}</span><small>{} UTC</small></a>"#,
+                url(owner),url(repo),h(kind),n,if id>seen{"● "}else{""},h(actor),h(repo),n,h(subject),h(stamp)));
+        }
+    }
+    if newest>0{html.push_str(&format!(r#"<form method="post" action="/notifications"><button name="seen" value="{}">{}</button></form>"#,
+        newest,s(en,"Отметить прочитанными","Mark as read")));}
+    else{html.push_str(s(en,"Здесь появятся упоминания и ответы на ваши задачи и PR.","Mentions and replies to your issues and PRs will appear here."));}
+    html.push_str(r#"<script src="/refresh.js" defer></script>"#);
+    page(v,None,title,&html)
+}
