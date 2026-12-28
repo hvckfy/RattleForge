@@ -1,54 +1,24 @@
 #![dialect(Rust)]
 
-use crate::{Actions, Error, MAX_SLOTS, Runner, changed, owner, text, valid_name};
+use crate::{Actions, Error, Runner, changed, enrollment, owner};
 use fang_sqlite::Value;
 
 impl Actions {
-    /// Only the repository owner chooses a runner's project, label and slots.
-    pub fn invite(&self, viewer: i64, repo: i64, label: &str, slots: i64) -> Result<String, Error> {
-        if !valid_name(label) || slots < 1 || slots > MAX_SLOTS { return Err(Error::Invalid); }
-        self.transaction(|tx| {
-            owner(tx, viewer, repo)?;
-            let (wire, tag) = self.issue()?;
-            tx.execute("DELETE FROM rf_runner_invites WHERE digest IN
-                (SELECT digest FROM rf_runner_invites WHERE expires<=unixepoch() LIMIT 128)", &[])?;
-            tx.execute("INSERT INTO rf_runner_invites(digest,repo_id,issuer_id,expires,label,slots)
-                VALUES(?,?,?,unixepoch()+86400,?,?)",
-                &[tag, Value::Integer(repo), Value::Integer(viewer), text(label), Value::Integer(slots)])?;
-            Ok(wire)
-        })
-    }
-
-    pub fn register(&self, code: &str, name: &str) -> Result<String, Error> {
-        if !valid_name(name) { return Err(Error::Invalid); }
-        let invite = self.digest(code)?;
-        self.transaction(|tx| {
-            let (wire, tag) = self.issue()?;
-            tx.execute("INSERT INTO rf_runners(repo_id,issuer_id,name,label,slots,digest)
-                SELECT i.repo_id,i.issuer_id,?,i.label,i.slots,? FROM rf_runner_invites i
-                JOIN rf_repos p ON p.id=i.repo_id AND p.owner_id=i.issuer_id
-                WHERE p.ready=1 AND i.digest=? AND i.expires>unixepoch()",
-                &[text(name), tag, invite.clone()])?;
-            changed(tx, Error::Denied)?;
-            tx.execute("DELETE FROM rf_runner_invites WHERE digest=?", &[invite])?;
-            Ok(wire)
-        })
-    }
-
     pub fn pause(&self, viewer: i64, repo: i64, id: i64, paused: bool) -> Result<(), Error> {
         self.transaction(|tx| {
             owner(tx, viewer, repo)?;
-            tx.execute("UPDATE rf_runners SET paused=? WHERE repo_id=? AND id=? AND digest IS NOT NULL",
+            tx.execute("UPDATE rf_runners SET paused=? WHERE repo_id=? AND id=?
+                AND digest IS NOT NULL AND confirmation IS NULL",
                 &[Value::Integer(if paused { 1 } else { 0 }), Value::Integer(repo), Value::Integer(id)])?;
             changed(tx, Error::Missing)
         })
     }
 
-    /// Forget the digest immediately. Keep the runner row for old attempts.
+    /// Forget both digests immediately. Keep the runner row for old attempts.
     pub fn revoke(&self, viewer: i64, repo: i64, id: i64) -> Result<(), Error> {
         self.transaction(|tx| {
             owner(tx, viewer, repo)?;
-            tx.execute("UPDATE rf_runners SET digest=NULL,paused=1
+            tx.execute("UPDATE rf_runners SET digest=NULL,paused=1,confirmation=NULL,confirm_until=NULL
                 WHERE repo_id=? AND id=? AND digest IS NOT NULL", &[Value::Integer(repo), Value::Integer(id)])?;
             changed(tx, Error::Missing)
         })
@@ -57,20 +27,22 @@ impl Actions {
     pub fn runners(&self, viewer: i64, repo: i64) -> Result<Vec<Runner>, Error> {
         self.transaction(|tx| {
             owner(tx, viewer, repo)?;
+            enrollment::cleanup(tx)?;
             let mut result = Vec::new();
             let mut after = 0i64;
             loop {
-                let rows = tx.query("SELECT r.id,r.name,r.label,r.slots,r.paused,
+                let rows = tx.query("SELECT r.id,r.name,r.label,r.slots,r.paused,r.confirmation IS NOT NULL,
                         (SELECT count(*) FROM rf_live_leases l WHERE l.runner_id=r.id)
                     FROM rf_runners r WHERE r.repo_id=? AND r.id>? AND r.digest IS NOT NULL
+                    AND (r.confirmation IS NULL OR r.confirm_until>unixepoch())
                     ORDER BY r.id LIMIT 100", &[Value::Integer(repo), Value::Integer(after)])?;
                 for row in &rows {
                     match row.as_slice() {
                         [Value::Integer(id), Value::Text(name), Value::Text(label), Value::Integer(slots),
-                         Value::Integer(paused), Value::Integer(active)] => {
+                         Value::Integer(paused), Value::Integer(pending), Value::Integer(active)] => {
                             after = *id;
                             result.push(Runner { id: *id, name: name.clone(), label: label.clone(),
-                                slots: *slots, active: *active, paused: *paused == 1 });
+                                slots: *slots, active: *active, paused: *paused == 1, pending: *pending == 1 });
                         },
                         _ => return Err(Error::Database),
                     }

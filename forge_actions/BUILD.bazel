@@ -1,4 +1,12 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "vault_shim",
+    srcs = ["vault.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    deps = ["@fang_openssl_backend//:openssl"],
+)
 
 rattle_library(
     name = "forge_actions",
@@ -6,8 +14,10 @@ rattle_library(
         "//forge_git:forge_git",
         "@fang_api_auth//:fang_api_auth",
         "@fang_sqlite//:fang_sqlite",
+        "@fang_tls_openssl//:fang_tls_openssl",
         "@rattle//library/std",
     ],
+    cc_deps = [":vault_shim"],
     visibility = ["//visibility:public"],
 )
 
@@ -18,6 +28,7 @@ rattle_test(
     axioms = [
         "fang_sqlite::ffi::*",
         "fang_tls_openssl::ffi::*",
+        "forge_actions::ffi::*",
         "rattle_process::ffi::*",
     ],
     foreign_stack = 524288,

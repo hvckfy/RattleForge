@@ -20,29 +20,38 @@ impl Actions {
     /// BEGIN IMMEDIATE serializes slot accounting, selection and assignment.
     /// The attempt number increases on every claim, including by the same runner.
     pub fn claim(&self, token: &str) -> Result<Option<Job>, Error> {
+        self.claim_with_secrets(token, false)
+    }
+
+    pub fn claim_with_secrets(&self, token: &str, allow: bool) -> Result<Option<Job>, Error> {
         let tag = self.digest(token)?;
         self.transaction(|tx| {
-            let rows = tx.query("SELECT r.id,r.repo_id,r.label,r.owner,r.project,r.paused,r.slots,
+            let rows = tx.query("SELECT r.id,r.paused,r.slots,
                     (SELECT count(*) FROM rf_live_leases l WHERE l.runner_id=r.id)
                 FROM rf_authorized_runners r WHERE r.digest=?", &[tag])?;
-            let (runner, repo, label, owner, project) = match first(&rows, Error::Denied)? {
-                [Value::Integer(id), Value::Integer(repo), Value::Text(label), Value::Text(owner),
-                 Value::Text(project), Value::Integer(paused), Value::Integer(slots), Value::Integer(active)] => {
+            let runner = match first(&rows, Error::Denied)? {
+                [Value::Integer(id),Value::Integer(paused),Value::Integer(slots),Value::Integer(active)] => {
                     if *paused != 0 || active >= slots { return Ok(None); }
-                    (*id, *repo, label, owner, project)
+                    *id
                 },
                 _ => return Err(Error::Database),
             };
-            let candidates = tx.query("SELECT id,attempt,branch,oid FROM rf_run_state
-                WHERE repo_id=? AND label=? AND state IN ('queued','running') AND status='queued'
-                ORDER BY id LIMIT 1", &[Value::Integer(repo), text(label)])?;
+            let candidates = tx.query("SELECT q.id,q.attempt,q.branch,q.oid,q.repo_id,u.name,p.name,
+                    q.label,q.secret_id IS NOT NULL
+                FROM rf_run_state q JOIN rf_targets r ON r.project=q.repo_id AND r.label=q.label
+                JOIN rf_repos p ON p.id=q.repo_id JOIN rf_users u ON u.id=p.owner_id
+                WHERE r.id=? AND q.state IN ('queued','running') AND q.status='queued'
+                AND (q.target IS NULL OR (q.target=r.id AND ?=1 AND q.author_id=p.owner_id))
+                ORDER BY q.id LIMIT 1", &[Value::Integer(runner),Value::Integer(if allow { 1 } else { 0 })])?;
             if candidates.is_empty() { return Ok(None); }
-            let job = match first(&candidates, Error::Database)? {
-                [Value::Integer(id), Value::Integer(old), Value::Text(branch), Value::Text(oid)] => Job {
+            let (mut job, repo, protected) = match first(&candidates, Error::Database)? {
+                [Value::Integer(id), Value::Integer(old), Value::Text(branch), Value::Text(oid),
+                 Value::Integer(repo),Value::Text(owner),Value::Text(project),Value::Text(label),
+                 Value::Integer(secret)] => (Job {
                     id: *id, attempt: old.checked_add(1).ok_or(Error::Conflict)?,
                     owner: owner.clone(), name: project.clone(), label: label.clone(),
-                    branch: branch.clone(), oid: oid.clone(),
-                },
+                    branch: branch.clone(), oid: oid.clone(), env: Vec::new(), secret: None,
+                }, *repo, *secret != 0),
                 _ => return Err(Error::Database),
             };
             if !valid_attempt(job.id, job.attempt) { return Err(Error::Conflict); }
@@ -52,6 +61,7 @@ impl Actions {
             changed(tx, Error::Conflict)?;
             tx.execute("INSERT INTO rf_run_attempts(run_id,attempt,runner_id) VALUES(?,?,?)",
                 &[Value::Integer(job.id), Value::Integer(job.attempt), Value::Integer(runner)])?;
+            self.attach(tx, &mut job, repo, protected)?;
             Ok(Some(job))
         })
     }
@@ -80,6 +90,7 @@ impl Actions {
             let runner = runner_id(tx, tag)?;
             tx.execute("UPDATE rf_run_attempts SET log=log||?
                 WHERE run_id=? AND attempt=? AND runner_id=? AND length(CAST(log AS BLOB))=?
+                AND EXISTS (SELECT 1 FROM rf_runs q WHERE q.id=rf_run_attempts.run_id AND q.secret_id IS NULL)
                 AND EXISTS (SELECT 1 FROM rf_live_leases l WHERE l.id=rf_run_attempts.run_id
                     AND l.attempt=rf_run_attempts.attempt AND l.runner_id=rf_run_attempts.runner_id)",
                 &[text(chunk), Value::Integer(id), Value::Integer(attempt), Value::Integer(runner),

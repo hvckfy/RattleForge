@@ -5,23 +5,28 @@ use std::thread;
 
 const OID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-fn fixture() -> Actions {
+pub(crate) fn fixture() -> Actions {
     let mut db = Connection::memory(0).unwrap();
-    db.execute("CREATE TABLE rf_users(id INTEGER PRIMARY KEY,name TEXT)", &[]).unwrap();
-    db.execute("CREATE TABLE rf_repos(id INTEGER PRIMARY KEY,owner_id INTEGER,name TEXT,ready INTEGER)", &[]).unwrap();
+    db.execute("CREATE TABLE rf_users(id INTEGER PRIMARY KEY,name TEXT,admin INTEGER NOT NULL)", &[]).unwrap();
+    db.execute("CREATE TABLE rf_repos(id INTEGER PRIMARY KEY,owner_id INTEGER,name TEXT,ready INTEGER,
+        private INTEGER NOT NULL)", &[]).unwrap();
     db.execute("CREATE TABLE rf_members(user_id INTEGER,repo_id INTEGER,can_write INTEGER,
         PRIMARY KEY(user_id,repo_id))", &[]).unwrap();
-    db.execute("INSERT INTO rf_users VALUES(1,'alex'),(2,'sam'),(3,'lee')", &[]).unwrap();
-    db.execute("INSERT INTO rf_repos VALUES(11,1,'Alpha',1),(12,1,'Beta',1),(13,1,'Pending',0)", &[]).unwrap();
+    db.execute("INSERT INTO rf_users VALUES(1,'alex',1),(2,'sam',0),(3,'lee',0)", &[]).unwrap();
+    db.execute("INSERT INTO rf_repos VALUES(11,1,'Alpha',1,1),(12,1,'Beta',1,0),(13,1,'Pending',0,1)", &[]).unwrap();
     db.execute("INSERT INTO rf_members VALUES(2,11,1),(3,11,0)", &[]).unwrap();
     db.execute("CREATE VIEW rf_visible AS SELECT owner_id AS viewer_id,id,1 AS can_write
         FROM rf_repos WHERE ready=1 UNION ALL SELECT user_id,repo_id,can_write FROM rf_members", &[]).unwrap();
-    Actions::open(db, &[17; 32]).unwrap()
+    Actions::open(db, &[17; 32], "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").unwrap()
 }
 
-fn register(a: &Actions, name: &str, slots: i64) -> String {
+pub(crate) fn register(a: &Actions, name: &str, slots: i64) -> String {
     let code = a.invite(1, 11, "linux", slots).unwrap();
-    a.register(&code, name).unwrap()
+    let (token, confirmation) = a.register(&code, name).unwrap();
+    let list = a.runners(1, 11).unwrap();
+    let id = list.iter().find(|r| r.name == name).unwrap().id;
+    a.approve(1, 11, id, &confirmation).unwrap();
+    token
 }
 
 fn enqueue(a: &Actions) -> i64 { a.enqueue(2, 11, "topic/work", OID, "linux").unwrap() }
@@ -29,6 +34,28 @@ fn enqueue(a: &Actions) -> i64 { a.enqueue(2, 11, "topic/work", OID, "linux").un
 fn expire(a: &Actions, id: i64) {
     a.db.lock().unwrap().execute("UPDATE rf_runs SET lease_until=unixepoch() WHERE id=?",
         &[Value::Integer(id)]).unwrap();
+}
+
+#[test]
+fn migration_forgets_old_credentials_and_preserves_runner_history() {
+    let mut db = Connection::memory(0).unwrap();
+    let mut tx = db.transaction().unwrap();
+    tx.execute("CREATE TABLE rf_users(id INTEGER PRIMARY KEY,admin INTEGER)", &[]).unwrap();
+    tx.execute("CREATE TABLE rf_repos(id INTEGER PRIMARY KEY,owner_id INTEGER,ready INTEGER)", &[]).unwrap();
+    tx.execute("CREATE TABLE rf_runs(repo_id INTEGER,state TEXT,lease_until INTEGER)", &[]).unwrap();
+    tx.execute("CREATE TABLE rf_runner_invites(digest BLOB,repo_id INTEGER,issuer_id INTEGER)", &[]).unwrap();
+    tx.execute("CREATE TABLE rf_runners(id INTEGER PRIMARY KEY,repo_id INTEGER,issuer_id INTEGER,
+        name TEXT,label TEXT,slots INTEGER,paused INTEGER,digest BLOB) STRICT", &[]).unwrap();
+    tx.execute("INSERT INTO rf_runner_invites VALUES(zeroblob(32),11,1)", &[]).unwrap();
+    tx.execute("INSERT INTO rf_runners VALUES(42,11,1,'legacy','linux',1,0,zeroblob(32))", &[]).unwrap();
+    enrollment::install(&mut tx).unwrap();
+    let rows = tx.query("SELECT id FROM rf_runners WHERE paused=1 AND digest IS NULL
+        AND confirmation IS NULL AND confirm_until IS NULL AND name='legacy'", &[]).unwrap();
+    assert_eq!(integer(&rows), Ok(42));
+    assert!(tx.query("SELECT digest FROM rf_runner_invites", &[]).unwrap().is_empty());
+    assert!(tx.execute("INSERT INTO rf_runners(repo_id,issuer_id,name,label,slots,paused,digest)
+        VALUES(11,1,'legacy','linux',1,0,zeroblob(32))", &[]).is_err());
+    tx.commit().unwrap();
 }
 
 #[test]
@@ -42,7 +69,9 @@ fn owner_controls_registration_and_each_code_is_consumed_once() {
     let code = a.invite(1, 11, "linux", 2).unwrap();
     assert_eq!(a.claim(&code), Err(Error::Denied));
     assert!(matches!(a.register(&code, "bad name"), Err(Error::Invalid)));
-    let token = a.register(&code, "build-1").unwrap();
+    let (token, confirmation) = a.register(&code, "build-1").unwrap();
+    let id = a.runners(1, 11).unwrap()[0].id;
+    a.approve(1, 11, id, &confirmation).unwrap();
     assert!(matches!(a.register(&code, "build-2"), Err(Error::Denied)));
     assert!(matches!(a.register(&token, "build-3"), Err(Error::Denied)));
     let second = a.invite(1, 11, "linux", 1).unwrap();
@@ -57,6 +86,118 @@ fn owner_controls_registration_and_each_code_is_consumed_once() {
     a.db.lock().unwrap().execute("UPDATE rf_repos SET owner_id=2 WHERE id=11", &[]).unwrap();
     assert!(matches!(a.register(&transferred, "late"), Err(Error::Denied)));
     assert_eq!(a.claim(&token), Err(Error::Denied));
+}
+
+#[test]
+fn pending_runner_needs_its_own_confirmation_and_cannot_resume() {
+    let a = fixture();
+    let job = enqueue(&a);
+    let code = a.invite(1, 11, "linux", 2).unwrap();
+    let rows = a.db.lock().unwrap().query("SELECT count(*) FROM rf_runner_invites
+        WHERE digest=? AND expires BETWEEN unixepoch()+540 AND unixepoch()+600",
+        &[a.digest(&code).unwrap()]).unwrap();
+    assert_eq!(integer(&rows), Ok(1));
+    let (token, proof) = a.register(&code, "worker").unwrap();
+    assert!(proof != token && proof != code && token != code);
+    let rows = a.db.lock().unwrap().query("SELECT count(*) FROM rf_runners
+        WHERE digest=? AND confirmation=? AND confirm_until BETWEEN unixepoch()+540 AND unixepoch()+600",
+        &[a.digest(&token).unwrap(), a.digest(&proof).unwrap()]).unwrap();
+    assert_eq!(integer(&rows), Ok(1));
+    let list = a.runners(1, 11).unwrap();
+    let id = list[0].id;
+    assert!(list[0].pending && list[0].paused);
+    assert_eq!(list[0].active, 0);
+    assert_eq!(a.pause(1, 11, id, true), Err(Error::Missing));
+    assert_eq!(a.pause(1, 11, id, false), Err(Error::Missing));
+    assert_eq!(a.approve(2, 11, id, &proof), Err(Error::Denied));
+    assert_eq!(a.approve(1, 12, id, &proof), Err(Error::Denied));
+    assert_eq!(a.approve(1, 11, id, &token), Err(Error::Denied));
+    assert_eq!(a.approve(1, 11, id, &code), Err(Error::Denied));
+    assert_eq!(a.claim(&token), Err(Error::Denied));
+    assert_eq!(a.heartbeat(&token, job, 1), Err(Error::Denied));
+    assert_eq!(a.append_log(&token, job, 1, 0, "test"), Err(Error::Denied));
+    assert_eq!(a.finish(&token, job, 1, true), Err(Error::Denied));
+    a.approve(1, 11, id, &proof).unwrap();
+    assert_eq!(a.approve(1, 11, id, &proof), Err(Error::Denied));
+    let list = a.runners(1, 11).unwrap();
+    assert!(!list[0].pending && !list[0].paused);
+    assert_eq!(a.claim(&proof), Err(Error::Denied));
+    assert_eq!(a.claim(&token).unwrap().unwrap().id, job);
+}
+
+#[test]
+fn name_reuse_after_expiration_or_revocation_requires_fresh_credentials() {
+    let a = fixture();
+    let code = a.invite(1, 11, "linux", 1).unwrap();
+    let (old, proof) = a.register(&code, "bin").unwrap();
+    let id = a.runners(1, 11).unwrap()[0].id;
+    let next = a.invite(1, 11, "linux", 1).unwrap();
+    assert!(matches!(a.register(&next, "bin"), Err(Error::Conflict)));
+    a.db.lock().unwrap().execute("UPDATE rf_runners SET confirm_until=unixepoch() WHERE id=?",
+        &[Value::Integer(id)]).unwrap();
+    assert_eq!(a.approve(1, 11, id, &proof), Err(Error::Denied));
+    assert_eq!(a.claim(&old), Err(Error::Denied));
+    let (pending, replacement) = a.register(&next, "bin").unwrap();
+    let list = a.runners(1, 11).unwrap();
+    assert_eq!(list.len(), 1);
+    let second = list[0].id;
+    assert!(second > id);
+    assert_eq!(a.approve(1, 11, second, &proof), Err(Error::Denied));
+    a.revoke(1, 11, second).unwrap();
+    assert_eq!(a.approve(1, 11, second, &replacement), Err(Error::Denied));
+    assert_eq!(a.claim(&pending), Err(Error::Denied));
+    assert!(a.runners(1, 11).unwrap().is_empty());
+    let approved = register(&a, "bin", 1);
+    assert_eq!(a.claim(&approved), Ok(None));
+    assert_eq!(a.claim(&old), Err(Error::Denied));
+    assert_eq!(a.claim(&pending), Err(Error::Denied));
+}
+
+#[test]
+fn cancelling_unused_codes_is_scoped_and_repeatable() {
+    let a = fixture();
+    let first = a.invite(1, 11, "linux", 1).unwrap();
+    let second = a.invite(1, 11, "linux", 1).unwrap();
+    let other = a.invite(1, 12, "linux", 1).unwrap();
+    assert_eq!(a.cancel_invites(2, 11), Err(Error::Denied));
+    a.cancel_invites(1, 11).unwrap();
+    a.cancel_invites(1, 11).unwrap();
+    assert!(matches!(a.register(&first, "a"), Err(Error::Denied)));
+    assert!(matches!(a.register(&second, "b"), Err(Error::Denied)));
+    assert!(a.register(&other, "c").is_ok());
+}
+
+#[test]
+fn personal_and_instance_enrollment_are_separate_from_projects() {
+    let a = fixture();
+    assert!(matches!(a.invite(2, -1, "linux", 1), Err(Error::Denied)));
+    assert!(matches!(a.invite(2, 0, "linux", 1), Err(Error::Denied)));
+    assert!(matches!(a.invite(1, -2, "linux", 1), Err(Error::Denied)));
+    for (user, scope) in [(1, -1), (2, -2), (1, 0), (1, 11)] {
+        let code = a.invite(user, scope, "linux", 1).unwrap();
+        let (token, proof) = a.register(&code, "worker").unwrap();
+        let list = a.runners(user, scope).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].pending);
+        assert_eq!(a.approve(3, scope, list[0].id, &proof), Err(Error::Denied));
+        a.approve(user, scope, list[0].id, &proof).unwrap();
+        let rows = a.db.lock().unwrap().query("SELECT repo_id FROM rf_authorized_runners WHERE digest=?",
+            &[a.digest(&token).unwrap()]).unwrap();
+        assert_eq!(integer(&rows), Ok(scope));
+    }
+    let global = a.invite(1, 0, "linux", 1).unwrap();
+    let (_, proof) = a.register(&global, "pending").unwrap();
+    let id = a.runners(1, 0).unwrap()[1].id;
+    let unused = a.invite(1, 0, "linux", 1).unwrap();
+    a.db.lock().unwrap().execute("UPDATE rf_users SET admin=0 WHERE id=1", &[]).unwrap();
+    assert_eq!(a.runners(1, 0), Err(Error::Denied));
+    a.db.lock().unwrap().execute("UPDATE rf_users SET admin=1 WHERE id=1", &[]).unwrap();
+    assert!(a.runners(1, 0).unwrap().is_empty());
+    assert_eq!(a.approve(1, 0, id, &proof), Err(Error::Denied));
+    assert!(matches!(a.register(&unused, "late"), Err(Error::Denied)));
+    assert_eq!(a.runners(1, -1).unwrap().len(), 1);
+    assert_eq!(a.runners(2, -2).unwrap().len(), 1);
+    assert_eq!(a.runners(1, 11).unwrap().len(), 1);
 }
 
 #[test]

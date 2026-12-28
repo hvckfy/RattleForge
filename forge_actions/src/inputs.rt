@@ -1,0 +1,198 @@
+#![dialect(Rust)]
+
+//! Plain inputs are shared by repository jobs. A protected run binds a
+//! single immutable secret generation and one confirmed runner to its OID.
+use crate::{Actions, Error, Job, changed, first, integer, owner, text};
+use fang_sqlite::{Transaction, Value};
+
+pub struct Input {
+    pub id: i64,
+    pub name: String,
+    pub value: Option<String>,
+}
+
+pub struct Target {
+    pub id: i64,
+    pub scope: i64,
+    pub name: String,
+    pub label: String,
+}
+
+pub(crate) fn install(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    tx.execute("CREATE TABLE rf_pool_optin(
+        repo_id INTEGER PRIMARY KEY REFERENCES rf_repos(id) ON DELETE CASCADE
+    ) STRICT", &[])?;
+    tx.execute("CREATE TABLE rf_action_inputs(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo_id INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
+        name TEXT NOT NULL, plain TEXT, sealed BLOB,
+        CHECK((plain IS NULL)<>(sealed IS NULL)), UNIQUE(repo_id,name)
+    ) STRICT", &[])?;
+    tx.execute("CREATE TRIGGER rf_inputs_transfer AFTER UPDATE OF owner_id,ready ON rf_repos
+        WHEN NEW.owner_id<>OLD.owner_id OR NEW.ready=0 BEGIN
+        DELETE FROM rf_pool_optin WHERE repo_id=OLD.id;
+        DELETE FROM rf_action_inputs WHERE repo_id=OLD.id;
+        END", &[])?;
+    tx.execute("CREATE TRIGGER rf_runner_delete BEFORE DELETE ON rf_repos BEGIN
+        DELETE FROM rf_runner_invites WHERE repo_id=OLD.id;
+        UPDATE rf_runners SET digest=NULL,paused=1 WHERE repo_id=OLD.id;
+        END", &[])?;
+    Ok(())
+}
+
+fn valid(name: &str, value: &str) -> bool {
+    !name.is_empty() && name.len() <= 48 && name.as_bytes()[0].is_ascii_uppercase() &&
+    name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') &&
+    !value.is_empty() && value.len() <= 1024 && value.bytes().all(|b| b >= 32 && b != 127)
+}
+
+fn context(repo: i64, user: i64, name: &str) -> String {
+    format!("rf-input-v1:{}:{}:{}", repo, user, name)
+}
+
+fn own_project(tx: &mut Transaction<'_>, viewer: i64, repo: i64) -> Result<(), Error> {
+    if repo <= 0 { return Err(Error::Denied); }
+    owner(tx, viewer, repo)
+}
+
+impl Actions {
+    pub fn shared(&self, user: i64, repo: i64) -> Result<bool, Error> {
+        self.transaction(|tx| {
+            own_project(tx, user, repo)?;
+            Ok(!tx.query("SELECT 1 FROM rf_pool_optin WHERE repo_id=?", &[Value::Integer(repo)])?.is_empty())
+        })
+    }
+
+    pub fn share(&self, user: i64, repo: i64, allow: bool) -> Result<(), Error> {
+        self.transaction(|tx| {
+            own_project(tx, user, repo)?;
+            if allow {
+                tx.execute("INSERT OR IGNORE INTO rf_pool_optin(repo_id) VALUES(?)", &[Value::Integer(repo)])?;
+            } else {
+                tx.execute("DELETE FROM rf_pool_optin WHERE repo_id=?", &[Value::Integer(repo)])?;
+                tx.execute("UPDATE rf_runs SET state='cancelled',lease_until=0 WHERE repo_id=?
+                    AND state IN ('queued','running') AND EXISTS
+                    (SELECT 1 FROM rf_runners r WHERE r.repo_id=0 AND
+                    (r.id=rf_runs.target OR r.id=rf_runs.runner_id))", &[Value::Integer(repo)])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn targets(&self, user: i64, repo: i64) -> Result<Vec<Target>, Error> {
+        self.transaction(|tx| {
+            own_project(tx, user, repo)?;
+            let rows = tx.query("SELECT id,scope,name,label FROM rf_targets
+                WHERE project=? AND paused=0 ORDER BY id", &[Value::Integer(repo)])?;
+            let mut list = Vec::new();
+            for row in &rows {
+                match row.as_slice() {
+                    [Value::Integer(id),Value::Integer(scope),Value::Text(name),Value::Text(label)] =>
+                        list.push(Target { id: *id, scope: *scope, name: name.clone(), label: label.clone() }),
+                    _ => return Err(Error::Database),
+                }
+            }
+            Ok(list)
+        })
+    }
+
+    pub fn inputs(&self, user: i64, repo: i64) -> Result<Vec<Input>, Error> {
+        self.transaction(|tx| {
+            own_project(tx, user, repo)?;
+            let rows = tx.query("SELECT id,name,plain FROM rf_action_inputs WHERE repo_id=? ORDER BY name",
+                &[Value::Integer(repo)])?;
+            let mut list = Vec::new();
+            for row in &rows {
+                match row.as_slice() {
+                    [Value::Integer(id),Value::Text(name),value] => {
+                        let plain = match value {
+                            Value::Text(value) => Some(value.clone()),
+                            Value::Null => None,
+                            _ => return Err(Error::Database),
+                        };
+                        list.push(Input { id: *id, name: name.clone(), value: plain });
+                    },
+                    _ => return Err(Error::Database),
+                }
+            }
+            Ok(list)
+        })
+    }
+
+    pub fn set_input(&self, user: i64, repo: i64, name: &str, value: &str, secret: bool) -> Result<(), Error> {
+        if !valid(name, value) { return Err(Error::Invalid); }
+        self.transaction(|tx| {
+            own_project(tx, user, repo)?;
+            // Changing the type requires explicit deletion to prevent accidental disclosure.
+            let flag = if secret { 1 } else { 0 };
+            tx.execute("DELETE FROM rf_action_inputs WHERE repo_id=? AND name=? AND (plain IS NULL)=?",
+                &[Value::Integer(repo), text(name), Value::Integer(flag)])?;
+            let count = integer(&tx.query("SELECT count(*) FROM rf_action_inputs WHERE repo_id=? AND (plain IS NULL)=?",
+                &[Value::Integer(repo), Value::Integer(flag)])?)?;
+            if count >= 16 { return Err(Error::Conflict); }
+            let (plain, sealed) = if secret {
+                let aad = context(repo, user, name);
+                (Value::Null, Value::Blob(self.vault.seal(aad.as_bytes(), value.as_bytes())?))
+            } else {
+                (text(value), Value::Null)
+            };
+            tx.execute("INSERT INTO rf_action_inputs(repo_id,name,plain,sealed) VALUES(?,?,?,?)",
+                &[Value::Integer(repo), text(name), plain, sealed])?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_input(&self, user: i64, repo: i64, id: i64) -> Result<(), Error> {
+        self.transaction(|tx| {
+            own_project(tx, user, repo)?;
+            tx.execute("DELETE FROM rf_action_inputs WHERE repo_id=? AND id=?",
+                &[Value::Integer(repo), Value::Integer(id)])?;
+            changed(tx, Error::Missing)
+        })
+    }
+
+    pub fn protected_run(&self, user: i64, repo: i64, branch: &str, oid: &str, runner: i64, secret: i64)
+        -> Result<i64, Error> {
+        if !forge_git::valid_branch(branch) || !forge_git::valid_oid(oid) || oid.bytes().all(|b| b == b'0') {
+            return Err(Error::Invalid);
+        }
+        self.transaction(|tx| {
+            own_project(tx, user, repo)?;
+            tx.execute("INSERT INTO rf_runs(repo_id,author_id,branch,oid,label,secret_id,target)
+                SELECT r.project,?,?,lower(?),r.label,s.id,r.id FROM rf_targets r
+                JOIN rf_action_inputs s ON s.repo_id=r.project WHERE r.project=? AND r.id=?
+                AND r.paused=0 AND s.id=? AND s.plain IS NULL",
+                &[Value::Integer(user),text(branch),text(oid),Value::Integer(repo),
+                  Value::Integer(runner),Value::Integer(secret)])?;
+            changed(tx, Error::Conflict)?;
+            integer(&tx.query("SELECT last_insert_rowid()", &[])?)
+        })
+    }
+
+    pub(crate) fn attach(&self, tx: &mut Transaction<'_>, job: &mut Job, repo: i64, protected: bool)
+        -> Result<(), Error> {
+        let rows = tx.query("SELECT name,plain FROM rf_action_inputs WHERE repo_id=? AND plain IS NOT NULL
+            ORDER BY name", &[Value::Integer(repo)])?;
+        for row in &rows {
+            match row.as_slice() {
+                [Value::Text(name),Value::Text(value)] => job.env.push((name.clone(),value.clone())),
+                _ => return Err(Error::Database),
+            }
+        }
+        if protected {
+            let rows = tx.query("SELECT s.name,s.sealed,p.owner_id FROM rf_runs q
+                JOIN rf_repos p ON p.id=q.repo_id AND p.owner_id=q.author_id
+                JOIN rf_action_inputs s ON s.repo_id=p.id AND s.id=q.secret_id
+                WHERE q.id=? AND p.id=? AND q.runner_id=q.target AND q.state='running'",
+                &[Value::Integer(job.id),Value::Integer(repo)])?;
+            match first(&rows, Error::Denied)? {
+                [Value::Text(name),Value::Blob(bytes),Value::Integer(uid)] => {
+                    let aad = context(repo, *uid, name);
+                    job.secret = Some((name.clone(),self.vault.open(aad.as_bytes(), bytes)?));
+                },
+                _ => return Err(Error::Database),
+            }
+        }
+        Ok(())
+    }
+}

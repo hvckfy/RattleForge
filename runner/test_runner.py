@@ -1,5 +1,6 @@
 """Linux checks with fake HTTPS responses and disposable operator executors."""
 
+import io
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,10 @@ import rattleforge_runner as runner
 
 TOKEN = "fat1_" + "t" * 32
 CODE = "fat1_" + "c" * 32
-JOB = dict(id=19, attempt=2, owner="dev", name="Repo.v1", branch="topic/файл", oid="a" * 40, label="linux")
+CONFIRMATION = "fat1_" + "a" * 32
+METADATA = dict(id=19, attempt=2, owner="dev", name="Repo.v1", branch="topic/файл", oid="a" * 40, label="linux")
+JOB = dict(METADATA, env={}, secrets={})
+PROTECTED = dict(JOB, env={"PATH": "fixture"}, secrets={"DEPLOY": "opaque-input"})
 
 
 class Fixture:
@@ -31,7 +35,7 @@ class Fixture:
     def post(self, operation, params=None, body=b""):
         self.calls.append((operation, params, body))
         if operation == "register":
-            return {"token": TOKEN}
+            return {"token": TOKEN, "confirmation": CONFIRMATION}
         if operation == "claim":
             return self.job
         if operation == "log":
@@ -72,10 +76,11 @@ class ProtocolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder).resolve() / "runner.json"
             client = Fixture()
-            runner.register(client, path, "build-1", CODE)
+            self.assertEqual(runner.register(client, path, "build-1", CODE), CONFIRMATION)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertEqual(parse_qs(client.calls[0][2].decode()), {"code": [CODE], "name": ["build-1"]})
             self.assertNotIn(CODE, path.read_text())
+            self.assertNotIn(CONFIRMATION, path.read_text())
             with self.assertRaises(runner.Failure):
                 runner.register(client, path, "build-2", CODE)
             self.assertEqual(len(client.calls), 1)
@@ -94,14 +99,80 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 runner.authenticate(client, alias)
 
+    def test_registration_rejects_bad_confirmation(self):
+        client = Fixture()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder).resolve() / "runner.json"
+            for response in ({"token": TOKEN}, {"token": "short", "confirmation": CONFIRMATION},
+                             {"token": TOKEN, "confirmation": TOKEN}, {"token": TOKEN, "confirmation": 1},
+                             {"token": TOKEN, "confirmation": CONFIRMATION, "extra": "value"}):
+                with patch.object(client, "post", return_value=response), self.assertRaises(runner.Failure):
+                    runner.register(client, path, "build-1", CODE)
+                self.assertFalse(path.exists())
+
+    def test_confirmation_goes_only_to_the_controlling_terminal(self):
+        client = Fixture()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder).resolve() / "runner.json"
+            with patch("builtins.open", side_effect=OSError), self.assertRaises(runner.Failure):
+                runner.register_interactive(client, path, "worker")
+            self.assertEqual(client.calls, [])
+            with patch("builtins.open") as tty, patch.object(sys, "stdin") as stdin, \
+                    patch.object(sys, "stdout", io.StringIO()) as out, \
+                    patch.object(sys, "stderr", io.StringIO()) as err, \
+                    patch.object(runner.getpass, "getpass", return_value=CODE):
+                stdin.isatty.return_value = True
+                tty.return_value.isatty.return_value = True
+                runner.register_interactive(client, path, "worker")
+                self.assertEqual(tty.call_args.args[0], "/dev/tty")
+                shown = "".join(call.args[0] for call in tty.return_value.write.call_args_list)
+                self.assertEqual(shown.count(CONFIRMATION), 1)
+                self.assertNotIn(TOKEN, shown)
+                self.assertEqual(out.getvalue() + err.getvalue(), "")
+
     def test_only_the_expected_job_shape_is_accepted(self):
         self.assertEqual(runner.validate_job(JOB), JOB)
+        with self.assertRaises(runner.Failure):
+            runner.validate_job(METADATA)
         for data in [dict(id=True), dict(attempt=0), dict(owner=".."), dict(name="../demo"),
                      dict(branch="ab\ncmd"), dict(oid="0" * 40), dict(oid="HEAD"), dict(command="ignored")]:
             with self.assertRaises(runner.Failure):
                 runner.validate_job(dict(JOB, **data))
         with self.assertRaises(runner.Failure):
             runner.document(b'{"id": 5, "id": 6}')
+        with self.assertRaises(runner.Failure):
+            runner.document(b'{"env": {"A": "one", "A": "two"}}')
+
+    def test_strict_input_maps_and_utf8_byte_limits(self):
+        for field in ("env", "secrets"):
+            for value in (None, [], {"A": None}, {"A": ""}, {"A": "я" * 512 + "a"},
+                          {"A": "a\x7f"}, {"A": "a\n"}, {"A": "\ud800"}, {"A": "\0"},
+                          {"a": "x"}, {"_A": "x"}, {"1A": "x"}, {"A" * 49: "x"}, {"A=B": "x"}):
+                with self.assertRaises(runner.Failure):
+                    runner.validate_job({**JOB, field: value})
+        for bad in (dict(JOB, env={f"K{i}": "x" for i in range(17)}),
+                    dict(JOB, secrets={"K": "a", "L": "b"}),
+                    dict(JOB, env={"K": "a"}, secrets={"K": "b"})):
+            with self.assertRaises(runner.Failure):
+                runner.validate_job(bad)
+
+    @patch.object(runner.signal, "setitimer")
+    @patch.object(runner.http.client, "HTTPSConnection")
+    def test_protected_claim_and_bounded_reply(self, connect, _alarm):
+        client = runner.Client("https://forge.example")
+        client.token = TOKEN
+        job = dict(JOB, env={f"VAR_{i}": "я" * 512 for i in range(16)}, secrets={"S" * 48: "x" * 1024})
+        connection = connect.return_value
+        reply = connection.getresponse.return_value
+        reply.status, reply.length = 200, 0
+        reply.headers.get_content_type.return_value = "application/json"
+        reply.read.return_value = json.dumps(job).encode("ascii")
+        self.assertEqual(runner.validate_job(client.post("claim", {"protected": 1})), job)
+        self.assertEqual(connection.request.call_args.args, ("POST", "/_runner/claim?protected=1"))
+        reply.read.assert_called_once_with(runner.MAX_REPLY + 1)
+        reply.read.return_value = b" " * (runner.MAX_REPLY + 1)
+        with self.assertRaisesRegex(runner.Failure, "too large"):
+            client.post("claim")
 
     def test_heartbeat_and_utf8_byte_offsets(self):
         client = Fixture()
@@ -125,8 +196,40 @@ class ProtocolTests(unittest.TestCase):
         self.assertFalse(runner.once(Fixture(JOB), None, 0))
         client = Fixture(dict(JOB, label="probe"))
         self.assertTrue(runner.once(client, None, 0))
+        self.assertEqual(client.calls[0], ("claim", None, b""))
         self.assertEqual([call[0] for call in client.calls], ["claim", "heartbeat", "log", "finish"])
         popen.assert_not_called()
+
+    @patch.object(runner, "execute")
+    def test_explicit_opt_in_is_required_for_secrets(self, execute):
+        for path, enabled in ((None, False), (None, True), (Path("/adapter"), False)):
+            client = Fixture(dict(PROTECTED, label="probe"))
+            with self.assertRaises(runner.Failure):
+                runner.once(client, path, 1, allow_secrets=enabled)
+            self.assertEqual(client.calls[0], ("claim", None, b""))
+            self.assertEqual([c[0] for c in client.calls], ["claim", "heartbeat", "finish"])
+            self.assertEqual(client.calls[-1][1]["success"], 0)
+        execute.assert_not_called()
+
+    def test_protected_lease_renews_and_sends_only_result(self):
+        client = Fixture()
+        with patch.object(runner.time, "monotonic", return_value=100) as clock:
+            lease = runner.Lease(client, PROTECTED)
+            lease.append("private output")
+            lease.flush(force=True)
+            clock.return_value += runner.HEARTBEAT
+            lease.finish(False, "private diagnostic")
+        self.assertFalse(lease.pending)
+        self.assertEqual([c[0] for c in client.calls], ["heartbeat", "heartbeat", "finish"])
+        self.assertEqual(client.calls[-1], ("finish", {"id": 19, "attempt": 2, "success": 0}, b""))
+
+    def test_opt_in_has_no_short_form_or_probe_variant(self):
+        base = ["runner", "--origin", "https://forge.example", "--token-file", "/tmp/file"]
+        for args in (["probe", "--allow-secrets"], ["run", "--executor", "/adapter", "--allow"]):
+            with patch.object(sys, "argv", base + args), patch.object(sys, "stderr", io.StringIO()), \
+                    self.assertRaises(SystemExit) as error:
+                runner.main()
+            self.assertEqual(error.exception.code, 2)
 
     def test_lost_lease_has_no_finish_or_replayed_chunk(self):
         class Lost(Fixture):
@@ -144,15 +247,19 @@ class ProtocolTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "The worker requires Linux")
 class ExecutorTests(unittest.TestCase):
-    def execute(self, source, timeout=5):
+    def execute(self, source, timeout=5, job=JOB, allow_secrets=False):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder).resolve() / "operator adapter"
             path.write_text(f"#!{Path(sys.executable).resolve()} -I\n" + source, encoding="utf-8")
             path.chmod(0o700)
-            client = Fixture(JOB)
-            result = runner.once(client, path, timeout)
+            client = Fixture(job)
+            result = runner.once(client, path, timeout, allow_secrets=allow_secrets)
+            self.assertEqual(client.calls[0], ("claim", {"protected": 1} if allow_secrets else None, b""))
             self.assertEqual(client.calls[-1][0], "finish")
             self.assertEqual(client.calls[-1][1]["success"], int(result))
+            if job["secrets"]:
+                self.assertTrue(all(c[0] == "heartbeat" for c in client.calls[1:-1]))
+                self.assertFalse(client.log)
             return result, bytes(client.log)
 
     def test_job_only_on_stdin(self):
@@ -161,11 +268,32 @@ class ExecutorTests(unittest.TestCase):
                 "import json, os, sys\n"
                 "assert len(sys.argv) == 1 and os.getcwd() == '/'\n"
                 "assert 'RF_TEST_SECRET' not in os.environ and 'HOME' not in os.environ\n"
+                "assert 'LD_PRELOAD' not in os.environ and os.environ['RF_INPUT_LD_PRELOAD'] == 'fixture'\n"
+                "assert os.environb[b'RF_INPUT_LANG'] == 'я'.encode('utf-8')\n"
                 "print('private diagnostic', file=sys.stderr)\n"
-                "print(json.dumps(json.load(sys.stdin)))\n"
+                "print(json.dumps(json.load(sys.stdin)))\n",
+                job=dict(JOB, env={"LD_PRELOAD": "fixture", "LANG": "я"}),
             )
         self.assertTrue(result)
-        self.assertEqual(json.loads(log), JOB)
+        self.assertEqual(json.loads(log), METADATA)
+
+    def test_protected_inputs_never_reach_stdin_or_output(self):
+        source = (
+            "import json, os, sys\n"
+            "assert len(sys.argv) == 1 and 'DEPLOY' not in os.environ\n"
+            "assert os.environ['RF_INPUT_DEPLOY'] == 'opaque-input'\n"
+            "assert os.environ['RF_INPUT_PATH'] == 'fixture'\n"
+            f"assert json.load(sys.stdin) == {METADATA!r}\n"
+            "assert all(os.path.samefile(f'/proc/self/fd/{fd}', '/dev/null') for fd in (1, 2))\n"
+            "print(os.environ['RF_INPUT_DEPLOY'] * 10000)\n"
+            "print(os.environ['RF_INPUT_DEPLOY'], file=sys.stderr)\n"
+        )
+        self.assertEqual(self.execute(source, job=PROTECTED, allow_secrets=True), (True, b""))
+        for failure in ("raise SystemExit(1)", "import time\ntime.sleep(30)"):
+            self.assertEqual(self.execute(failure, timeout=1, job=PROTECTED, allow_secrets=True), (False, b""))
+
+    def test_opted_in_worker_still_logs_ordinary_jobs(self):
+        self.assertEqual(self.execute("print('done')", allow_secrets=True), (True, b"done\n"))
 
     def test_nonzero_and_output_limits_fail_closed(self):
         result, log = self.execute("import sys\nsys.stdout.buffer.write(b'\\x00\\xff')\nsys.exit(1)\n")

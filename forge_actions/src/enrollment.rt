@@ -1,0 +1,139 @@
+#![dialect(Rust)]
+
+//! The worker receives a bearer token and a separate one-use confirmation.
+//! The owner enters only the latter, after checking the worker out of band.
+use crate::{Actions, Error, MAX_SLOTS, changed, owner, text, valid_name};
+use fang_sqlite::{Transaction, Value};
+
+const WINDOW_SECONDS: i64 = 600;
+
+/// Retain historical identities but require workers enrolled under the old
+/// rules to enroll again. Called once during the schema migration.
+pub(crate) fn install(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    tx.execute("DELETE FROM rf_runner_invites", &[])?;
+    tx.execute("UPDATE rf_runners SET digest=NULL,paused=1 WHERE digest IS NOT NULL", &[])?;
+    tx.execute("ALTER TABLE rf_runners ADD COLUMN confirmation BLOB", &[])?;
+    tx.execute("ALTER TABLE rf_runners ADD COLUMN confirm_until INTEGER", &[])?;
+    tx.execute("CREATE INDEX rf_runner_deadline ON rf_runners(confirm_until)
+        WHERE confirmation IS NOT NULL", &[])?;
+    // Older servers still connected cannot redeem a new invitation using a
+    // one-step INSERT.
+    tx.execute("CREATE TRIGGER rf_runner_require_confirmation BEFORE INSERT ON rf_runners
+        WHEN NEW.digest IS NULL OR NEW.confirmation IS NULL OR length(NEW.confirmation)<>32
+            OR NEW.confirmation=NEW.digest OR NEW.paused<>1 OR NEW.confirm_until IS NULL BEGIN
+            SELECT RAISE(ABORT,'runner confirmation required');
+        END", &[])?;
+    revocation(tx)?;
+    tx.execute("DROP VIEW IF EXISTS rf_authorized_runners", &[])?;
+    tx.execute("CREATE VIEW rf_authorized_runners AS
+        SELECT r.id,r.repo_id,r.name,r.label,r.slots,r.paused,r.digest
+        FROM rf_runners r JOIN rf_users issuer ON issuer.id=r.issuer_id
+        WHERE r.digest IS NOT NULL AND r.confirmation IS NULL AND r.confirm_until IS NULL AND (
+            (r.repo_id>0 AND EXISTS (SELECT 1 FROM rf_repos p
+                WHERE p.id=r.repo_id AND p.ready=1 AND p.owner_id=issuer.id))
+            OR (r.repo_id<0 AND r.repo_id=-issuer.id)
+            OR (r.repo_id=0 AND issuer.admin=1))", &[])?;
+    Ok(())
+}
+
+// Neither a project transfer back to the old owner nor a later promotion
+// should revive credentials, pending confirmations, or invitation codes.
+fn revocation(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    tx.execute("DROP TRIGGER IF EXISTS rf_action_transfer", &[])?;
+    tx.execute("CREATE TRIGGER rf_action_transfer AFTER UPDATE OF owner_id,ready ON rf_repos
+        WHEN OLD.id>0 AND (NEW.owner_id<>OLD.owner_id OR NEW.ready=0) BEGIN
+            DELETE FROM rf_runner_invites WHERE repo_id=OLD.id;
+            UPDATE rf_runners SET digest=NULL,paused=1,confirmation=NULL,confirm_until=NULL
+            WHERE repo_id=OLD.id;
+            UPDATE rf_runs SET state='failed',lease_until=0
+            WHERE repo_id=OLD.id AND state IN ('queued','running');
+        END", &[])?;
+    tx.execute("CREATE TRIGGER rf_runner_admin_loss AFTER UPDATE OF admin ON rf_users
+        WHEN OLD.admin=1 AND NEW.admin=0 BEGIN
+            DELETE FROM rf_runner_invites WHERE repo_id=0 AND issuer_id=OLD.id;
+            UPDATE rf_runners SET digest=NULL,paused=1,confirmation=NULL,confirm_until=NULL
+            WHERE repo_id=0 AND issuer_id=OLD.id;
+        END", &[])?;
+    Ok(())
+}
+
+// Unconfirmed workers have never owned a lease and have no history to keep.
+// Reads and approvals also enforce expiration independently of this cleanup.
+pub(crate) fn cleanup(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    tx.execute("DELETE FROM rf_runner_invites WHERE digest IN
+        (SELECT digest FROM rf_runner_invites WHERE expires<=unixepoch() ORDER BY expires LIMIT 128)", &[])?;
+    tx.execute("DELETE FROM rf_runners WHERE id IN
+        (SELECT id FROM rf_runners WHERE confirmation IS NOT NULL AND confirm_until<=unixepoch()
+         ORDER BY confirm_until LIMIT 128)", &[])?;
+    Ok(())
+}
+
+impl Actions {
+    /// Scope, label, and slots come from the owner, never the worker.
+    pub fn invite(&self, viewer: i64, repo: i64, label: &str, slots: i64) -> Result<String, Error> {
+        if !valid_name(label) || slots < 1 || slots > MAX_SLOTS { return Err(Error::Invalid); }
+        self.transaction(|tx| {
+            owner(tx, viewer, repo)?;
+            cleanup(tx)?;
+            let (wire, tag) = self.issue()?;
+            tx.execute("INSERT INTO rf_runner_invites(digest,repo_id,issuer_id,expires,label,slots)
+                VALUES(?,?,?,unixepoch()+?,?,?)",
+                &[tag, Value::Integer(repo), Value::Integer(viewer), Value::Integer(WINDOW_SECONDS),
+                  text(label), Value::Integer(slots)])?;
+            Ok(wire)
+        })
+    }
+
+    /// Withdraw every unredeemed invitation in this scope.
+    pub fn cancel_invites(&self, viewer: i64, repo: i64) -> Result<(), Error> {
+        self.transaction(|tx| {
+            owner(tx, viewer, repo)?;
+            tx.execute("DELETE FROM rf_runner_invites WHERE repo_id=?", &[Value::Integer(repo)])?;
+            Ok(())
+        })
+    }
+
+    /// Consume the invitation and return (runner token, owner confirmation).
+    /// Neither value can authorize a lease before the owner's separate approval.
+    pub fn register(&self, code: &str, name: &str) -> Result<(String, String), Error> {
+        if !valid_name(name) { return Err(Error::Invalid); }
+        let invite = self.digest(code)?;
+        self.transaction(|tx| {
+            // Reclaim this specific name even if a large expiry backlog remains.
+            tx.execute("DELETE FROM rf_runners WHERE repo_id=(
+                    SELECT repo_id FROM rf_runner_invites WHERE digest=?)
+                AND name=? AND digest IS NOT NULL AND confirmation IS NOT NULL
+                AND confirm_until<=unixepoch()", &[invite.clone(), text(name)])?;
+            let (token, tag) = self.issue()?;
+            let (confirmation, proof) = self.issue()?;
+            tx.execute("INSERT INTO rf_runners(repo_id,issuer_id,name,label,slots,digest,
+                    paused,confirmation,confirm_until)
+                SELECT i.repo_id,i.issuer_id,?,i.label,i.slots,?,1,?,unixepoch()+?
+                FROM rf_runner_invites i JOIN rf_users issuer ON issuer.id=i.issuer_id
+                WHERE i.digest=? AND i.expires>unixepoch() AND (
+                    (i.repo_id>0 AND EXISTS (SELECT 1 FROM rf_repos p
+                        WHERE p.id=i.repo_id AND p.ready=1 AND p.owner_id=issuer.id))
+                    OR (i.repo_id<0 AND i.repo_id=-issuer.id)
+                    OR (i.repo_id=0 AND issuer.admin=1))",
+                &[text(name), tag, proof, Value::Integer(WINDOW_SECONDS), invite.clone()])?;
+            changed(tx, Error::Denied)?;
+            tx.execute("DELETE FROM rf_runner_invites WHERE digest=?", &[invite])?;
+            changed(tx, Error::Denied)?;
+            Ok((token, confirmation))
+        })
+    }
+
+    pub fn approve(&self, viewer: i64, repo: i64, id: i64, confirmation: &str) -> Result<(), Error> {
+        let proof = self.digest(confirmation)?;
+        self.transaction(|tx| {
+            owner(tx, viewer, repo)?;
+            tx.execute("UPDATE rf_runners SET confirmation=NULL,confirm_until=NULL,paused=0
+                WHERE repo_id=? AND id=? AND digest IS NOT NULL AND paused=1
+                    AND confirmation=? AND confirm_until>unixepoch()
+                    AND (issuer_id=? OR (repo_id=0 AND EXISTS (SELECT 1 FROM rf_users u
+                        WHERE u.id=rf_runners.issuer_id AND u.admin=1)))",
+                &[Value::Integer(repo), Value::Integer(id), proof, Value::Integer(viewer)])?;
+            changed(tx, Error::Denied)
+        })
+    }
+}

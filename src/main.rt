@@ -76,7 +76,11 @@ fn main() -> io::Result<()> {
     for name in ["RF_SESSION_KEY", "RF_INVITE_KEY", "RF_GIT_KEY"] {
         if runner_key == setting(name)? { return Err(invalid("Use a separate RF_RUNNER_KEY")); }
     }
-    let actions = forge_actions::Actions::new(&db, runner_key.as_bytes())
+    let secrets_key = setting("RF_SECRETS_KEY")?;
+    for name in ["RF_SESSION_KEY", "RF_INVITE_KEY", "RF_GIT_KEY", "RF_RUNNER_KEY"] {
+        if secrets_key.eq_ignore_ascii_case(&setting(name)?) { return Err(invalid("Use a separate RF_SECRETS_KEY")); }
+    }
+    let actions = forge_actions::Actions::new(&db, runner_key.as_bytes(), &secrets_key)
         .map_err(|_| invalid("Could not initialize Actions"))?;
     forge_git::version().map_err(|_| invalid("Cannot run Git"))?;
     let state = Arc::new(State {

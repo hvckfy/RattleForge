@@ -1,5 +1,5 @@
 use crate::views::{base, h, page as render, secret};
-use crate::web::{Reply, Viewer, go, param, value};
+use crate::web::{Reply, Viewer, go, optional, param, value};
 use crate::State;
 use fang::{App, ApplicationError as Error, JsonError, JsonWriter, Request, Response, Status};
 use forge_access::Repo;
@@ -18,10 +18,14 @@ fn failure(e: jobs::Error) -> Error {
 }
 
 fn encode(job: &jobs::Job) -> Result<Vec<u8>, JsonError> {
+    let mut env = JsonWriter::new();
+    let mut secrets = JsonWriter::new();
+    for (name, value) in &job.env { env = env.string(name, value.as_bytes())?; }
+    if let Some((name, value)) = &job.secret { secrets = secrets.string(name, value)?; }
     Ok(JsonWriter::new().integer("id", job.id)?.integer("attempt", job.attempt)?
         .string("owner", job.owner.as_bytes())?.string("name", job.name.as_bytes())?
         .string("branch", job.branch.as_bytes())?.string("oid", job.oid.as_bytes())?
-        .string("label", job.label.as_bytes())?.finish())
+        .string("label", job.label.as_bytes())?.object("env", env)?.object("secrets", secrets)?.finish())
 }
 
 fn number(req: &Request, key: &[u8]) -> Result<i64, Error> {
@@ -36,8 +40,9 @@ fn agent(state: &State, req: &Request, route: &str) -> Reply {
     let api = &state.actions;
     if route == "/_runner/register" {
         let form = req.form_values().map_err(|_| Error::BadRequest)?;
-        let token = api.register(&value(&form, "code")?, &value(&form, "name")?).map_err(failure)?;
-        let out = JsonWriter::new().string("token", token.as_bytes()).map_err(|_| Error::Internal)?.finish();
+        let (token, confirmation) = api.register(&value(&form, "code")?, &value(&form, "name")?).map_err(failure)?;
+        let out = JsonWriter::new().string("token", token.as_bytes()).map_err(|_| Error::Internal)?
+            .string("confirmation", confirmation.as_bytes()).map_err(|_| Error::Internal)?.finish();
         return Response::json(Status::Ok, out).map_err(|_| Error::Internal);
     }
     let headers = req.header_values(b"Authorization");
@@ -45,7 +50,10 @@ fn agent(state: &State, req: &Request, route: &str) -> Reply {
     let auth = std::str::from_utf8(headers[0]).map_err(|_| Error::Forbidden)?;
     let token = auth.strip_prefix("Bearer ").ok_or(Error::Forbidden)?;
     if route == "/_runner/claim" {
-        let Some(job) = api.claim(token).map_err(failure)? else { return Ok(Response::no_content()); };
+        let allow = match req.query_u64(b"protected").map_err(|_| Error::BadRequest)? {
+            None => false, Some(1) => true, _ => return Err(Error::BadRequest),
+        };
+        let Some(job) = api.claim_with_secrets(token, allow).map_err(failure)? else { return Ok(Response::no_content()); };
         return Response::json(Status::Ok, encode(&job).map_err(|_| Error::Internal)?)
             .map_err(|_| Error::Internal);
     }
@@ -94,48 +102,140 @@ fn positive(v: &str) -> Result<i64, Error> {
     Ok(n)
 }
 
-fn runners(v: &Viewer, r: &Repo, req: &Request, post: bool) -> Reply {
-    if v.user.name != r.owner { return Err(Error::Forbidden); }
+pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, global: bool) -> Reply {
     let api = &v.state.actions;
     let user = v.user.id;
-    let path = format!("{}/runners", base(r));
-    let mut html = String::from(r#"<h1>Раннеры</h1>
-<p>Раннер берёт задания только этого проекта с совпадающей меткой. Каждый слот обслуживает один процесс.</p>
+    let (scope, path, title, caption) = match project {
+        Some(r) => {
+            if v.user.name != r.owner { return Err(Error::Forbidden); }
+            (r.id, format!("{}/runners", base(r)), "Раннеры", "Только для этого репозитория.")
+        },
+        None if global => {
+            if !v.user.admin { return Err(Error::Forbidden); }
+            (0, String::from("/server-runners"), "Раннеры сервера",
+                "Для всех внутренних репозиториев и закрытых проектов, владельцы которых разрешили общий пул.")
+        },
+        None => (-user, String::from("/runners"), "Мои раннеры", "Для всех ваших репозиториев, включая закрытые."),
+    };
+    let mut html = format!(r#"<h1>{}</h1><p>{} Метка определяет очередь, слоты ограничивают число одновременных заданий.</p>
+<h2>Подключить раннер</h2><p>Передайте одноразовый код на нужную машину. После регистрации введите код подтверждения из её терминала. Каждый код действует 10 минут.</p>
 <form class="row" method="post">
 <label>Метка<input name="label" value="linux" maxlength="64" required></label>
 <label>Слоты<input type="number" name="slots" min="1" max="16" value="1" required></label>
-<button name="action" value="invite" class="primary">Получить код подключения</button></form>"#);
+<button name="action" value="invite" class="primary">Получить код подключения</button>
+<button name="action" value="invalidate">Отозвать неиспользованные коды</button></form>"#, title, caption);
     if post {
         let form = req.form_values().map_err(|_| Error::BadRequest)?;
         let action = value(&form, "action")?;
         if action == "invite" {
-            let code = api.invite(user, r.id, &value(&form, "label")?, positive(&value(&form, "slots")?)?)
+            let code = api.invite(user, scope, &value(&form, "label")?, positive(&value(&form, "slots")?)?)
                 .map_err(failure)?;
             html.push_str(&secret("Одноразовый код подключения", &code));
         } else {
-            let runner = positive(&value(&form, "id")?)?;
             match action.as_str() {
-                "pause" | "resume" => api.pause(user, r.id, runner, action == "pause").map_err(failure)?,
-                "revoke" => api.revoke(user, r.id, runner).map_err(failure)?,
-                _ => return Err(Error::BadRequest),
+                "invalidate" => api.cancel_invites(user, scope).map_err(failure)?,
+                "share" | "unshare" => api.share(user, scope, action == "share").map_err(failure)?,
+                "variable" | "secret" => api.set_input(user, scope, &value(&form, "name")?,
+                    &value(&form, "value")?, action == "secret").map_err(failure)?,
+                _ => {
+                    let id = positive(&value(&form, "id")?)?;
+                    match action.as_str() {
+                        "delete" => api.delete_input(user, scope, id).map_err(failure)?,
+                        "approve" => api.approve(user, scope, id, &value(&form, "confirmation")?).map_err(failure)?,
+                        "pause" | "resume" => api.pause(user, scope, id, action == "pause").map_err(failure)?,
+                        "revoke" => api.revoke(user, scope, id).map_err(failure)?,
+                        _ => return Err(Error::BadRequest),
+                    }
+                },
             }
             return go(&path);
         }
     }
-    let list = api.runners(user, r.id).map_err(failure)?;
+    let list = api.runners(user, scope).map_err(failure)?;
     if list.is_empty() { html.push_str("<p>Нет зарегистрированных раннеров.</p>"); }
     for runner in list {
         html.push_str(&format!(r#"<form method="post" class="item"><input type="hidden" name="id" value="{}">
-<b>{}</b><code>{}</code><span>Занято {} из {}</span>
-<button name="action" value="{}">{}</button><button name="action" value="revoke">Отключить</button></form>"#,
-            runner.id, h(&runner.name), h(&runner.label), runner.active, runner.slots,
-            if runner.paused { "resume" } else { "pause" }, if runner.paused { "Возобновить" } else { "Приостановить" }));
+<b>{}</b><code>{}</code>"#, runner.id, h(&runner.name), h(&runner.label)));
+        if runner.pending {
+            html.push_str(r#"<label>Код с машины<input type="password" name="confirmation" autocomplete="off"></label>
+<button name="action" value="approve">Подтвердить</button>"#);
+        } else {
+            html.push_str(&format!(r#"<span>Занято {} из {}</span>
+<button name="action" value="{}">{}</button>"#,runner.active, runner.slots,
+                if runner.paused { "resume" } else { "pause" },
+                if runner.paused { "Возобновить" } else { "Приостановить" }));
+        }
+        html.push_str(r#"<button name="action" value="revoke">Отключить</button></form>"#);
     }
-    render(v, Some(r), "Раннеры", &html)
+    if let Some(repo) = project {
+        if repo.private {
+            let shared = api.shared(user, scope).map_err(failure)?;
+            html.push_str(&format!(r#"<h2>Общий пул сервера</h2><p>Общие раннеры получат задания этого закрытого проекта.</p>
+<form method="post"><button name="action" value="{}">{}</button></form>"#,
+                if shared { "unshare" } else { "share" },
+                if shared { "Запретить общий пул" } else { "Разрешить общий пул" }));
+        }
+        inputs(&mut html, api, user, scope)?;
+    }
+    render(v, project, title, &html)
+}
+
+fn inputs(html: &mut String, api: &jobs::Actions, user: i64, scope: i64) -> Result<(), Error> {
+    html.push_str(r#"<h2>Переменные и секреты Actions</h2>
+<p>Имя начинается с заглавной латинской буквы. Допустимы цифры и подчёркивания. В задании к имени добавляется <code>RF_INPUT_</code>. Повторное сохранение заменит значение.</p>"#);
+    for (kind, title, field, hint) in [
+        ("variable", "Переменная", "text", "Доступна каждому заданию. Значение может попасть в журнал."),
+        ("secret", "Секрет", "password", "Только для выбранного запуска. Прочитать значение после сохранения нельзя."),
+    ] {
+        html.push_str(&format!(r#"<p>{}</p><form method="post" class="row" autocomplete="off">
+<label>{}<input name="name" maxlength="48" pattern="[A-Z][A-Z0-9_]{{0,47}}" required></label>
+<label>Значение<input type="{}" name="value" maxlength="1024" autocomplete="off" required></label>
+<button name="action" value="{}">Сохранить</button></form>"#, hint, title, field, kind));
+    }
+    for field in api.inputs(user, scope).map_err(failure)? {
+        let detail = match &field.value {
+            None => String::from("Секрет · значение скрыто"),
+            Some(plain) => h(plain),
+        };
+        html.push_str(&format!(r#"<form method="post" class="item"><input type="hidden" name="id" value="{}">
+<code>{}</code><span>{}</span><button name="action" value="delete">Удалить</button></form>"#,
+            field.id, h(&field.name), detail));
+    }
+    Ok(())
+}
+
+fn protected_form(html: &mut String, v: &Viewer, r: &Repo, branches: &[forge_git::Branch]) -> Result<(), Error> {
+    let api = &v.state.actions;
+    let fields = api.inputs(v.user.id, r.id).map_err(failure)?;
+    if !fields.iter().any(|field| field.value.is_none()) { return Ok(()); }
+    let targets = api.targets(v.user.id, r.id).map_err(failure)?;
+    if targets.is_empty() {
+        html.push_str("<p>Для запуска с секретом подтвердите раннер.</p>");
+        return Ok(());
+    }
+    html.push_str(r#"<details><summary>Запуск с секретом</summary>
+<p>Проверьте код коммита и машину. Задание получит один секрет. Вывод команды в журнал не передаётся.</p>
+<form method="post"><label>Ветка и коммит<select required name="revision"><option value="">Выберите коммит</option>"#);
+    for b in branches {
+        html.push_str(&format!(r#"<option value="{}:{}">{} · {}</option>"#, b.oid, h(&b.name), h(&b.name), b.oid));
+    }
+    html.push_str(r#"</select></label><label>Раннер<select name="runner" required><option value="">Выберите машину</option>"#);
+    for t in targets {
+        let scope = if t.scope == 0 { "Сервер" } else if t.scope < 0 { "Личный" } else { "Проект" };
+        html.push_str(&format!(r#"<option value="{}">{} · {} · {}</option>"#, t.id, scope, h(&t.name),h(&t.label)));
+    }
+    html.push_str(r#"</select></label><label>Секрет<select name="secret" required><option value="">Выберите секрет</option>"#);
+    for f in fields {
+        if f.value.is_none() {
+            html.push_str(&format!(r#"<option value="{}">{}</option>"#, f.id,h(&f.name)));
+        }
+    }
+    html.push_str(r#"</select></label><button name="mode" value="protected">Запустить с секретом</button></form></details>"#);
+    Ok(())
 }
 
 pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Reply {
-    if path.ends_with("/runners") { return runners(v, r, req, post); }
+    if path.ends_with("/runners") { return runners(v, Some(r), req, post, false); }
     let api = &v.state.actions;
     let user = v.user.id;
     let root = format!("{}/actions", base(r));
@@ -163,6 +263,17 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
         let store = forge_git::repo_path(&v.state.root, r.id).map_err(|_| Error::Internal)?;
         if post {
             let form = req.form_values().map_err(|_| Error::BadRequest)?;
+            if optional(&form, "mode")? == "protected" {
+                if r.owner != v.user.name { return Err(Error::Forbidden); }
+                let revision = value(&form, "revision")?;
+                let (oid, branch) = revision.split_once(':').ok_or(Error::BadRequest)?;
+                if forge_git::resolve(&store, branch).map_err(|_| Error::NotFound)? != oid {
+                    return Err(Error::Conflict);
+                }
+                let id = api.protected_run(user, r.id, branch, oid, positive(&value(&form,"runner")?)?,
+                    positive(&value(&form,"secret")?)?).map_err(failure)?;
+                return go(&format!("{}/{}", root, id));
+            }
             let branch = value(&form, "branch")?;
             let label = value(&form, "label")?;
             let oid = forge_git::resolve(&store, &branch).map_err(|_| Error::NotFound)?;
@@ -174,11 +285,12 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
             html.push_str("<p>Отправьте первую ветку, чтобы запустить задание.</p>");
         } else {
             html.push_str(r#"<form method="post" class="row"><label>Ветка<select name="branch">"#);
-            for b in branches {
+            for b in &branches {
                 html.push_str(&format!(r#"<option value="{}">{}</option>"#, h(&b.name), h(&b.name)));
             }
             html.push_str(r#"</select></label><label>Метка раннера<input name="label" required maxlength="64" value="linux"></label>
 <button class="primary">Запустить</button></form>"#);
+            if r.owner == v.user.name { protected_form(&mut html, v, r, &branches)?; }
         }
     }
     let runs = api.runs(user, r.id).map_err(failure)?;

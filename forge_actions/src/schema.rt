@@ -7,17 +7,49 @@ pub(crate) fn install(db: &mut Connection) -> Result<(), Error> {
     let mut tx = db.transaction()?;
     tx.execute("CREATE TABLE IF NOT EXISTS rf_action_schema(version INTEGER PRIMARY KEY) STRICT", &[])?;
     let rows = tx.query("SELECT version FROM rf_action_schema", &[])?;
-    match rows.as_slice() {
-        [] => {
-            runners(&mut tx)?;
-            queue(&mut tx)?;
-            revocation(&mut tx)?;
-            tx.execute("INSERT INTO rf_action_schema(version) VALUES(1)", &[])?;
-        },
-        [v] if matches!(v.as_slice(), [Value::Integer(1)]) => (),
+    let upgrading = match rows.as_slice() {
+        [] => false,
+        [v] if matches!(v.as_slice(), [Value::Integer(1)]) => true,
+        [v] if matches!(v.as_slice(), [Value::Integer(2)]) => return Ok(tx.commit()?),
         _ => return Err(Error::Database),
-    }
+    };
+    if upgrading { preserve(&mut tx)?; }
+    runners(&mut tx)?;
+    crate::inputs::install(&mut tx)?;
+    queue(&mut tx)?;
+    revocation(&mut tx)?;
+    if upgrading { restore(&mut tx)?; }
+    crate::enrollment::install(&mut tx)?;
+    tx.execute("INSERT INTO rf_action_schema(version) VALUES(2)", &[])?;
     tx.commit()?;
+    Ok(())
+}
+
+// Scope IDs replace the original repository-only foreign keys. Keep history
+// and abandon outstanding work instead of moving it into a wider runner pool.
+fn preserve(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    for sql in [
+        "DROP VIEW rf_live_leases", "DROP VIEW rf_run_state", "DROP VIEW rf_authorized_runners",
+        "DROP TRIGGER rf_action_remove", "DROP TRIGGER rf_action_demote", "DROP TRIGGER rf_action_transfer",
+        "CREATE TABLE rf_previous_runners AS SELECT id,repo_id,issuer_id,name,label,slots FROM rf_runners",
+        "CREATE TABLE rf_previous_runs AS SELECT * FROM rf_runs",
+        "CREATE TABLE rf_previous_attempts AS SELECT * FROM rf_run_attempts",
+        "DROP TABLE rf_run_attempts", "DROP TABLE rf_runs", "DROP TABLE rf_runner_invites",
+        "DROP TABLE rf_runners", "DELETE FROM rf_action_schema",
+    ] { tx.execute(sql, &[])?; }
+    Ok(())
+}
+
+fn restore(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    tx.execute("INSERT INTO rf_runners(id,repo_id,issuer_id,name,label,slots,paused)
+        SELECT id,repo_id,issuer_id,name,label,slots,1 FROM rf_previous_runners", &[])?;
+    tx.execute("INSERT INTO rf_runs(id,repo_id,author_id,branch,oid,label,state,attempt,runner_id,lease_until)
+        SELECT id,repo_id,author_id,branch,oid,label,
+        CASE WHEN state IN ('queued','running') THEN 'failed' ELSE state END,attempt,runner_id,0 FROM rf_previous_runs", &[])?;
+    tx.execute("INSERT INTO rf_run_attempts SELECT * FROM rf_previous_attempts", &[])?;
+    tx.execute("DROP TABLE rf_previous_runners", &[])?;
+    tx.execute("DROP TABLE rf_previous_runs", &[])?;
+    tx.execute("DROP TABLE rf_previous_attempts", &[])?;
     Ok(())
 }
 
@@ -48,7 +80,7 @@ fn revocation(tx: &mut Transaction<'_>) -> Result<(), Error> {
 fn runners(tx: &mut Transaction<'_>) -> Result<(), Error> {
     tx.execute("CREATE TABLE rf_runner_invites(
         digest BLOB PRIMARY KEY CHECK(length(digest)=32),
-        repo_id INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
+        repo_id INTEGER NOT NULL,
         issuer_id INTEGER NOT NULL REFERENCES rf_users(id),
         expires INTEGER NOT NULL,
         label TEXT NOT NULL,
@@ -57,7 +89,7 @@ fn runners(tx: &mut Transaction<'_>) -> Result<(), Error> {
     tx.execute("CREATE INDEX rf_runner_expiry ON rf_runner_invites(expires)", &[])?;
     tx.execute("CREATE TABLE rf_runners(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        repo_id INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
+        repo_id INTEGER NOT NULL,
         issuer_id INTEGER NOT NULL REFERENCES rf_users(id),
         name TEXT NOT NULL,
         label TEXT NOT NULL,
@@ -86,6 +118,9 @@ fn queue(tx: &mut Transaction<'_>) -> Result<(), Error> {
         attempt INTEGER NOT NULL DEFAULT 0 CHECK(attempt BETWEEN 0 AND 3),
         runner_id INTEGER REFERENCES rf_runners(id),
         lease_until INTEGER NOT NULL DEFAULT 0,
+        secret_id INTEGER,
+        target INTEGER REFERENCES rf_runners(id),
+        CHECK((secret_id IS NULL)=(target IS NULL)),
         CHECK((attempt=0 AND runner_id IS NULL) OR (attempt>0 AND runner_id IS NOT NULL))
     ) STRICT", &[])?;
     tx.execute("CREATE INDEX rf_run_history ON rf_runs(repo_id,id)", &[])?;
@@ -99,17 +134,22 @@ fn queue(tx: &mut Transaction<'_>) -> Result<(), Error> {
         log TEXT NOT NULL DEFAULT '' CHECK(length(CAST(log AS BLOB))<=65536),
         PRIMARY KEY(run_id,attempt)
     ) STRICT", &[])?;
+    tx.execute("CREATE VIEW rf_targets AS
+        SELECT r.id,r.repo_id AS scope,p.id AS project,r.label,r.paused,r.name
+        FROM rf_authorized_runners r JOIN rf_repos p ON p.ready=1 AND (
+            r.repo_id=p.id OR r.repo_id=-p.owner_id OR (r.repo_id=0 AND
+                (p.private=0 OR EXISTS (SELECT 1 FROM rf_pool_optin WHERE repo_id=p.id))))", &[])?;
     // Expiration is visible without a timer or a background sweeper. A
     // paused runner may drain an active lease but cannot claim another.
     tx.execute("CREATE VIEW rf_run_state AS
-        SELECT q.id,q.repo_id,q.author_id,q.branch,q.oid,q.label,q.attempt,q.runner_id,q.state,
+        SELECT q.id,q.repo_id,q.author_id,q.branch,q.oid,q.label,q.attempt,q.runner_id,q.state,q.secret_id,q.target,
             CASE
                 WHEN q.state NOT IN ('queued','running') THEN q.state
                 WHEN NOT EXISTS (SELECT 1 FROM rf_visible v
                     WHERE v.id=q.repo_id AND v.viewer_id=q.author_id AND v.can_write=1) THEN 'failed'
                 WHEN q.state='running' AND (q.lease_until<=unixepoch() OR NOT EXISTS
-                    (SELECT 1 FROM rf_authorized_runners r
-                     WHERE r.id=q.runner_id AND r.repo_id=q.repo_id AND r.label=q.label))
+                    (SELECT 1 FROM rf_targets r
+                     WHERE r.id=q.runner_id AND r.project=q.repo_id AND r.label=q.label))
                     THEN CASE WHEN q.attempt<3 THEN 'queued' ELSE 'failed' END
                 ELSE q.state
             END AS status
@@ -117,5 +157,10 @@ fn queue(tx: &mut Transaction<'_>) -> Result<(), Error> {
     tx.execute("CREATE VIEW rf_live_leases AS
         SELECT q.id,q.attempt,q.runner_id FROM rf_run_state q
         WHERE q.state='running' AND q.status='running'", &[])?;
+    tx.execute("CREATE TRIGGER rf_secret_loss BEFORE DELETE ON rf_action_inputs BEGIN
+        UPDATE rf_runs SET state='cancelled',lease_until=0 WHERE secret_id=OLD.id
+        AND state IN ('queued','running'); END", &[])?;
+    tx.execute("CREATE TRIGGER rf_binding_loss AFTER UPDATE OF digest ON rf_runners WHEN NEW.digest IS NULL BEGIN
+        UPDATE rf_runs SET state='cancelled',lease_until=0 WHERE target=OLD.id AND state IN ('queued','running'); END", &[])?;
     Ok(())
 }

@@ -151,7 +151,7 @@ def running(binary, root, password):
     env = {
         "PATH": "/usr/bin:/bin", "HOME": str(root), "RF_DATA": str(root), "RF_ORIGIN": ORIGIN,
         "RF_SESSION_KEY": secrets.token_hex(32), "RF_INVITE_KEY": secrets.token_hex(32),
-        "RF_GIT_KEY": secrets.token_hex(32),
+        "RF_GIT_KEY": secrets.token_hex(32), "RF_SECRETS_KEY": secrets.token_hex(32),
     }
     subprocess.run([binary, "bootstrap", "alice"], check=True, timeout=30, cwd=root,
                    env=dict(env, RF_BOOTSTRAP_PASSWORD=password))
@@ -396,18 +396,23 @@ def actions(owner, member, root):
     member.request(runners, invite, status=403)
     code = readonly_value(owner.request(runners, invite))
     registration = {"name": "worker-1", "code": code}
-    token = runner_post("register", 200, body=registration)["token"]
+    pair = runner_post("register", 200, body=registration)
+    token = pair["token"]
     runner_post("register", 403, body=registration)
     runner_post("claim", 403)
-    runner_post("claim", 204, token)
+    runner_post("claim", 403, token)
     runner_id = Controls(owner.request(runners)).value("id")
+    owner.request(runners, {"action": "approve", "id": runner_id, "confirmation": token}, status=403)
+    owner.request(runners, {"action": "approve", "id": runner_id, "confirmation": pair["confirmation"]},
+                  redirect=runners)
+    runner_post("claim", 204, token)
 
     member.request(runs, {"branch": "main", "label": "linux"}, redirect=runs + "/1")
     check("В очереди" in owner.request(runs), "Manual run missing from queue")
     job = runner_post("claim", 200, token)
     expected = git(root, "ls-remote", "origin", "refs/heads/main").split()[0].decode()
     check(job == {"id": 1, "attempt": 1, "owner": "alice", "name": "Demo.v1", "branch": "main",
-                  "oid": expected, "label": "linux"}, "Unexpected runner assignment")
+                  "oid": expected, "label": "linux", "env": {}, "secrets": {}}, "Unexpected runner assignment")
     check("Занято 1 из 1" in owner.request(runners), "Runner slot not occupied")
     owner.request(runs, {"branch": "main", "label": "linux"}, redirect=runs + "/2")
     runner_post("claim", 204, token)
@@ -422,8 +427,46 @@ def actions(owner, member, root):
     runner_post("claim", 204, token)
     page = member.request(runs + "/1")
     check("Успешно" in page and "Сборка &lt;demo&gt;\nDone" in page, "Missing run status or escaped log")
+    owner.request(runners, {"action": "variable", "name": "REGION", "value": "lab"}, redirect=runners)
+    secret_value = secrets.token_hex(18)
+    owner.request(runners, {"action": "secret", "name": "DEPLOY", "value": secret_value}, redirect=runners)
+    settings = owner.request(runners)
+    check(secret_value not in settings and "DEPLOY" in settings, "Secret exposed or absent")
+    for database in root.glob("forge.db*"):
+        check(secret_value.encode() not in database.read_bytes(), "Plaintext secret reached SQLite")
+    secret_id = [c["value"] for c in Controls(settings).controls if c.get("name") == "id"][1]
+    form = {"mode": "protected", "revision": expected + ":main", "runner": runner_id, "secret": secret_id}
+    member.request(runs, form, status=403)
+    owner.request(runs, dict(form, revision=("0" * 40) + ":main"), status=409)
+    owner.request(runs, form, redirect=runs + "/3")
+    runner_post("claim", 204, token)
+    private = runner_post("claim?protected=1", 200, token)
+    check(private["id"] == 3 and private["oid"] == expected and private["env"] == {"REGION": "lab"}
+          and private["secrets"] == {"DEPLOY": secret_value}, "Protected inputs missing")
+    runner_post("log?id=3&attempt=1&offset=0", 409, token, b"forbidden output")
+    runner_post("finish?id=3&attempt=1&success=1", 204, token)
+    check("forbidden output" not in owner.request(runs + "/3"), "Protected log retained")
+    owner.request(runners, {"action": "delete", "id": secret_id}, redirect=runners)
+    owner.request(runs, form, status=409)
     owner.request(runners, {"action": "revoke", "id": runner_id}, redirect=runners)
     runner_post("claim", 403, token)
+
+    member.request("/server-runners", status=403)
+    for path, number in [("/runners", 4), ("/server-runners", 5)]:
+        code = readonly_value(owner.request(path, invite))
+        pair = runner_post("register", 200, body={"name": "shared", "code": code})
+        worker_id = Controls(owner.request(path)).value("id")
+        owner.request(path, {"action": "approve", "id": worker_id, "confirmation": pair["confirmation"]},
+                      redirect=path)
+        owner.request(runs, {"branch": "main", "label": "linux"}, redirect=runs + "/" + str(number))
+        if path == "/server-runners":
+            runner_post("claim", 204, pair["token"])
+            owner.request(runners, {"action": "share"}, redirect=runners)
+        job = runner_post("claim", 200, pair["token"])
+        check(job["id"] == number and job["secrets"] == {} and job["env"] == {"REGION": "lab"},
+              "Wrong pool or leaked secret")
+        runner_post(f"finish?id={number}&attempt=1&success=1", 204, pair["token"])
+        owner.request(path, {"action": "revoke", "id": worker_id}, redirect=path)
 
 
 def revoke(owner, member):

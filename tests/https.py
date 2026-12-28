@@ -126,6 +126,7 @@ def main():
             "PATH": "/usr/bin:/bin", "HOME": str(root), "RF_DATA": str(root),
             "RF_SESSION_KEY": secrets.token_hex(32), "RF_INVITE_KEY": secrets.token_hex(32),
             "RF_GIT_KEY": secrets.token_hex(32), "RF_RUNNER_KEY": secrets.token_hex(32),
+            "RF_SECRETS_KEY": secrets.token_hex(32),
             "RF_TLS_CERT": str(root / "server.pem"), "RF_TLS_KEY": str(root / "server.key"),
         }
         subprocess.run([binary, "bootstrap", "alice"], cwd=root, env=dict(env, RF_BOOTSTRAP_PASSWORD=password),

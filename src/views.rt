@@ -97,8 +97,9 @@ pub fn page(v: &Viewer, repo: Option<&Repo>, title: &str, body: &str) -> Reply {
     } else {
         for (path, label) in [("/", "Репозитории"), ("/mine", "Мои репозитории"),
             ("/activity", "Частота коммитов"),
+            ("/runners", "Мои раннеры"), ("/server-runners", "Раннеры сервера"),
             ("/tokens", "Доступ к Git"), ("/users", "Пользователи")] {
-            if path == "/users" && !v.user.admin { continue; }
+            if (path == "/users" || path == "/server-runners") && !v.user.admin { continue; }
             let active = if title == label { " aria-current=\"page\"" } else { "" };
             nav.push_str(&format!(r#"<a href="{}"{}>{}</a>"#, path, active, label));
         }

@@ -104,6 +104,9 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
         Err(e) => return Err(access(e)),
     };
     let viewer = Viewer { state, token, user };
+    if path == "/runners" || path == "/server-runners" {
+        return crate::actions::runners(&viewer, None, req, post, path == "/server-runners");
+    }
     if path == "/logout" {
         state.access.logout(token).map_err(access)?;
         return signed("/login", "");
@@ -165,12 +168,12 @@ fn protect(reply: Reply) -> Reply {
 
 pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     app.get(b"/style.css", |_, _| Response::binary(Status::Ok, b"text/css; charset=utf-8", style::CSS.as_bytes().to_vec()))?;
-    let get = ["/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new",
+    let get = ["/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new", "/runners", "/server-runners",
         "/:owner/:project", "/:owner/:project/file", "/:owner/:project/commits",
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/board",
         "/:owner/:project/issues/:number", "/:owner/:project/pulls", "/:owner/:project/pulls/:number",
         "/:owner/:project/actions", "/:owner/:project/actions/:number", "/:owner/:project/runners"];
-    let post = ["/activity", "/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new",
+    let post = ["/activity", "/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new", "/runners", "/server-runners",
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/issues/:number",
         "/:owner/:project/pulls", "/:owner/:project/pulls/:number/comment", "/:owner/:project/pulls/:number/merge",
         "/:owner/:project/actions", "/:owner/:project/actions/:number", "/:owner/:project/runners"];

@@ -17,15 +17,20 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 from urllib.parse import urlencode, urlsplit
 
 
 TOKEN = re.compile(r"fat1_[A-Za-z0-9_-]{32}")
 NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
-FIELDS = {"id", "attempt", "owner", "name", "branch", "oid", "label"}
+INPUT_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,47}")
+METADATA = ("id", "attempt", "owner", "name", "branch", "oid", "label")
+INPUT_LIMITS = {"env": 16, "secrets": 1}
+FIELDS = set(METADATA) | set(INPUT_LIMITS)
 CHUNK = 8192
 LOG_LIMIT = 65536
-MAX_REPLY = 16384
+# Allow JSON escaping even for a full set of 17 KiB of input values.
+MAX_REPLY = 128 * 1024
 HEARTBEAT = 20
 HTTP_TIMEOUT = 8
 
@@ -81,7 +86,7 @@ def validate_job(job):
     for field in ("id", "attempt"):
         if type(job[field]) is not int or not 1 <= job[field] <= 2**63 - 1:
             raise Failure("Invalid job identifier")
-    for field in FIELDS - {"id", "attempt"}:
+    for field in METADATA[2:]:
         if type(job[field]) is not str:
             raise Failure("Invalid job metadata")
     branch = job["branch"]
@@ -101,6 +106,21 @@ def validate_job(job):
             or not re.fullmatch(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", job["oid"])
             or not job["oid"].strip("0")):
         raise Failure("Invalid job metadata")
+    for field, limit in INPUT_LIMITS.items():
+        inputs = job[field]
+        if type(inputs) is not dict or len(inputs) > limit:
+            raise Failure("Invalid job input map")
+        for key, value in inputs.items():
+            if (type(key) is not str or not INPUT_NAME.fullmatch(key) or type(value) is not str
+                    or not value or any(ord(c) < 32 or ord(c) == 127 for c in value)):
+                raise Failure("Invalid job input")
+            try:
+                if len(value.encode("utf-8")) > 1024:
+                    raise Failure("Job input too large")
+            except UnicodeError:
+                raise Failure("Invalid job input encoding") from None
+    if job["env"].keys() & job["secrets"].keys():
+        raise Failure("Duplicate job input")
     return job
 
 
@@ -188,8 +208,9 @@ def register(client, path, name, code):
             os.fchmod(fd, 0o600)
             body = urlencode({"code": code, "name": name}).encode("ascii")
             result = client.post("register", body=body)
-            if (not isinstance(result, dict) or set(result) != {"token"}
-                    or not isinstance(result["token"], str) or not TOKEN.fullmatch(result["token"])):
+            if (type(result) is not dict or set(result) != {"token", "confirmation"}
+                    or any(type(v) is not str or not TOKEN.fullmatch(v) for v in result.values())
+                    or result["token"] == result["confirmation"]):
                 raise Failure("Invalid registration response")
             record = {"host": client.host, "port": client.port, "token": result["token"]}
             target.write(json.dumps(record).encode("ascii") + b"\n")
@@ -198,6 +219,31 @@ def register(client, path, name, code):
     except BaseException:
         path.unlink(missing_ok=True)
         raise
+    return result["confirmation"]
+
+
+def register_interactive(client, path, name):
+    # Check the controlling terminal before consuming a one-time code. The
+    # approval code must never go to redirected stdout or a service log.
+    try:
+        terminal = open("/dev/tty", "w", encoding="ascii")
+    except OSError:
+        raise Failure("Registration requires a private interactive terminal") from None
+    with terminal:
+        if not terminal.isatty():
+            raise Failure("Registration requires a private interactive terminal")
+        if sys.stdin.isatty():
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                try:
+                    code = getpass.getpass("One-time registration code: ", stream=terminal)
+                except getpass.GetPassWarning:
+                    raise Failure("Cannot disable terminal echo") from None
+        else:
+            code = sys.stdin.buffer.readline(128).decode("ascii").rstrip("\r\n")
+        confirmation = register(client, path, name, code)
+        print("Awaiting approval. Give this one-time code privately to the project owner:",
+              confirmation, file=terminal, flush=True)
 
 
 def authenticate(client, path):
@@ -227,6 +273,7 @@ class Lease:
     def __init__(self, client, job):
         self.client = client
         self.params = {"id": job["id"], "attempt": job["attempt"]}
+        self.protected = bool(job["secrets"])
         self.next_beat = 0.0
         self.next_flush = time.monotonic() + 1
         self.offset = 0
@@ -240,6 +287,8 @@ class Lease:
 
     def flush(self, force=False):
         self.heartbeat()
+        if self.protected:
+            return
         while self.pending and (force or len(self.pending) >= CHUNK or time.monotonic() >= self.next_flush):
             self.heartbeat()
             end = min(len(self.pending), CHUNK)
@@ -251,6 +300,8 @@ class Lease:
             self.next_flush = time.monotonic() + 1
 
     def append(self, text):
+        if self.protected:
+            return
         data = "".join(c if c in "\n\t" or c.isprintable() else " " for c in text).encode("utf-8")
         # Reserve enough room for the final timeout or truncation diagnostic.
         free = LOG_LIMIT - 128 - self.offset - len(self.pending)
@@ -260,7 +311,7 @@ class Lease:
         self.pending.extend(data)
 
     def finish(self, success, reason=""):
-        if reason:
+        if reason and not self.protected:
             self.pending.extend(("\n" + reason + "\n").encode("ascii")[:128])
         self.flush(force=True)
         self.heartbeat()
@@ -286,13 +337,24 @@ def kill_group(pid):
 def execute(path, job, lease, timeout):
     # This operator-owned adapter is the entire command line. The adapter,
     # not this client, provisions and removes the isolated workload.
-    payload = (json.dumps(validate_job(job), ensure_ascii=False) + "\n").encode("utf-8")
+    validate_job(job)
+    if lease.protected != bool(job["secrets"]):
+        raise Failure("Inconsistent job protection")
+    metadata = {field: job[field] for field in METADATA}
+    payload = (json.dumps(metadata, ensure_ascii=False) + "\n").encode("utf-8")
     if len(payload) > 4096:
         raise JobFailure("Job description too large")
     executor_path(path)
+    # Pass exact UTF-8 bytes even under a non-UTF-8 locale. Prefixes prevent
+    # job inputs from setting loader, interpreter or credential variables.
+    inputs = {
+        b"RF_INPUT_" + key.encode("ascii"): value.encode("utf-8")
+        for field in INPUT_LIMITS for key, value in job[field].items()
+    }
     proc = subprocess.Popen(
-        [str(path)], shell=False, env={}, cwd="/", close_fds=True, start_new_session=True,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        [str(path)], shell=False, env=inputs, cwd="/", close_fds=True, start_new_session=True,
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL if lease.protected else subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         bufsize=0, umask=0o077,
     )
     # This independent timer also fires while HTTPS is blocked. Do not reap
@@ -306,8 +368,9 @@ def execute(path, job, lease, timeout):
                 raise JobFailure("Incomplete executor input")
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         with selectors.DefaultSelector() as selector:
-            selector.register(proc.stdout, selectors.EVENT_READ)
-            eof = False
+            eof = proc.stdout is None
+            if not eof:
+                selector.register(proc.stdout, selectors.EVENT_READ)
             while True:
                 if time.monotonic() >= end:
                     raise JobFailure("Executor timed out")
@@ -318,6 +381,8 @@ def execute(path, job, lease, timeout):
                         if status.si_code != os.CLD_EXITED or status.si_status != 0:
                             raise JobFailure("Executor failed")
                         return
+                    time.sleep(0.25)
+                    continue
                 if selector.select(0.25):
                     data = os.read(proc.stdout.fileno(), CHUNK)
                     lease.append(decoder.decode(data, final=not data))
@@ -330,16 +395,25 @@ def execute(path, job, lease, timeout):
             timer.join()
         kill_group(proc.pid)
         proc.stdin.close()
-        proc.stdout.close()
+        if proc.stdout is not None:
+            proc.stdout.close()
         proc.wait()
 
 
-def once(client, path, timeout):
-    job = client.post("claim")
+def once(client, path, timeout, *, allow_secrets=False):
+    protected_claim = path is not None and allow_secrets
+    job = client.post("claim", {"protected": 1} if protected_claim else None)
     if job is None:
         return None
     validate_job(job)
     lease = Lease(client, job)
+    if lease.protected and not protected_claim:
+        # A server violating the opt-in must not cause repeated failed claims.
+        try:
+            lease.finish(False)
+        except Unavailable:
+            raise Failure("Unrequested protected job. Failed to confirm rejection") from None
+        raise Failure("Received a protected job without explicit opt-in")
     lease.heartbeat()
     try:
         if path is None:
@@ -360,12 +434,12 @@ def once(client, path, timeout):
     return True
 
 
-def work(client, path, timeout, single):
+def work(client, path, timeout, single, *, allow_secrets=False):
     if path is not None:
         executor_path(path)
     while True:
         try:
-            result = once(client, path, timeout)
+            result = once(client, path, timeout, allow_secrets=allow_secrets)
         except Unavailable as error:
             if single:
                 raise
@@ -392,10 +466,12 @@ def main():
     setup = commands.add_parser("register", help="read a one-time code from the terminal or stdin")
     setup.add_argument("--name", required=True)
     commands.add_parser("probe", help="claim one probe-labelled job and test the channel")
-    run = commands.add_parser("run", help="serve one executor slot")
+    run = commands.add_parser("run", help="serve one executor slot", allow_abbrev=False)
     run.add_argument("--executor", type=Path, required=True, help="absolute trusted executable path")
     run.add_argument("--timeout", type=int, default=600, help="executor deadline in seconds (1..3600)")
     run.add_argument("--once", action="store_true", help="claim at most one assignment")
+    run.add_argument("--allow-secrets", action="store_true",
+                     help="accept protected jobs and pass their inputs to the trusted executor")
     args = parser.parse_args()
     if sys.platform != "linux":
         raise Failure("This runner requires Linux")
@@ -403,19 +479,14 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     client = Client(args.origin, args.ca_file)
     if args.command == "register":
-        if sys.stdin.isatty():
-            code = getpass.getpass("One-time registration code: ")
-        else:
-            code = sys.stdin.buffer.readline(128).decode("ascii").rstrip("\r\n")
-        register(client, args.token_file, args.name, code)
-        print("Runner registered")
+        register_interactive(client, args.token_file, args.name)
         return 0
     authenticate(client, args.token_file)
     if args.command == "probe":
         return work(client, None, 0, True)
     if not 1 <= args.timeout <= 3600:
         raise Failure("Executor timeout must be between 1 and 3600 seconds")
-    return work(client, args.executor, args.timeout, args.once)
+    return work(client, args.executor, args.timeout, args.once, allow_secrets=args.allow_secrets)
 
 
 if __name__ == "__main__":

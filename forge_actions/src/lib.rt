@@ -2,7 +2,12 @@
 
 //! Manual runs and repository-scoped runner leases. This module never
 //! executes repository code. External workers receive immutable object IDs.
+mod enrollment;
+mod ffi;
+mod inputs;
 mod leases;
+mod vault;
+pub use inputs::{Input, Target};
 mod runners;
 mod runs;
 mod schema;
@@ -53,9 +58,10 @@ pub struct Runner {
     pub slots: i64,
     pub active: i64,
     pub paused: bool,
+    pub pending: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct Job {
     pub id: i64,
     pub attempt: i64,
@@ -64,11 +70,28 @@ pub struct Job {
     pub branch: String,
     pub oid: String,
     pub label: String,
+    pub env: Vec<(String, String)>,
+    pub secret: Option<(String, Vec<u8>)>,
+}
+
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Job { inputs redacted }")
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if let Some((_, plain)) = &mut self.secret {
+            fang_tls_openssl::cleanse(plain);
+        }
+    }
 }
 
 pub struct Actions {
     db: Mutex<Connection>,
     key: TokenKey,
+    vault: vault::Key,
 }
 
 fn text(v: &str) -> Value { Value::Text(String::from(v)) }
@@ -99,21 +122,26 @@ fn changed(tx: &mut Transaction<'_>, missing: Error) -> Result<(), Error> {
 }
 
 fn owner(tx: &mut Transaction<'_>, viewer: i64, repo: i64) -> Result<(), Error> {
-    let rows = tx.query("SELECT 1 FROM rf_repos WHERE ready=1 AND owner_id=? AND id=?",
+    // Positive IDs denote repositories, negative IDs personal pools, zero the instance.
+    if viewer <= 0 { return Err(Error::Denied); }
+    let rows = tx.query("SELECT 1 FROM rf_users u JOIN (SELECT ? AS viewer,? AS scope) a ON a.viewer=u.id
+        WHERE (a.scope=0 AND u.admin=1) OR a.scope=-u.id OR
+        (a.scope>0 AND EXISTS(SELECT 1 FROM rf_repos WHERE ready=1 AND owner_id=u.id AND id=a.scope))",
         &[Value::Integer(viewer), Value::Integer(repo)])?;
     first(&rows, Error::Denied)?;
     Ok(())
 }
 
 impl Actions {
-    pub fn new(path: &str, key: &[u8]) -> Result<Self, Error> {
-        Self::open(Connection::file(path, 1500)?, key)
+    pub fn new(path: &str, key: &[u8], secrets_key: &str) -> Result<Self, Error> {
+        Self::open(Connection::file(path, 1500)?, key, secrets_key)
     }
 
-    fn open(mut db: Connection, key: &[u8]) -> Result<Self, Error> {
+    fn open(mut db: Connection, key: &[u8], secrets_key: &str) -> Result<Self, Error> {
+        let vault = vault::Key::parse(secrets_key)?;
         let key = TokenKey::import(key).map_err(|_| Error::Invalid)?;
         schema::install(&mut db)?;
-        Ok(Self { db: Mutex::new(db), key })
+        Ok(Self { db: Mutex::new(db), key, vault })
     }
 
     fn transaction<T, F: FnOnce(&mut Transaction<'_>) -> Result<T, Error>>(&self, action: F) -> Result<T, Error> {
