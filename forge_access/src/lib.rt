@@ -12,6 +12,7 @@ mod ssh;
 #[cfg(test)]
 mod tests;
 
+pub use accounts::ActivityProfile;
 pub use ssh::{SshKey, ssh_key_id, ssh_repo, valid_ed25519};
 use fang_api_auth::{ApiToken, TokenKey};
 use fang_password::{PasswordGate, PasswordHash, MEMORY_KIB};

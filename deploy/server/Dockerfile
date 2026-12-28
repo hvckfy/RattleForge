@@ -12,6 +12,8 @@ RUN apt-get update \
 COPY --chmod=0755 bin/rattleforge /usr/local/bin/rattleforge
 COPY --chmod=0755 bin/rattleforge_ssh /usr/local/bin/rattleforge_ssh
 
+COPY docs/licenses/rattle-fang-favicon-Apache-2.0.txt /usr/share/doc/rattleforge/favicon-LICENSE
+
 ENV RF_DATA=/var/lib/rattleforge
 WORKDIR /var/lib/rattleforge
 USER 10002:10002

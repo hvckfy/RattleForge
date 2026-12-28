@@ -1,10 +1,10 @@
-use crate::views::{base, h, page as render};
+use crate::views::{base, h, mutation_path, page as render};
 use crate::web::{Reply, Viewer, go, param, value};
 use fang::{ApplicationError as Error, MultipartLimits, Request};
 use forge_access::Repo;
 use forge_pull as pulls;
 
-const TITLE: &str = "Запросы на слияние";
+fn title(en: bool) -> &'static str { crate::i18n::s(en, "Запросы на слияние", "Pull requests") }
 const LINES: usize = 200;
 
 fn failure(e: pulls::Error) -> Error {
@@ -17,12 +17,13 @@ fn failure(e: pulls::Error) -> Error {
 }
 
 fn index(v: &Viewer, r: &Repo, store: &str, list: &[pulls::Pull]) -> Reply {
+    let en = v.en;
     let path = format!("{}/pulls", base(r));
-    let mut html = format!("<h1>{}</h1>", TITLE);
+    let mut html = format!("<h1>{}</h1>", title(en));
     if r.write {
         let branches = forge_git::branches(store).map_err(|_| Error::ServiceUnavailable)?;
         if branches.len() < 2 {
-            html.push_str("<p>Отправьте ещё одну ветку для сравнения.</p>");
+            html.push_str(crate::i18n::s(en, "<p>Отправьте ещё одну ветку для сравнения.</p>", "<p>Push another branch to compare.</p>"));
         } else {
             let initial = forge_git::default_branch(store).map_err(|_| Error::ServiceUnavailable)?;
             let mut options = String::new();
@@ -32,25 +33,25 @@ fn index(v: &Viewer, r: &Repo, store: &str, list: &[pulls::Pull]) -> Reply {
                 targets.push_str(&format!(r#"<option value="{}"{}>{}</option>"#, h(&b.name),
                     if b.name == initial { " selected" } else { "" }, h(&b.name)));
             }
-            html.push_str(&format!(r#"<details><summary class="btn primary">Создать запрос</summary>
-<form method="post" class="stack"><label>Название<input name="title" required maxlength="240"></label>
-<div class="row"><label>Из ветки<select name="head" required><option value="">Выберите ветку</option>{}</select></label>
-<label>В ветку<select name="base" required>{}</select></label></div>
-<button class="primary">Открыть запрос</button></form></details>"#, options, targets));
+            html.push_str(&format!(r#"<details><summary class="btn primary">{ui_0}</summary>
+<form method="post" action="{}" class="stack"><label>{ui_1}<input name="title" required maxlength="240"></label>
+<div class="row"><label>{ui_2}<select name="head" required><option value="">{ui_3}</option>{}</select></label>
+<label>{ui_4}<select name="base" required>{}</select></label></div>
+<button class="primary">{ui_5}</button></form></details>"#, h(&mutation_path(&path, r.id)), options, targets, ui_0=crate::i18n::s(en,"Создать запрос","New pull request"), ui_1=crate::i18n::s(en,"Название","Name"), ui_2=crate::i18n::s(en,"Из ветки","Source branch"), ui_3=crate::i18n::s(en,"Выберите ветку","Choose a branch"), ui_4=crate::i18n::s(en,"В ветку","Target branch"), ui_5=crate::i18n::s(en,"Открыть запрос","Open pull request")));
         }
     }
-    if list.is_empty() { html.push_str("<p>Запросов пока нет.</p>"); }
+    if list.is_empty() { html.push_str(crate::i18n::s(en, "<p>Запросов пока нет.</p>", "<p>No pull requests yet.</p>")); }
     for p in list {
         html.push_str(&format!(r#"<a class="item" href="{}/{}"><span>#{}</span><b>{}</b>
 <code>{} → {}</code><small>{}</small></a>"#, path, p.number, p.number, h(&p.title), h(&p.head_ref),
-            h(&p.base_ref), if p.merged { "Влит" } else { "Открыт" }));
+            h(&p.base_ref), if p.merged { crate::i18n::s(en, "Влит", "Merged") } else { crate::i18n::s(en, "Открыт", "Open") }));
     }
     if let Some(last) = list.last() {
         if list.len() == pulls::PAGE_SIZE && last.number > 1 {
-            html.push_str(&format!(r#"<p><a href="{}?before={}">Предыдущие запросы</a></p>"#, path, last.number));
+            html.push_str(&format!(r#"<p><a href="{}?before={}">{ui_0}</a></p>"#, path, last.number, ui_0=crate::i18n::s(en,"Предыдущие запросы","Previous pull requests")));
         }
     }
-    render(v, Some(r), TITLE, &html)
+    render(v, Some(r), title(en), &html)
 }
 
 fn cursor(req: &Request) -> Result<i64, Error> {
@@ -65,8 +66,8 @@ fn number(req: &Request, key: &[u8]) -> Result<usize, Error> {
     Ok(n as usize)
 }
 
-fn changes(html: &mut String, path: &str, diff: &str, offset: usize, selected: usize) {
-    html.push_str(r#"<h2>Изменения</h2><pre class="diff">"#);
+fn changes(en: bool, html: &mut String, path: &str, diff: &str, offset: usize, selected: usize) {
+    html.push_str(crate::i18n::s(en, r#"<h2>Изменения</h2><pre class="diff">"#, r#"<h2>Changes</h2><pre class="diff">"#));
     let mut more = false;
     for (i, line) in diff.lines().enumerate().skip(offset).take(LINES + 1) {
         if i >= offset + LINES { more = true; break; }
@@ -77,35 +78,36 @@ fn changes(html: &mut String, path: &str, diff: &str, offset: usize, selected: u
     }
     html.push_str(r#"</pre><div class="row">"#);
     if offset >= LINES {
-        html.push_str(&format!(r#"<a href="{}?from={}">← Предыдущие строки</a>"#, path, offset - LINES));
+        html.push_str(&format!(r#"<a href="{}?from={}">← {ui_0}</a>"#, path, offset - LINES, ui_0=crate::i18n::s(en,"Предыдущие строки","Previous lines")));
     }
     if more {
-        html.push_str(&format!(r#"<a href="{}?from={}">Дальше →</a>"#, path, offset + LINES));
+        html.push_str(&format!(r#"<a href="{}?from={}">{ui_0} →</a>"#, path, offset + LINES, ui_0=crate::i18n::s(en,"Дальше","Next")));
     }
     html.push_str("</div>");
 }
 
-fn discussion(html: &mut String, path: &str, thread: &[pulls::Comment], write: bool, selected: usize) {
-    html.push_str("<h2>Обсуждение</h2>");
+fn discussion(en: bool, html: &mut String, path: &str, thread: &[pulls::Comment], write: bool, selected: usize, repo_id: i64) {
+    html.push_str(crate::i18n::s(en, "<h2>Обсуждение</h2>", "<h2>Discussion</h2>"));
     for c in thread {
         html.push_str(&format!("<b>{}</b> ", h(&c.author)));
         if c.line > 0 {
             let from = (c.line as usize - 1) / LINES * LINES;
-            html.push_str(&format!(r#"<a href="{}?from={}&amp;line={}">Строка {}</a>"#, path, from, c.line, c.line));
+            html.push_str(&format!(r#"<a href="{}?from={}&amp;line={}">{ui_0} {}</a>"#, path, from, c.line, c.line, ui_0=crate::i18n::s(en,"Строка","Line")));
         }
         html.push_str(&format!("<pre>{}</pre>", h(&c.body)));
     }
     if write {
         if selected != 0 {
-            html.push_str(&format!(r#"<p>Строка {} · <a href="{}">Снять выделение</a></p>"#, selected, path));
+            html.push_str(&format!(r#"<p>{ui_0} {} · <a href="{}">{ui_1}</a></p>"#, selected, path, ui_0=crate::i18n::s(en,"Строка","Line"), ui_1=crate::i18n::s(en,"Снять выделение","Clear selection")));
         }
-        html.push_str(&format!(r#"<form id="reply" class="stack" method="post" action="{}/comment?line={}" enctype="multipart/form-data">
-<label>Комментарий<textarea name="body" rows="4" required maxlength="8192"></textarea></label>
-<button class="primary">Отправить</button></form>"#, path, selected));
+        html.push_str(&format!(r#"<form id="reply" class="stack" method="post" action="{}" enctype="multipart/form-data">
+<label>{ui_0}<textarea name="body" rows="4" required maxlength="8192"></textarea></label>
+<button class="primary">{ui_1}</button></form>"#, h(&mutation_path(&format!("{}/comment?line={}", path, selected),repo_id)), ui_0=crate::i18n::s(en,"Комментарий","Comment"), ui_1=crate::i18n::s(en,"Отправить","Send")));
     }
 }
 
 pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Reply {
+    let en = v.en;
     let store = forge_git::repo_path(&v.state.root, r.id).map_err(|_| Error::Internal)?;
     if post && !r.write { return Err(Error::Forbidden); }
     let id = v.user.id;
@@ -152,26 +154,26 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
     let mut html = format!(r#"<h1>#{} · {}</h1><p>{} · <code>{} ({}) → {} ({})</code></p>"#,
         n, h(&p.title), h(&p.author), h(&p.head_ref), h(&p.head_oid), h(&p.base_ref), h(&p.base_oid));
     if p.merged {
-        html.push_str("<strong>Влит</strong>");
+        html.push_str(crate::i18n::s(en, "<strong>Влит</strong>", "<strong>Merged</strong>"));
     } else if r.write {
-        html.push_str(&format!(r#"<form action="{}/merge" method="post">
-<button class="primary">Влить fast-forward</button></form>
-<p>Обе ветки должны остаться на указанных коммитах. Если ветки изменились, откройте новый запрос.</p>"#, link));
+        html.push_str(&format!(r#"<form action="{}" method="post">
+<button class="primary">{ui_0}</button></form>
+<p>{ui_1}</p>"#, h(&mutation_path(&format!("{}/merge",link),r.id)), ui_0=crate::i18n::s(en,"Влить fast-forward","Fast-forward merge"), ui_1=crate::i18n::s(en,"Обе ветки должны остаться на указанных коммитах. Если ветки изменились, откройте новый запрос.","Both branches must still point to the reviewed commits. Open a new request if either one changes.")));
     }
     let from = number(req, b"from")?;
-    changes(&mut html, &link, &diff, from, line);
+    changes(en, &mut html, &link, &diff, from, line);
     let before = cursor(req)?;
     let mut comments = pulls::comments_before(&mut db, id, r.id, n, before).map_err(failure)?;
     if before > 0 {
-        html.push_str(&format!(r#"<a href="{}">Последние комментарии</a>"#, link));
+        html.push_str(&format!(r#"<a href="{}">{ui_0}</a>"#, link, ui_0=crate::i18n::s(en,"Последние комментарии","Latest comments")));
     }
     if let Some(oldest) = comments.last() {
         if comments.len() == pulls::PAGE_SIZE && oldest.id > 1 &&
             !pulls::comments_before(&mut db, id, r.id, n, oldest.id).map_err(failure)?.is_empty() {
-            html.push_str(&format!(r#"<p><a href="{}?before={}">Более ранние комментарии</a></p>"#, link, oldest.id));
+            html.push_str(&format!(r#"<p><a href="{}?before={}">{ui_0}</a></p>"#, link, oldest.id, ui_0=crate::i18n::s(en,"Более ранние комментарии","Older comments")));
         }
     }
     comments.reverse();
-    discussion(&mut html, &link, &comments, r.write && !p.merged, line);
-    render(v, Some(r), TITLE, &html)
+    discussion(en, &mut html, &link, &comments, r.write && !p.merged, line, r.id);
+    render(v, Some(r), title(en), &html)
 }

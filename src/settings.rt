@@ -1,0 +1,113 @@
+use crate::i18n::s;
+use crate::views::{base, document, h, page};
+use crate::web::{Reply, Viewer, access, go, signed, value};
+use fang::{ApplicationError as Error, Request, Status};
+use forge_access::{Access, Repo};
+use std::fs;
+use std::io::ErrorKind;
+
+fn show(v: &Viewer, repo: Option<&Repo>, title: &str, body: &str, problem: Option<(Status, &str)>) -> Reply {
+    if let Some((status, message)) = problem {
+        return document(v.display, status, title, &format!(
+            r#"<main class="auth"><p role="alert" class="notice">{}</p>{}</main>"#, h(message), body));
+    }
+    page(v, repo, title, body)
+}
+
+fn password_form(v: &Viewer, problem: Option<(Status, &str)>) -> Reply {
+    let title = s(v.en, "Изменить пароль", "Change password");
+    let body = format!(r#"<h1>{}</h1>
+<form class="stack" method="post" action="/password">
+<label>{}<input type="password" name="current" autocomplete="current-password" required></label>
+<label>{}<input type="password" name="new" autocomplete="new-password" aria-describedby="password-policy" required></label>
+<small id="password-policy">{} 12–{} {}.</small>
+<label>{}<input type="password" name="confirm" autocomplete="new-password" required></label>
+<p>{}</p><div class="row"><button class="primary" type="submit">{}</button>
+<a href="/tokens">{}</a></div></form>"#,
+        title, s(v.en, "Текущий пароль", "Current password"), s(v.en, "Новый пароль", "New password"),
+        s(v.en, "Длина:", "Length:"), Access::PASSWORD_MAX_BYTES, s(v.en,"байт (UTF-8)","bytes (UTF-8)"),
+        s(v.en, "Повторите новый пароль", "Confirm new password"),
+        s(v.en, "После смены пароля потребуется снова войти на всех устройствах. Токен Git и ключи SSH не изменятся.",
+            "You’ll need to sign in again on every device. Your Git token and SSH keys will not change."),
+        title, s(v.en, "Отмена", "Cancel"));
+    show(v, None, title, &body, problem)
+}
+
+pub fn password(v: &Viewer, req: &Request, post: bool) -> Reply {
+    if !post { return password_form(v, None); }
+    let form = req.form_values().map_err(|_| Error::BadRequest)?;
+    let new = value(&form, "new")?;
+    if new != value(&form, "confirm")? {
+        return password_form(v, Some((Status::UnprocessableContent,
+            s(v.en, "Новые пароли не совпадают. Введите их ещё раз.", "New passwords don’t match. Please re-enter them."))));
+    }
+    match v.state.access.change_password(v.token, &value(&form, "current")?, &new) {
+        Ok(()) => signed("/login", ""),
+        Err(forge_access::Error::Denied) => password_form(v, Some((Status::Forbidden,
+            s(v.en, "Не удалось подтвердить текущий пароль или сеанс. Пароль не изменён.",
+                "Could not verify the current password or session. Your password wasn’t changed.")))),
+        Err(forge_access::Error::Invalid) => password_form(v, Some((Status::UnprocessableContent,
+            s(v.en, "Новый пароль не соответствует указанной длине.", "The new password is outside the stated length limits.")))),
+        Err(e) => Err(access(e)),
+    }
+}
+
+fn repository_form(v: &Viewer, repo: &Repo, problem: Option<(Status, &str)>) -> Reply {
+    let title = s(v.en, "Настройки репозитория", "Repository settings");
+    let target = h(&format!("{}/{}", repo.owner, repo.name));
+    let body = format!(r#"<h1>{}</h1><section><h2>{}</h2><p>{}</p><p>{}</p>
+<form class="stack" method="post" action="{}/settings"><input type="hidden" name="repo_id" value="{}">
+<label>{} <code>{}</code><input name="confirm" autocomplete="off" spellcheck="false"
+autocapitalize="none" required></label><div class="row"><button class="danger" type="submit">{}</button>
+<a href="{}">{}</a></div></form></section>"#,
+        title, s(v.en, "Удаление репозитория", "Delete repository"),
+        s(v.en, "Проект исчезнет из RattleForge. Задачи, запросы на слияние, история запусков и права доступа будут удалены. Отменить это в интерфейсе нельзя.",
+            "This removes the project from RattleForge and deletes its issues, pull requests, run history, and access grants. You cannot undo this in the interface."),
+        s(v.en, "Для администратора сервера останется отдельная копия Git-объектов. Она занимает место на диске и не содержит удалённые задачи или настройки.",
+            "The server operator retains the Git data separately on disk. It still uses disk space and does not include deleted issues or settings."),
+        base(repo), repo.id, s(v.en, "Для подтверждения введите", "To confirm, type"), target,
+        s(v.en, "Удалить репозиторий", "Delete repository"), base(repo), s(v.en, "Отмена", "Cancel"));
+    show(v, Some(repo), title, &body, problem)
+}
+
+pub fn repository(v: &Viewer, repo: &Repo, req: &Request, post: bool) -> Reply {
+    if repo.owner != v.user.name { return Err(Error::Forbidden); }
+    if !post { return repository_form(v, repo, None); }
+    let form = req.form_values().map_err(|_| Error::BadRequest)?;
+    let expected_id = value(&form, "repo_id")?.parse::<i64>().map_err(|_| Error::BadRequest)?;
+    // Bind the form to a generation: stale tabs must not remove a newly
+    // created repository with the same owner/name.
+    if expected_id != repo.id { return Err(Error::Conflict); }
+    let confirmation = value(&form, "confirm")?;
+    if confirmation != format!("{}/{}", repo.owner, repo.name) {
+        return repository_form(v, repo, Some((Status::UnprocessableContent,
+            s(v.en, "Введите полное имя репозитория точно как показано. Ничего не удалено.",
+                "Type the full repository name exactly as shown. Nothing was deleted."))));
+    }
+    let _guard = v.state.creation.lock().map_err(|_| Error::ServiceUnavailable)?;
+    let live = forge_git::repo_path(&v.state.root, expected_id).map_err(|_| Error::ServiceUnavailable)?;
+    forge_git::check_repo_path(&live).map_err(|_| Error::ServiceUnavailable)?;
+    let retained = format!("{}.deleted", live);
+    // Both names use only the verified non-reusable ID, inside the same
+    // service-owned hierarchy. Do not follow links or overwrite a backup.
+    match fs::symlink_metadata(&retained) {
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        _ => return Err(Error::Conflict),
+    }
+    v.state.access.delete_repo(v.token, &repo.owner, &repo.name, expected_id, &confirmation).map_err(access)?;
+    // Commit authority removal BEFORE touching storage. If the process stops
+    // here the old numeric directory is inaccessible, and no new project can
+    // inherit it. Separate backups from the live namespace; never recursively
+    // erase user data in an HTTP handler.
+    if fs::rename(&live, &retained).is_err() {
+        let title = s(v.en, "Репозиторий удалён, но архив не перемещён", "Repository removed; Git archive was not moved");
+        let body = format!(r#"<main class="auth"><h1>{}</h1><p role="alert">{}</p>
+<p>{}: <code>{}</code></p><a href="/mine">{}</a></main>"#, title,
+            s(v.en, "Веб-доступ и доступ по Git отозваны. Не повторяйте удаление: администратору нужно проверить хранение Git-данных.",
+                "Web and Git access have been revoked. Do not retry deletion: ask the server operator to check the retained Git data."),
+            s(v.en, "ID удалённого проекта", "Retired project ID"), expected_id,
+            s(v.en, "Мои репозитории", "My repositories"));
+        return document(v.display, Status::ServiceUnavailable, title, &body);
+    }
+    go("/mine")
+}

@@ -11,6 +11,8 @@ pub struct Viewer<'a> {
     pub state: &'a State,
     pub token: &'a str,
     pub user: User,
+    pub en: bool,
+    pub display: crate::i18n::Display,
 }
 
 pub fn access(e: forge_access::Error) -> Error {
@@ -53,7 +55,7 @@ pub fn go(path: &str) -> Reply {
     Response::redirect_with(Redirect::SeeOther, path.as_bytes()).ok_or(Error::Internal)
 }
 
-fn signed(path: &str, token: &str) -> Reply {
+pub(crate) fn signed(path: &str, token: &str) -> Reply {
     let mut response = go(path)?;
     response.set_cookie(COOKIE, token.as_bytes()).map_err(|_| Error::Internal)?;
     Ok(response)
@@ -70,7 +72,7 @@ fn authenticate(state: &State, req: &Request, path: &str) -> Reply {
     let token = match state.access.login(&name, &password) {
         Ok(token) => token,
         Err(forge_access::Error::Denied) | Err(forge_access::Error::Invalid) =>
-            return views::login(&join, true),
+            return views::login(crate::i18n::display(req), &join, true),
         Err(e) => return Err(access(e)),
     };
     if !join.is_empty() {
@@ -85,10 +87,12 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
         let origins = req.header_values(b"Origin");
         if origins.len() != 1 || origins[0] != state.origin.as_bytes() { return Err(Error::Forbidden); }
     }
+    let display = crate::i18n::display(req);
+    if path == "/preferences" { return crate::i18n::save(req); }
     if path == "/register" || path == "/login" {
         if post { return authenticate(state, req, path); }
-        if path == "/login" { return views::login("", false); }
-        return views::registration(&value(&req.query_values().map_err(|_| Error::BadRequest)?, "invite")?);
+        if path == "/login" { return views::login(display, "", false); }
+        return views::registration(display, &value(&req.query_values().map_err(|_| Error::BadRequest)?, "invite")?);
     }
     let token = session(req)?;
     let user = match state.access.user(token) {
@@ -97,13 +101,14 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
             if post { return Err(Error::Forbidden); }
             if path == "/join" {
                 let query = req.query_values().map_err(|_| Error::BadRequest)?;
-                return views::login(&value(&query, "invite")?, false);
+                return views::login(display, &value(&query, "invite")?, false);
             }
             return go("/login");
         }
         Err(e) => return Err(access(e)),
     };
-    let viewer = Viewer { state, token, user };
+    let viewer = Viewer { state, token, user, en: display.en, display };
+    if path == "/password" { return crate::settings::password(&viewer, req, post); }
     if path == "/runners" || path == "/server-runners" {
         return crate::actions::runners(&viewer, None, req, post, path == "/server-runners");
     }
@@ -135,14 +140,30 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
         return views::account(&viewer, path, post);
     }
     if path == "/activity" { return crate::activity::show(&viewer, req, post); }
+    if path == "/profile" { return crate::activity::profile(&viewer, req, post); }
     if path == "/new" { return projects::create(&viewer, req, post); }
     if path == "/" || path == "/mine" { return views::home(&viewer, path == "/mine", req); }
 
+    // Member APIs still resolve names inside their transactions. Serialize this
+    // short path against the same create/delete lock so the checked generation
+    // cannot change between lookup and a member operation.
+    let _members_guard = if path.ends_with("/members") {
+        Some(state.creation.lock().map_err(|_| Error::ServiceUnavailable)?)
+    } else { None };
     let repo = state.access.repo(token, param(req, b"owner")?, param(req, b"project")?)
         .map_err(|e| match e {
             forge_access::Error::Unavailable => Error::ServiceUnavailable,
             _ => Error::NotFound,
         })?;
+    if path.ends_with("/settings") { return crate::settings::repository(&viewer,&repo,req,post); }
+    if path.ends_with("/edit") { return crate::edit_file::page(&viewer,&repo,req,post); }
+    if post && (path.ends_with("/members") || path.contains("/pulls") ||
+        path.contains("/actions") || path.ends_with("/runners")) {
+        if !repo.write || ((path.ends_with("/members") || path.ends_with("/runners"))
+            && viewer.user.name != repo.owner) { return Err(Error::Forbidden); }
+        let expected = req.query_u64(b"repo_id").map_err(|_| Error::BadRequest)?;
+        if expected != Some(repo.id as u64) { return Err(Error::Conflict); }
+    }
     if path.ends_with("/members") { return projects::members(&viewer, &repo, req, post); }
     if path.contains("/pulls") { return crate::pulls::page(&viewer, &repo, req, path, post); }
     if path.contains("/actions") || path.ends_with("/runners") {
@@ -154,33 +175,34 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
     projects::browse(&viewer, &repo, req, path)
 }
 
-fn protect(reply: Reply) -> Reply {
+fn protect(reply: Reply, display: crate::i18n::Display) -> Reply {
     let mut response = match reply {
         Ok(r) => r,
-        Err(e) => views::problem(e)?,
+        Err(e) => views::problem(display,e)?,
     };
     response.add_header(b"Cache-Control", b"private, no-store").map_err(|_| Error::Internal)?;
     response.add_header(b"Content-Security-Policy",
-        b"default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+        b"default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
         .map_err(|_| Error::Internal)?;
     Ok(response)
 }
 
 pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     app.get(b"/style.css", |_, _| Response::binary(Status::Ok, b"text/css; charset=utf-8", style::CSS.as_bytes().to_vec()))?;
-    let get = ["/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new", "/runners", "/server-runners",
+    app.get(b"/favicon.svg", |_, _| Response::binary(Status::Ok, b"image/svg+xml", crate::icons::FAVICON.as_bytes().to_vec()))?;
+    let get = ["/password","/:owner/:project/edit","/:owner/:project/settings","/profile", "/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new", "/runners", "/server-runners",
         "/:owner/:project", "/:owner/:project/file", "/:owner/:project/commits",
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/board",
         "/:owner/:project/issues/:number", "/:owner/:project/pulls", "/:owner/:project/pulls/:number",
         "/:owner/:project/actions", "/:owner/:project/actions/:number", "/:owner/:project/runners"];
-    let post = ["/activity", "/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new", "/runners", "/server-runners",
+    let post = ["/password","/:owner/:project/edit","/:owner/:project/settings","/:owner/:project/board","/preferences", "/profile", "/activity", "/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new", "/runners", "/server-runners",
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/issues/:number",
         "/:owner/:project/pulls", "/:owner/:project/pulls/:number/comment", "/:owner/:project/pulls/:number/merge",
         "/:owner/:project/actions", "/:owner/:project/actions/:number", "/:owner/:project/runners"];
     for (method, routes) in [("GET", &get[..]), ("POST", &post[..])] {
         for &path in routes {
             let shared = state.clone();
-            app.route(method.as_bytes(), path.as_bytes(), move |req, _| protect(dispatch(&shared, req, path)))?;
+            app.route(method.as_bytes(), path.as_bytes(), move |req, _| protect(dispatch(&shared, req, path), crate::i18n::display(req)))?;
         }
     }
     Ok(())

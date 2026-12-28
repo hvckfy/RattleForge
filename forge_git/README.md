@@ -40,3 +40,21 @@ bazel build //forge_git:git_probe
 bazel-bin/forge_git/git_probe
 python3 forge_git/tests/test_git.py bazel-bin/forge_git/git_probe
 ```
+
+## Editing a file in the browser
+
+Writers can commit a change to an existing regular UTF-8 file from its branch
+view. The editor accepts up to 32 KiB and 16 path components, preserves the
+executable bit and the original LF or CRLF convention, and refuses mixed
+line endings, other control bytes (except tab), binary data, symlinks and
+submodules. Use a Git client for those files or very large directory trees
+(1 MiB or 4,096 entries per directory, 2 MiB of tree listings per edit).
+
+The commit has the signed-in account as author with a local synthetic email.
+No worktree, host file path or temporary shared index is used. Only trees on
+the selected file's path are rebuilt; unchanged entries retain their original
+object IDs. The server rechecks the session and write grant before atomically
+updating the branch from the exact tip shown in the editor. If a push wins
+the race, the editor shows the submitted text to copy rather than overwriting
+that push. A timeout after the last Git operation can leave its result
+uncertain: revisit the branch before retrying.

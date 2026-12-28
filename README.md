@@ -1,8 +1,7 @@
 # RattleForge
 
 A small, invite-only Git forge for a private domain. The server uses Rattle,
-Fang, SQLite and the system Git executable. It serves HTML in Russian and
-uses no browser-side framework.
+Fang, SQLite and the system Git executable. It serves Russian and English HTML and needs no browser-side JavaScript for the web interface.
 
 **Pilot for Linux x86-64.** See the [server](deploy/server/README.md) and
 [runner](deploy/runner/README.md) installation guides for systemd and Docker.
@@ -18,18 +17,32 @@ point it at existing Forgejo storage.
   visible to the owner and invited members. Project owners grant read or write
   access under **Участники**. Instance administrators have no implicit access
   to private repositories.
-- The logo opens the repository directory. The username opens the owner's
-  projects. Browse branches, files, recent commits and the root README.
-  The preview escapes text and supports headings and fenced code blocks.
+- The logo opens the repository directory. Select an owner in a repository
+  breadcrumb to open their profile; your name at the top right opens yours.
+  The branch menu, file breadcrumbs and Files/History buttons support keyboard
+  navigation. Files, commits and the root README are rendered from Git objects.
+  Writers can edit an existing regular UTF-8 file (up to 32 KiB) and commit it
+  to the visible branch. A changed branch tip cannot silently overwrite a push.
   See [Git limits](forge_git/README.md).
-- **Частота коммитов** counts author-email matches across visible repositories
-  for 84 UTC days on demand. A partial result is labeled when the scan runs
-  out of time or a repository exceeds its history or output limit.
+- On your profile, choose English or Russian and light, dark or system appearance.
+  Other people’s file names, issue text, commit messages and custom board column
+  names are displayed as written, never translated.
+- Owners can remove a project in **Repository settings**, after typing its full
+  name. Project metadata is deleted; the numbered Git directory is retained on
+  the server rather than recursively erased. Back up the database **and** Git
+  storage before destructive changes. There is no restore button.
+- Under **Change password**, confirm the current password and the new one.
+  All browser sessions are revoked, including the current one. Git credentials
+  (HTTPS tokens and SSH keys) are managed separately.
 - **Доступ к Git** issues one revocable HTTPS token per user and manages
   Ed25519 public keys. [OpenSSH](forge_ssh/README.md) runs separately.
   The SSH clone URL assumes the web hostname, user `git` and port 22.
-- **Задачи** and **Доска** share issues, discussion and status. Writers can
-  comment, close and reopen issues. Simultaneous moves detect stale forms.
+- **Issues** and **Board** share one discussion and status per issue. Writers
+  can edit titles/descriptions and move cards. A repository owner can delete
+  a confirmed issue and its discussion without reusing the issue number. The
+  owner can rename and reorder the three workflow columns without changing
+  which underlying state closes the issue. Put `[[src/main.rt]]` in a
+  description or comment to link to that file in the same repository.
 - **Запросы на слияние** compares two branches of one repository. A request
   records both commit IDs. Discussion can refer to a unified diff row.
   Fast-forward merges require the reviewed tips. Open another request if
@@ -49,6 +62,9 @@ point it at existing Forgejo storage.
   disclose any value granted to it. Losing the key loses the stored secrets.
   Runs start manually. See [the runner](runner/README.md) and its
   [Linux executor](runner/LINUX.md).
+
+See the [web interface notes](docs/web-interface.md) for navigation, display,
+and the operational limits of browser editing and deletion.
 
 ## Releases
 

@@ -1,4 +1,4 @@
-use crate::views::{base, h, page, secret, url};
+use crate::views::{base, h, mutation_path, page, secret, url};
 use crate::web::{Reply, Viewer, access, go, optional, value};
 use fang::{ApplicationError as Error, Request};
 use forge_access::Repo;
@@ -14,16 +14,17 @@ fn failure(e: git::Error) -> Error {
 }
 
 pub fn create(v: &Viewer, req: &Request, post: bool) -> Reply {
+    let en = v.en;
     if !post {
-        return page(v, None, "Создать репозиторий", &format!(r#"
-<h1>Создать репозиторий</h1><form class="stack" method="post" action="/new">
-<label>Владелец<input value="{}" readonly></label>
-<label>Название<input name="name" maxlength="60" placeholder="RattleForge" required autofocus></label>
-<label>Основная ветка<input name="initial" value="main" maxlength="200" required></label>
-<small>При переезде из Forgejo укажите имя основной ветки исходного проекта.</small>
-<label>Доступ<select name="visibility"><option value="private">Закрытый · только по приглашению</option>
-<option value="internal">Внутренний · виден всем после входа</option></select></label>
-<button class="primary">Создать</button></form>"#, h(&v.user.name)));
+        return page(v, None, crate::i18n::s(en, "Создать репозиторий", "Create repository"), &format!(r#"
+<h1>{ui_0}</h1><form class="stack" method="post" action="/new">
+<label>{ui_1}<input value="{}" readonly></label>
+<label>{ui_2}<input name="name" maxlength="60" placeholder="RattleForge" required autofocus></label>
+<label>{ui_3}<input name="initial" value="main" maxlength="200" required></label>
+<small>{ui_4}</small>
+<label>{ui_5}<select name="visibility"><option value="private">{ui_6}</option>
+<option value="internal">{ui_7}</option></select></label>
+<button class="primary">{ui_8}</button></form>"#, h(&v.user.name), ui_0=crate::i18n::s(en,"Создать репозиторий","Create repository"), ui_1=crate::i18n::s(en,"Владелец","Owner"), ui_2=crate::i18n::s(en,"Название","Name"), ui_3=crate::i18n::s(en,"Основная ветка","Default branch"), ui_4=crate::i18n::s(en,"При переезде из Forgejo укажите имя основной ветки исходного проекта.","When importing from Forgejo, use the source project's default branch name."), ui_5=crate::i18n::s(en,"Доступ","Visibility"), ui_6=crate::i18n::s(en,"Закрытый · только по приглашению","Private · invitation only"), ui_7=crate::i18n::s(en,"Внутренний · виден всем после входа","Internal · visible to signed-in users"), ui_8=crate::i18n::s(en,"Создать","Create")));
     }
     let form = req.form_values().map_err(|_| Error::BadRequest)?;
     let private = match value(&form, "visibility")?.as_str() {
@@ -43,40 +44,103 @@ pub fn create(v: &Viewer, req: &Request, post: bool) -> Reply {
     go(&base(&repo))
 }
 
-pub fn members(v: &Viewer, repo: &Repo, req: &Request, post: bool) -> Reply {
-    if repo.owner != v.user.name { return Err(Error::Forbidden); }
-    let auth = &v.state.access;
-    let mut body = String::from(r#"<h1>Участники</h1>
-<form class="row" method="post"><select name="role" aria-label="Роль">
-<option value="read">Чтение</option><option value="write">Запись</option></select>
-<button class="primary">Создать приглашение</button></form>"#);
-    if post {
-        let form = req.form_values().map_err(|_| Error::BadRequest)?;
-        let remove = optional(&form, "remove")?;
-        if !remove.is_empty() {
-            auth.remove_member(v.token, &repo.owner, &repo.name, &remove).map_err(access)?;
-            return go(&format!("{}/members", base(repo)));
-        }
-        let write = match value(&form, "role")?.as_str() {
-            "read" => false, "write" => true, _ => return Err(Error::BadRequest),
-        };
-        let code = auth.invite_repo(v.token, &repo.owner, &repo.name, write).map_err(access)?;
-        body.push_str(&secret("Одноразовая ссылка для существующего пользователя · 24 часа",
-            &format!("{}/join?invite={}", v.state.origin, url(&code))));
-    }
-    body.push_str(&format!(r#"<div class="item"><b>{}</b><small>Владелец</small></div>"#, h(&repo.owner)));
-    for m in auth.members(v.token, &repo.owner, &repo.name).map_err(access)? {
-        body.push_str(&format!(r#"<form class="item" method="post"><b>{}</b><small>{}</small>
-<button name="remove" value="{}">Удалить из проекта</button></form>"#,
-            h(&m.name), if m.write { "Запись" } else { "Чтение" }, h(&m.name)));
-    }
-    page(v, Some(repo), "Участники", &body)
+fn member_role(en: bool, write: bool) -> String {
+    format!(r#"<label>{}<select name="role">
+<option value="read"{}>{}</option><option value="write"{}>{}</option></select></label>"#,
+        crate::i18n::s(en,"Роль","Role"), if write { "" } else { " selected" },
+        crate::i18n::s(en,"Чтение","Read"), if write { " selected" } else { "" },
+        crate::i18n::s(en,"Запись","Write"))
 }
 
-fn preview(bytes: &[u8], markdown: bool) -> String {
-    if bytes.contains(&0) { return String::from("<p>Двоичный файл</p>"); }
+pub fn members(v: &Viewer, repo: &Repo, req: &Request, post: bool) -> Reply {
+    let en = v.en;
+    if repo.owner != v.user.name { return Err(Error::Forbidden); }
+    let auth = &v.state.access;
+    let path = format!("{}/members", base(repo));
+    let target = h(&mutation_path(&path,repo.id));
+    let mut invitation = String::new();
+    if post {
+        let form = req.form_values().map_err(|_| Error::BadRequest)?;
+        let remove = optional(&form,"remove")?;
+        let action = optional(&form,"action")?;
+        if !remove.is_empty() {
+            if !action.is_empty() || value(&form,"confirm_remove")? != "yes" {
+                return Err(Error::BadRequest);
+            }
+            auth.remove_member_exact(v.token,&repo.owner,&repo.name,repo.id,&remove).map_err(access)?;
+            return go(&path);
+        }
+        let write = match value(&form,"role")?.as_str() {
+            "read" => false, "write" => true, _ => return Err(Error::BadRequest),
+        };
+        match action.as_str() {
+            "add" => {
+                auth.add_member(v.token,&repo.owner,&repo.name,repo.id,&value(&form,"member")?,write).map_err(access)?;
+                return go(&path);
+            }
+            "update" => {
+                auth.update_member(v.token,&repo.owner,&repo.name,repo.id,&value(&form,"member")?,write).map_err(access)?;
+                return go(&path);
+            }
+            "" | "invite" => {
+                let code = auth.invite_repo_exact(v.token,&repo.owner,&repo.name,repo.id,write).map_err(access)?;
+                invitation = secret(crate::i18n::s(en, "Одноразовая ссылка для существующего пользователя · 24 часа", "One-use link for an existing user · valid for 24 hours"),
+                    &format!("{}/join?invite={}", v.state.origin, url(&code)));
+            }
+            _ => return Err(Error::BadRequest),
+        }
+    }
+    let title = crate::i18n::s(en,"Участники","Members");
+    let visibility = if repo.private {
+        crate::i18n::s(en,"Закрытый репозиторий: доступ только владельцу и добавленным участникам.",
+            "Private repository: only the owner and added members have access.")
+    } else {
+        crate::i18n::s(en,"Внутренний репозиторий: все вошедшие пользователи могут читать его. Удаление участника отзывает его явные права, но не этот общий доступ.",
+            "Internal repository: all signed-in users can read it. Removing a member revokes their explicit permissions, not this shared access.")
+    };
+    let mut body = format!(r#"<h1>{}</h1><p>{}</p>
+<section class="surface"><h2>{}</h2><p>{}</p>
+<form class="row member-tools" method="post" action="{}">
+<input type="hidden" name="action" value="add"><label>{}<input name="member" required maxlength="39" pattern="[a-z0-9][a-z0-9_-]{{0,38}}" autocomplete="off"></label>{}
+<button class="primary">{}</button></form>
+<details><summary>{}</summary><p>{}</p>
+<form class="row member-tools" method="post" action="{}"><input type="hidden" name="action" value="invite">{}<button>{}</button></form>
+</details>{}</section>
+<h2>{}</h2><div class="item"><b><a href="{}">{}</a></b><small>{}</small></div>"#,
+        title, visibility, crate::i18n::s(en,"Добавить участника","Add a member"),
+        crate::i18n::s(en,"Введите логин уже зарегистрированного пользователя и выберите права.","Enter the username of an existing account and choose its access."),
+        target, crate::i18n::s(en,"Логин","Username"), member_role(en,false), crate::i18n::s(en,"Добавить","Add"),
+        crate::i18n::s(en,"Или создать ссылку-приглашение","Or create an invitation link"),
+        crate::i18n::s(en,"Одноразовая ссылка действует 24 часа. Приглашение даёт указанную роль и не понижает существующие права записи.",
+            "A one-use link lasts 24 hours. An invitation grants the selected role and never downgrades existing write access."),
+        target, member_role(en,false), crate::i18n::s(en,"Создать приглашение","Create invitation"), invitation,
+        crate::i18n::s(en,"Текущий доступ","Current access"), h(&crate::views::profile(&repo.owner)), h(&repo.owner),
+        crate::i18n::s(en,"Владелец","Owner"));
+    for m in auth.members(v.token,&repo.owner,&repo.name).map_err(access)? {
+        body.push_str(&format!(r#"<section class="member-item">
+<div class="between"><b><a href="{}">{}</a></b><small>{}</small></div>
+<form class="row member-tools" method="post" action="{}"><input type="hidden" name="action" value="update"><input type="hidden" name="member" value="{}">{}
+<button>{}</button></form>
+<details><summary class="member-revoke">{}</summary><p>{}</p>
+<form class="row member-tools" method="post" action="{}">
+<label class="row"><input type="checkbox" name="confirm_remove" value="yes" required>{}</label>
+<button class="danger" name="remove" value="{}">{}</button></form></details></section>"#,
+            h(&crate::views::profile(&m.name)), h(&m.name),
+            if m.write { crate::i18n::s(en,"Запись","Write") } else { crate::i18n::s(en,"Чтение","Read") },
+            target, h(&m.name), member_role(en,m.write), crate::i18n::s(en,"Сохранить роль","Save role"),
+            crate::i18n::s(en,"Отозвать права","Revoke access"),
+            crate::i18n::s(en,"Явные права будут отозваны. Уже начатые операции могут завершиться. Неиспользованные ссылки-приглашения сохраняют срок действия.",
+                "Explicit permissions will be revoked. Operations already in progress may finish. Unused invitation links remain valid until expiry."),
+            target, crate::i18n::s(en,"Подтверждаю отзыв прав","Confirm revocation"), h(&m.name),
+            crate::i18n::s(en,"Отозвать","Revoke")));
+    }
+    page(v,Some(repo),title,&body)
+}
+
+fn preview(en: bool, bytes: &[u8], markdown: bool) -> String {
+    if bytes.contains(&0) { return String::from(crate::i18n::s(en, "<p>Двоичный файл</p>", "<p>Binary file</p>")); }
     let Ok(text) = std::str::from_utf8(bytes) else {
-        return String::from("<p>Предпросмотр доступен для текста UTF-8.</p>");
+        return String::from(crate::i18n::s(en, "<p>Предпросмотр доступен для текста UTF-8.</p>", "<p>Preview is available for UTF-8 text.</p>"));
     };
     if !markdown { return format!("<pre><code>{}</code></pre>", h(text)); }
     // A small text-only Markdown subset. Never interpret repository HTML.
@@ -100,7 +164,7 @@ fn preview(bytes: &[u8], markdown: bool) -> String {
         }
         if html.len() > 2_000_000 {
             if code { html.push_str("</code></pre>"); }
-            html.push_str("<p>Предпросмотр сокращён.</p>");
+            html.push_str(crate::i18n::s(en, "<p>Предпросмотр сокращён.</p>", "<p>Preview truncated.</p>"));
             return html;
         }
     }
@@ -108,7 +172,7 @@ fn preview(bytes: &[u8], markdown: bool) -> String {
     html
 }
 
-fn directory(store: &str, oid: &str, path: &str, root: &str, branch: &str) -> Result<String, Error> {
+fn directory(en: bool,store: &str, oid: &str, path: &str, root: &str, branch: &str) -> Result<String, Error> {
     let entries = git::tree(store, oid, path).map_err(failure)?;
     let mut out = String::from(r#"<div class="tree">"#);
     let prefix = if path.is_empty() { String::new() } else { format!("{}/", path) };
@@ -119,34 +183,34 @@ fn directory(store: &str, oid: &str, path: &str, root: &str, branch: &str) -> Re
             if out.len() > 3_000_000 { return Err(Error::UnprocessableContent); }
             let target = url(&format!("{}{}", prefix, entry.name));
             if entry.name.bytes().any(|b| b < 32 || b == 127) {
-                out.push_str(&format!(r#"<div class="item"><b>{}</b><small>Имя с управляющим символом · откройте через Git</small></div>"#,
-                    h(&entry.name)));
+                out.push_str(&format!(r#"<div class="item"><b>{}</b><small>{ui_0}</small></div>"#,
+                    h(&entry.name), ui_0=crate::i18n::s(en,"Имя с управляющим символом · откройте через Git","Name contains a control character · open with Git")));
                 continue;
             }
             if entry.kind == "commit" {
-                out.push_str(&format!(r#"<div class="item">{}<small>Подмодуль</small><code>{}</code></div>"#,
-                    h(&entry.name), &entry.oid[..8]));
+                out.push_str(&format!(r#"<div class="item">{}<small>{ui_0}</small><code>{}</code></div>"#,
+                    h(&entry.name), &entry.oid[..8], ui_0=crate::i18n::s(en,"Подмодуль","Submodule")));
                 continue;
             }
             out.push_str(&format!(r#"<a class="item" href="{}{}?ref={}&amp;path={}">{}<b>{}</b><code>{}</code></a>"#,
                 root, if folder { "" } else { "/file" }, branch, target,
-                if folder { r#"<svg width="17" height="15" viewBox="0 0 17 15" aria-hidden="true"><path fill="currentColor" d="M.5 2q0-1 1-1H7l2 2h6q1 0 1 1v9q0 1-1 1H1.5q-1 0-1-1Z"/></svg>"# }
-                else { r#"<svg width="17" height="15" viewBox="0 0 17 15" aria-hidden="true"><path stroke="currentColor" fill="none" d="M3 1h7l4 4v9H3ZM10 1v4h4"/></svg>"# },
+                crate::icons::icon(if folder { "folder" } else { crate::icons::kind(&entry.name, &entry.mode) }),
                 h(&entry.name), &entry.oid[..8]));
         }
     }
     out.push_str("</div>");
     if path.is_empty() {
         match git::readme(store, oid) {
-            Ok(Some(bytes)) => out.push_str(&format!(r#"<article><small>README</small>{}</article>"#, preview(&bytes, true))),
+            Ok(Some(bytes)) => out.push_str(&format!(r#"<article><small>README</small>{}</article>"#, preview(en, &bytes, true))),
             Ok(None) => (),
-            Err(_) => out.push_str("<p>Не удалось показать README.</p>"),
+            Err(_) => out.push_str(crate::i18n::s(en, "<p>Не удалось показать README.</p>", "<p>Could not display the README.</p>")),
         }
     }
     Ok(out)
 }
 
 pub fn browse(v: &Viewer, repo: &Repo, req: &Request, route: &str) -> Reply {
+    let en = v.en;
     let store = git::repo_path(&v.state.root, repo.id).map_err(failure)?;
     let root = base(repo);
     let params = req.query_values().map_err(|_| Error::BadRequest)?;
@@ -154,28 +218,28 @@ pub fn browse(v: &Viewer, repo: &Repo, req: &Request, route: &str) -> Reply {
     let path = optional(&params, "path")?;
     let history = route.ends_with("/commits");
     let file = route.ends_with("/file");
-    let title = if history { "Коммиты" } else { "Код" };
+    let title = if history { crate::i18n::s(en, "Коммиты", "Commits") } else { crate::i18n::s(en, "Код", "Code") };
     let mut body = format!(r#"<div class="between"><h1>{}</h1><small>{}</small>
-<details><summary class="btn primary">Клонировать</summary><div class="popup">
+<details><summary class="btn primary">{ui_0}</summary><div class="popup">
 <label>HTTPS<input readonly value="{}{}.git"></label>
-<label>SSH<input readonly value="git@{}:{}.git"></label><a href="/tokens">Управление доступом</a></div></details></div>"#,
-        h(&repo.name), if repo.private { "Закрытый" } else { "Внутренний" }, h(&v.state.origin), root,
-        h(v.state.origin[8..].split(':').next().ok_or(Error::Internal)?), &root[1..]);
+<label>SSH<input readonly value="git@{}:{}.git"></label><a href="/tokens">{ui_1}</a></div></details></div>"#,
+        h(&repo.name), if repo.private { crate::i18n::s(en, "Закрытый", "Private") } else { crate::i18n::s(en, "Внутренний", "Internal") }, h(&v.state.origin), root,
+        h(v.state.origin[8..].split(':').next().ok_or(Error::Internal)?), &root[1..], ui_0=crate::i18n::s(en,"Клонировать","Clone"), ui_1=crate::i18n::s(en,"Управление доступом","Manage access"));
 
     let branches = git::branches(&store).map_err(failure)?;
     let default = git::default_branch(&store).map_err(failure)?;
     if branches.is_empty() {
-        body.push_str("<h2>Пока нет веток</h2>");
+        body.push_str(crate::i18n::s(en, "<h2>Пока нет веток</h2>", "<h2>No branches yet</h2>"));
         if repo.write {
             let remote = format!("{}{}.git", h(&v.state.origin), root);
-            body.push_str(&format!("<p>Отправьте первый коммит из локального проекта.</p><pre>git remote add origin {}\ngit push -u origin HEAD:{}</pre>",
-                remote, h(&default)));
-            body.push_str(&format!(r#"<h2>Переезд из Forgejo</h2>
-<p>В пустой папке склонируйте исходный проект. Замените адрес в первой строке на свой.
-Перенесутся ветки, теги и история Git. Задачи и учётные записи останутся на прежнем сервере.</p>
+            body.push_str(&format!("<p>{ui_0}</p><pre>git remote add origin {}\ngit push -u origin HEAD:{}</pre>",
+                remote, h(&default), ui_0=crate::i18n::s(en,"Отправьте первый коммит из локального проекта.","Push the first commit from your local project.")));
+            body.push_str(&format!(r#"<h2>{ui_0}</h2>
+<p>{ui_1}
+{ui_2}</p>
 <pre>git clone --bare https://forgejo.example/owner/project.git import.git
 git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'</pre>
-<p>Для пакетов крупнее 8 МиБ замените адрес назначения на SSH из меню «Клонировать».</p>"#, remote));
+<p>{ui_3}</p>"#, remote, ui_0=crate::i18n::s(en,"Переезд из Forgejo","Import from Forgejo"), ui_1=crate::i18n::s(en,"В пустой папке склонируйте исходный проект. Замените адрес в первой строке на свой.","Clone the source project into an empty directory. Replace the first URL with your own."), ui_2=crate::i18n::s(en,"Перенесутся ветки, теги и история Git. Задачи и учётные записи останутся на прежнем сервере.","Git branches, tags and history will transfer. Issues and accounts stay on the original server."), ui_3=crate::i18n::s(en,"Для пакетов крупнее 8 МиБ замените адрес назначения на SSH из меню «Клонировать».","For packs larger than 8 MiB use the SSH destination under Clone.")));
         }
         return page(v, Some(repo), title, &body);
     }
@@ -187,33 +251,57 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
     let branch = url(&current.name);
     let oid = &current.oid;
 
-    body.push_str(&format!(r#"<div class="row"><form class="row" action="{}{}">
-<input type="hidden" name="path" value="{}"><select aria-label="Ветка" name="ref">"#,
-        root, if history { "/commits" } else if file { "/file" } else { "" }, h(&path)));
+    let view = if history { "/commits" } else if file { "/file" } else { "" };
+    body.push_str(&format!(r#"<div class="repo-tools"><details class="branch-menu"><summary class="btn">{}<span class="sr-only">{ui_0}: </span><span>{}</span><b aria-hidden="true">⌄</b></summary>
+<form class="branch-items" action="{}{}"><input type="hidden" name="path" value="{}"><small>{ui_0}</small>"#,
+        crate::icons::icon("branch"), h(&current.name), root, view, h(&path), ui_0=crate::i18n::s(en,"Ветка","Branch")));
     for b in &branches {
-        body.push_str(&format!("<option value=\"{}\"{}>{}</option>", h(&b.name),
-            if b.name == current.name { " selected" } else { "" }, h(&b.name)));
+        body.push_str(&format!(r#"<button name="ref" value="{}"{}><span>{}</span>{}</button>"#,
+            h(&b.name), if b.name==current.name {" aria-current=\"true\""} else {""},h(&b.name),
+            if b.name==current.name {"<b aria-hidden=\"true\">✓</b>"} else {""}));
     }
-    body.push_str(&format!(r#"</select><button>Перейти</button></form>
-<a href="{}?ref={}">Файлы</a><a href="{}/commits?ref={}">История</a></div>"#, root, branch, root, branch));
+    body.push_str("</form></details><div class=\"tool-group\">");
+    body.push_str(&crate::icons::tool(&format!("{}?ref={}",root,branch),"folder",crate::i18n::s(en, "Файлы", "Files"),!history));
+    body.push_str(&crate::icons::tool(&format!("{}/commits?ref={}",root,branch),"history",crate::i18n::s(en, "История", "History"),history));
+    body.push_str("</div></div>");
     if history {
-        body.push_str("<h2>Последние коммиты</h2>");
+        body.push_str(crate::i18n::s(en, "<h2>Последние коммиты</h2>", "<h2>Recent commits</h2>"));
         for commit in git::log(&store, oid, 100).map_err(failure)? {
             body.push_str(&format!(r#"<div class="item"><b>{}</b><span>{}</span><code title="{}">{}</code></div>"#,
                 h(&commit.subject), h(&commit.author), commit.oid, &commit.oid[..8]));
         }
         return page(v, Some(repo), title, &body);
     }
+    let mut trail = String::new();
+    body.push_str(&format!(r#"<div class="path-trail" role="navigation" aria-label="{ui_0}"><a href="{}?ref={}">{}</a>"#,
+        root,branch,h(&repo.name), ui_0=crate::i18n::s(en,"Путь к файлу","File path")));
     if !path.is_empty() {
-        let parent = path.rsplit_once('/').map(|pair| pair.0).unwrap_or("");
-        body.push_str(&format!(r#"<div class="row"><a href="{}?ref={}&amp;path={}">↑ Выше</a><code>{}</code></div>"#,
-            root, branch, url(parent), h(&path)));
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if !trail.is_empty() { trail.push('/'); }
+            trail.push_str(part);
+            body.push_str("<i aria-hidden=\"true\">/</i>");
+            if parts.peek().is_none() {
+                body.push_str(&format!("<strong aria-current=\"page\">{}</strong>",h(part)));
+            } else {
+                body.push_str(&format!(r#"<a href="{}?ref={}&amp;path={}">{}</a>"#,root,branch,url(&trail),h(part)));
+            }
+        }
     }
+    body.push_str("</div>");
     if file {
         match git::blob(&store, oid, &path) {
-            Ok(raw) => body.push_str(&preview(&raw, false)),
-            Err(git::Error::Limit) => body.push_str("<p>Предпросмотр доступен для файлов до 1 МиБ.</p>"),
-            Err(git::Error::Git) => body.push_str("<p>Файл недоступен в этой ветке. Выберите «Файлы», чтобы перейти в корень.</p>"),
+            Ok(raw) => {
+                if repo.write && git::editor_text(&raw) {
+                    let (parent, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+                    if git::tree(&store, oid, parent).map(|list| list.iter().any(|e| e.name == name && e.kind == "blob" && (e.mode == "100644" || e.mode == "100755"))).unwrap_or(false) {
+                        body.push_str(&crate::icons::tool(&format!("{}/edit?ref={}&path={}&at={}",root,branch,url(&path),oid),"edit",crate::i18n::s(en, "Редактировать файл", "Edit file"),false));
+                    }
+                }
+                body.push_str(&preview(en, &raw, false));
+            },
+            Err(git::Error::Limit) => body.push_str(crate::i18n::s(en, "<p>Предпросмотр доступен для файлов до 1 МиБ.</p>", "<p>Preview is available for files up to 1 MiB.</p>")),
+            Err(git::Error::Git) => body.push_str(crate::i18n::s(en, "<p>Файл недоступен в этой ветке. Выберите «Файлы», чтобы перейти в корень.</p>", "<p>This file is not available on this branch. Select Files to return to the root.</p>")),
             Err(e) => return Err(failure(e)),
         }
     } else {
@@ -221,10 +309,10 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
             body.push_str(&format!(r#"<div class="item latest"><b>{}</b><span>{}</span><code>{}</code></div>"#,
                 h(&head.author), h(&head.subject), &oid[..8]));
         }
-        match directory(&store, oid, &path, &root, &branch) {
+        match directory(en,&store, oid, &path, &root, &branch) {
             Ok(tree) => body.push_str(&tree),
             Err(Error::NotFound) if !path.is_empty() =>
-                body.push_str("<p>Папка недоступна в этой ветке. Выберите «Файлы», чтобы перейти в корень.</p>"),
+                body.push_str(crate::i18n::s(en, "<p>Папка недоступна в этой ветке. Выберите «Файлы», чтобы перейти в корень.</p>", "<p>This directory is not available on this branch. Select Files to return to the root.</p>")),
             Err(e) => return Err(e),
         }
     }

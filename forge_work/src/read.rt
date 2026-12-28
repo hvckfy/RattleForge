@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use crate::{Comment, Error, Issue, PAGE_SIZE};
+use crate::{Board, Comment, Error, Issue, PAGE_SIZE};
 use fang_sqlite::{Connection, Value};
 
 // Left joins distinguish an empty page from lost access in one snapshot.
@@ -62,4 +62,20 @@ pub fn comments(db: &mut Connection, viewer: i64, repo: i64, number: i64, after:
         }
     }
     Ok(discussion)
+}
+
+pub fn board(db: &mut Connection, viewer: i64, repo: i64) -> Result<Board, Error> {
+    let rows = db.query("SELECT b.todo,b.doing,b.done,b.ordering,b.revision FROM rf_visible v
+        LEFT JOIN rf_work_board b ON b.repo_id=v.id WHERE v.viewer_id=? AND v.id=?",
+        &[Value::Integer(viewer), Value::Integer(repo)])?;
+    let row = rows.first().ok_or(Error::Denied)?;
+    match row.as_slice() {
+        [Value::Null,Value::Null,Value::Null,Value::Null,Value::Null] => Ok(Board {
+            names: [String::new(),String::new(),String::new()], order: String::from("012"), revision: 0,
+        }),
+        [Value::Text(a),Value::Text(b),Value::Text(c),Value::Text(order),Value::Integer(revision)]
+            if matches!(order.as_str(), "012" | "021" | "102" | "120" | "201" | "210") =>
+            Ok(Board { names: [a.clone(),b.clone(),c.clone()], order: order.clone(), revision: *revision }),
+        _ => Err(Error::Database),
+    }
 }

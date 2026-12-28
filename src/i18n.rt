@@ -1,0 +1,57 @@
+// Display preferences contain no identity or authority. Keep them separate from the session cookie.
+use crate::web::{Reply, go, value, optional};
+use fang::{ApplicationError as Error, Request};
+
+const COOKIE: &[u8] = b"__Host-rf-display";
+
+#[derive(Clone, Copy)]
+pub struct Display { pub en: bool, pub theme: &'static str }
+
+pub fn s<'a>(en: bool, ru: &'a str, english: &'a str) -> &'a str { if en { english } else { ru } }
+
+pub fn display(req: &Request) -> Display {
+    let mut value: &[u8] = b"";
+    if let Ok(cookies) = req.cookies() {
+        for (name, bytes) in cookies { if name == COOKIE { value = bytes; } }
+    }
+    Display { en: matches!(value, b"en-system"|b"en-light"|b"en-dark"), theme: match value {
+        b"en-light"|b"ru-light" => "light", b"en-dark"|b"ru-dark" => "dark", _ => "system",
+    } }
+}
+
+pub fn save(req: &Request) -> Reply {
+    let form = req.form_values().map_err(|_| Error::BadRequest)?;
+    let lang = value(&form, "language")?;
+    let theme = value(&form, "theme")?;
+    if !matches!(lang.as_str(), "en"|"ru") || !matches!(theme.as_str(), "light"|"dark"|"system") { return Err(Error::BadRequest); }
+    let back = value(&form, "back")?;
+    let path = match back.as_str() {
+        "profile" => String::from("/profile"), "login" => String::from("/login"),
+        "register"|"join" => {
+            let code = optional(&form,"return_invitation")?;
+            if code.is_empty() || code.len() > 512 { return Err(Error::BadRequest); }
+            format!("/{}?invite={}",back,crate::views::url(&code))
+        },
+        _ => return Err(Error::BadRequest),
+    };
+    let mut response = go(&path)?;
+    response.set_cookie(COOKIE, format!("{}-{}", lang, theme).as_bytes()).map_err(|_| Error::Internal)?;
+    Ok(response)
+}
+
+pub fn form(d: Display, profile: bool) -> String {
+    form_return(d, if profile {"profile"} else {"login"}, "")
+}
+
+pub fn form_return(d: Display, back: &str, invitation: &str) -> String {
+    let (a,b) = if d.en { ("", " selected") } else { (" selected","") };
+    format!(r#"<details class="prefs"><summary class="btn">{}</summary><form action="/preferences" method="post" class="prefs-form stack">
+<input type="hidden" name="back" value="{}"><input type="hidden" name="return_invitation" value="{}"><label>{}<select name="language"><option value="ru"{}>Русский</option><option value="en"{}>English</option></select></label>
+<label>{}<select name="theme"><option value="system"{}>{}</option><option value="light"{}>{}</option><option value="dark"{}>{}</option></select></label><button class="primary">{}</button></form></details>"#,
+        s(d.en,"Язык и тема","Language and theme"), crate::views::h(back),crate::views::h(invitation),
+        s(d.en,"Язык","Language"),a,b,s(d.en,"Оформление","Appearance"),
+        if d.theme=="system" {" selected"} else {""}, s(d.en,"Как в системе","Use system setting"),
+        if d.theme=="light" {" selected"} else {""}, s(d.en,"Светлая","Light"),
+        if d.theme=="dark" {" selected"} else {""}, s(d.en,"Тёмная","Dark"),
+        s(d.en,"Сохранить","Save"))
+}

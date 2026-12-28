@@ -274,8 +274,34 @@ def projects(owner, member, root):
     check(PRIVATE not in owner.request("/?q=shared"), "Search returned an unrelated project")
 
 
+def project_generation(owner):
+    class MemberForm(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.ids = set()
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "form" and attrs.get("method") == "post":
+                target = urlsplit(attrs.get("action", ""))
+                if target.path == PRIVATE + "/members":
+                    ids = parse_qs(target.query).get("repo_id", [])
+                    check(len(ids) == 1 and ids[0].isdigit(), "Missing project generation")
+                    self.ids.add(ids[0])
+
+    form = MemberForm()
+    form.feed(owner.request(PRIVATE + "/members"))
+    check(len(form.ids) == 1, "Missing or inconsistent project generation")
+    return form.ids.pop()
+
+
+def project_target(path, generation):
+    return path + ("&" if "?" in path else "?") + "repo_id=" + generation
+
+
 def join(owner, member, role):
-    link, token = invitation(owner.request(PRIVATE + "/members", {"role": role}), "/join")
+    target = project_target(PRIVATE + "/members", project_generation(owner))
+    link, token = invitation(owner.request(target, {"role": role}), "/join")
     check(Controls(member.request(link)).value("invite") == token, "Project invite form lost the code")
     member.request("/join", {"invite": token}, redirect=PRIVATE)
     member.request("/join", {"invite": token}, status=403)
@@ -292,11 +318,12 @@ def activity(browser, count, email="alice@example.invalid"):
 def start_review(owner, member):
     pulls = PRIVATE + "/pulls"
     item = pulls + "/1"
+    target = project_target(pulls, project_generation(owner))
     fields = {"title": "Check <changes>", "head": "feature/next", "base": "main"}
     check('<option value="main" selected>main</option>' in owner.request(pulls), "Wrong default merge target")
-    owner.request(pulls, dict(fields, head="main"), status=409)
-    owner.request(pulls, fields, redirect=item)
-    owner.request(pulls, fields, status=409)
+    owner.request(target, dict(fields, head="main"), status=409)
+    owner.request(target, fields, redirect=item)
+    owner.request(target, fields, status=409)
     page = member.request(pulls)
     check("Check &lt;changes&gt;" in page and "Создать запрос" not in page, "Wrong read-only review list")
     page = member.request(item)
@@ -311,15 +338,35 @@ def discussion(owner, member):
     issues = PRIVATE + "/issues"
     item = issues + "/1"
     board = PRIVATE + "/board"
-    check("Новая задача" in owner.request(issues), "Writer cannot create issues")
-    owner.request(issues, {"title": "Issue <one>", "body": "Первая строка\r\nA & B"},
+    issue_index = owner.request(issues)
+    check("Новая задача" in issue_index, "Writer cannot create issues")
+
+    class CreateForm(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.targets = []
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "form" and attrs.get("method") == "post":
+                target = attrs.get("action", "")
+                if urlsplit(target).path == issues:
+                    self.targets.append(target)
+
+    form = CreateForm()
+    form.feed(issue_index)
+    check(len(form.targets) == 1, "Missing issue creation form")
+    write_issues = form.targets[0]
+    ids = parse_qs(urlsplit(write_issues).query).get("repo_id", [])
+    check(len(ids) == 1 and ids[0].isdigit(), "Missing project identity")
+    write_item = item + "?repo_id=" + ids[0]
+    owner.request(write_issues, {"title": "Issue <one>", "body": "Первая строка\r\nA & B"},
                   multiline=True, redirect=item)
     page = owner.request(item)
     check("Issue &lt;one&gt;" in page and "Первая строка\r\nA &amp; B" in page,
           "Issue body lost a line break or escaping")
     version = Controls(page).value("version")
-    owner.request(item, [("body", "one"), ("body", "two")], status=400)
-    draft = owner.request(item, {"body": "я" * 4100 + "</textarea>"}, multiline=True, status=422)
+    owner.request(write_item, [("body", "one"), ("body", "two")], status=400)
+    draft = owner.request(write_item, {"body": "я" * 4100 + "</textarea>"}, multiline=True, status=422)
     check("&lt;/textarea&gt;" in draft, "Invalid comment lost its escaped draft")
 
     join(owner, member, "read")
@@ -332,33 +379,34 @@ def discussion(owner, member):
     member.request(item, {"body": "Denied"}, status=403)
     member.request(item, {"version": version, "stage": "done"}, status=403)
     join(owner, member, "write")
-    member.request(item, {"body": "Review <tag>\r\nLine two"}, multiline=True, redirect=item)
+    member.request(write_item, {"body": "Review <tag>\r\nLine two"}, multiline=True, redirect=item)
     page = owner.request(item)
     check("Review &lt;tag&gt;\r\nLine two" in page and "<b>bob</b>" in page, "Missing discussion")
-    member.request(item, {"version": version, "stage": "doing"}, redirect=item)
-    stale = owner.request(item, {"version": version, "stage": "done"}, status=409)
+    member.request(write_item, {"version": version, "stage": "doing"}, redirect=item)
+    stale = owner.request(write_item, {"version": version, "stage": "done"}, status=409)
     check("В работе" in stale, "Conflict did not show the current column")
     latest = Controls(stale).value("version")
     check(latest != version, "Stale retry version")
-    owner.request(item + "?board=1", {"version": latest, "stage": "done"}, redirect=board)
+    owner.request(write_item + "&board=1", {"version": latest, "stage": "done"}, redirect=board)
     check("Готово" in owner.request(issues), "Board move missing from list")
     page = member.request(board)
     check(page.index("Готово") < page.index("Issue &lt;one&gt;"), "Card in the wrong column")
-    member.request(item, {"version": Controls(page).value("version"), "stage": "todo"}, redirect=item)
+    member.request(write_item, {"version": Controls(page).value("version"), "stage": "todo"}, redirect=item)
     check("К работе" in owner.request(issues), "Reopening an issue failed")
 
 
 def review(owner, member, root):
     pulls = PRIVATE + "/pulls"
     item = pulls + "/1"
+    generation = project_generation(owner)
     base = git(root, "rev-parse", "main").decode()
     head = git(root, "rev-parse", "HEAD").decode()
     page = member.request(item + "?line=1")
     check(base in page and head in page and "/comment?line=1" in page, "Review lost the selected line")
     note = {"body": "Question <diff>\r\nNext line"}
-    member.request(item + "/comment?line=999", note, multiline=True, status=400)
-    member.request(item + "/comment?line=1", note, multiline=True, redirect=item)
-    owner.request(item + "/comment", {"body": "General reply"}, multiline=True, redirect=item)
+    member.request(project_target(item + "/comment?line=999", generation), note, multiline=True, status=400)
+    member.request(project_target(item + "/comment?line=1", generation), note, multiline=True, redirect=item)
+    owner.request(project_target(item + "/comment", generation), {"body": "General reply"}, multiline=True, redirect=item)
 
     (root / "client" / "review.txt").write_text("Changed after review\n", encoding="utf-8")
     git(root, "commit", "-am", "Revised proposal")
@@ -368,33 +416,36 @@ def review(owner, member, root):
     check("Строка 1" in page and "Question &lt;diff&gt;\r\nNext line" in page and "General reply" in page,
           "Missing discussion or line reference")
     check(head in page and latest not in page and "+Review &lt;file&gt;" in page, "Review followed a moving head")
-    owner.request(item + "/merge", {}, status=409)
+    owner.request(project_target(item + "/merge", generation), {}, status=409)
     check(git(root, "ls-remote", "origin", "refs/heads/main").split()[0].decode() == base,
           "Stale merge changed the target")
     updated = pulls + "/2"
-    member.request(pulls, {"title": "Revised", "head": "feature/next", "base": "main"}, redirect=updated)
+    member.request(project_target(pulls, generation), {"title": "Revised", "head": "feature/next", "base": "main"}, redirect=updated)
     check("+Changed after review" in owner.request(updated), "Updated diff missing")
-    owner.request(updated + "/merge", {}, redirect=updated)
-    owner.request(updated + "/merge", {}, redirect=updated)
+    owner.request(project_target(updated + "/merge", generation), {}, redirect=updated)
+    owner.request(project_target(updated + "/merge", generation), {}, redirect=updated)
     check(git(root, "ls-remote", "origin", "refs/heads/main").split()[0].decode() == latest,
           "Target did not fast-forward to the reviewed commit")
     check("<strong>Влит</strong>" in member.request(updated) and "Revised proposal" in owner.request(PRIVATE + "/commits"),
           "Merged history and review status disagree")
-    member.request(updated + "/comment", note, multiline=True, status=409)
+    member.request(project_target(updated + "/comment", generation), note, multiline=True, status=409)
     activity(member, 4)
     git(root, "checkout", "-b", "feature/empty")
     git(root, "commit", "--allow-empty", "-m", "Unchanged tree")
     git(root, "push", "origin", "feature/empty")
-    owner.request(pulls, {"title": "No changes", "head": "feature/empty", "base": "main"}, status=409)
+    owner.request(project_target(pulls, generation), {"title": "No changes", "head": "feature/empty", "base": "main"}, status=409)
 
 
 def actions(owner, member, root):
     runners = PRIVATE + "/runners"
     runs = PRIVATE + "/actions"
+    generation = project_generation(owner)
+    post_runners = project_target(runners, generation)
+    post_runs = project_target(runs, generation)
     invite = {"action": "invite", "label": "linux", "slots": "1"}
     member.request(runners, status=403)
     member.request(runners, invite, status=403)
-    code = readonly_value(owner.request(runners, invite))
+    code = readonly_value(owner.request(post_runners, invite))
     registration = {"name": "worker-1", "code": code}
     pair = runner_post("register", 200, body=registration)
     token = pair["token"]
@@ -402,21 +453,21 @@ def actions(owner, member, root):
     runner_post("claim", 403)
     runner_post("claim", 403, token)
     runner_id = Controls(owner.request(runners)).value("id")
-    owner.request(runners, {"action": "approve", "id": runner_id, "confirmation": token}, status=403)
-    owner.request(runners, {"action": "approve", "id": runner_id, "confirmation": pair["confirmation"]},
+    owner.request(post_runners, {"action": "approve", "id": runner_id, "confirmation": token}, status=403)
+    owner.request(post_runners, {"action": "approve", "id": runner_id, "confirmation": pair["confirmation"]},
                   redirect=runners)
     runner_post("claim", 204, token)
 
-    member.request(runs, {"branch": "main", "label": "linux"}, redirect=runs + "/1")
+    member.request(post_runs, {"branch": "main", "label": "linux"}, redirect=runs + "/1")
     check("В очереди" in owner.request(runs), "Manual run missing from queue")
     job = runner_post("claim", 200, token)
     expected = git(root, "ls-remote", "origin", "refs/heads/main").split()[0].decode()
     check(job == {"id": 1, "attempt": 1, "owner": "alice", "name": "Demo.v1", "branch": "main",
                   "oid": expected, "label": "linux", "env": {}, "secrets": {}}, "Unexpected runner assignment")
     check("Занято 1 из 1" in owner.request(runners), "Runner slot not occupied")
-    owner.request(runs, {"branch": "main", "label": "linux"}, redirect=runs + "/2")
+    owner.request(post_runs, {"branch": "main", "label": "linux"}, redirect=runs + "/2")
     runner_post("claim", 204, token)
-    owner.request(runs + "/2", {}, redirect=runs + "/2")
+    owner.request(project_target(runs + "/2", generation), {}, redirect=runs + "/2")
     check("Отменён" in member.request(runs + "/2"), "Second queued run did not stay cancelled")
     lease = "?id=1&attempt=1"
     runner_post("heartbeat" + lease, 204, token)
@@ -427,18 +478,18 @@ def actions(owner, member, root):
     runner_post("claim", 204, token)
     page = member.request(runs + "/1")
     check("Успешно" in page and "Сборка &lt;demo&gt;\nDone" in page, "Missing run status or escaped log")
-    owner.request(runners, {"action": "variable", "name": "REGION", "value": "lab"}, redirect=runners)
+    owner.request(post_runners, {"action": "variable", "name": "REGION", "value": "lab"}, redirect=runners)
     secret_value = secrets.token_hex(18)
-    owner.request(runners, {"action": "secret", "name": "DEPLOY", "value": secret_value}, redirect=runners)
+    owner.request(post_runners, {"action": "secret", "name": "DEPLOY", "value": secret_value}, redirect=runners)
     settings = owner.request(runners)
     check(secret_value not in settings and "DEPLOY" in settings, "Secret exposed or absent")
     for database in root.glob("forge.db*"):
         check(secret_value.encode() not in database.read_bytes(), "Plaintext secret reached SQLite")
     secret_id = [c["value"] for c in Controls(settings).controls if c.get("name") == "id"][1]
     form = {"mode": "protected", "revision": expected + ":main", "runner": runner_id, "secret": secret_id}
-    member.request(runs, form, status=403)
-    owner.request(runs, dict(form, revision=("0" * 40) + ":main"), status=409)
-    owner.request(runs, form, redirect=runs + "/3")
+    member.request(post_runs, form, status=403)
+    owner.request(post_runs, dict(form, revision=("0" * 40) + ":main"), status=409)
+    owner.request(post_runs, form, redirect=runs + "/3")
     runner_post("claim", 204, token)
     private = runner_post("claim?protected=1", 200, token)
     check(private["id"] == 3 and private["oid"] == expected and private["env"] == {"REGION": "lab"}
@@ -446,9 +497,9 @@ def actions(owner, member, root):
     runner_post("log?id=3&attempt=1&offset=0", 409, token, b"forbidden output")
     runner_post("finish?id=3&attempt=1&success=1", 204, token)
     check("forbidden output" not in owner.request(runs + "/3"), "Protected log retained")
-    owner.request(runners, {"action": "delete", "id": secret_id}, redirect=runners)
-    owner.request(runs, form, status=409)
-    owner.request(runners, {"action": "revoke", "id": runner_id}, redirect=runners)
+    owner.request(post_runners, {"action": "delete", "id": secret_id}, redirect=runners)
+    owner.request(post_runs, form, status=409)
+    owner.request(post_runners, {"action": "revoke", "id": runner_id}, redirect=runners)
     runner_post("claim", 403, token)
 
     member.request("/server-runners", status=403)
@@ -458,10 +509,10 @@ def actions(owner, member, root):
         worker_id = Controls(owner.request(path)).value("id")
         owner.request(path, {"action": "approve", "id": worker_id, "confirmation": pair["confirmation"]},
                       redirect=path)
-        owner.request(runs, {"branch": "main", "label": "linux"}, redirect=runs + "/" + str(number))
+        owner.request(post_runs, {"branch": "main", "label": "linux"}, redirect=runs + "/" + str(number))
         if path == "/server-runners":
             runner_post("claim", 204, pair["token"])
-            owner.request(runners, {"action": "share"}, redirect=runners)
+            owner.request(post_runners, {"action": "share"}, redirect=runners)
         job = runner_post("claim", 200, pair["token"])
         check(job["id"] == number and job["secrets"] == {} and job["env"] == {"REGION": "lab"},
               "Wrong pool or leaked secret")
@@ -470,7 +521,7 @@ def actions(owner, member, root):
 
 
 def revoke(owner, member):
-    owner.request(PRIVATE + "/members", {"remove": "bob"}, redirect=PRIVATE + "/members")
+    owner.request(project_target(PRIVATE + "/members", project_generation(owner)), {"remove": "bob", "confirm_remove": "yes"}, redirect=PRIVATE + "/members")
     for path in (PRIVATE, PRIVATE + "/issues", PRIVATE + "/issues/1", PRIVATE + "/board",
                  PRIVATE + "/pulls", PRIVATE + "/pulls/1", PRIVATE + "/actions/1"):
         member.request(path, status=404)

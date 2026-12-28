@@ -1,4 +1,4 @@
-use crate::views::{base, h, page as render, secret};
+use crate::views::{base, h, mutation_path, page as render, secret};
 use crate::web::{Reply, Viewer, go, optional, param, value};
 use crate::State;
 use fang::{App, ApplicationError as Error, JsonError, JsonWriter, Request, Response, Status};
@@ -89,10 +89,10 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     Ok(())
 }
 
-fn status(name: &str) -> &'static str {
+fn status(en: bool, name: &str) -> &'static str {
     match name {
-        "queued" => "В очереди", "running" => "Выполняется", "success" => "Успешно",
-        "failed" => "Ошибка", "cancelled" => "Отменён", _ => "Завершён",
+        "queued" => crate::i18n::s(en, "В очереди", "Queued"), "running" => crate::i18n::s(en, "Выполняется", "Running"), "success" => crate::i18n::s(en, "Успешно", "Succeeded"),
+        "failed" => crate::i18n::s(en, "Ошибка", "Failed"), "cancelled" => crate::i18n::s(en, "Отменён", "Cancelled"), _ => crate::i18n::s(en, "Завершён", "Finished"),
     }
 }
 
@@ -103,34 +103,36 @@ fn positive(v: &str) -> Result<i64, Error> {
 }
 
 pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, global: bool) -> Reply {
+    let en = v.en;
     let api = &v.state.actions;
     let user = v.user.id;
     let (scope, path, title, caption) = match project {
         Some(r) => {
             if v.user.name != r.owner { return Err(Error::Forbidden); }
-            (r.id, format!("{}/runners", base(r)), "Раннеры", "Только для этого репозитория.")
+            (r.id, format!("{}/runners", base(r)), crate::i18n::s(en, "Раннеры", "Runners"), crate::i18n::s(en, "Только для этого репозитория.", "For this repository only."))
         },
         None if global => {
             if !v.user.admin { return Err(Error::Forbidden); }
-            (0, String::from("/server-runners"), "Раннеры сервера",
-                "Для всех внутренних репозиториев и закрытых проектов, владельцы которых разрешили общий пул.")
+            (0, String::from("/server-runners"), crate::i18n::s(en, "Раннеры сервера", "Server runners"),
+                crate::i18n::s(en, "Для всех внутренних репозиториев и закрытых проектов, владельцы которых разрешили общий пул.", "For internal repositories and private projects whose owners have opted into the shared pool."))
         },
-        None => (-user, String::from("/runners"), "Мои раннеры", "Для всех ваших репозиториев, включая закрытые."),
+        None => (-user, String::from("/runners"), crate::i18n::s(en, "Мои раннеры", "My runners"), crate::i18n::s(en, "Для всех ваших репозиториев, включая закрытые.", "For all your repositories, including private ones.")),
     };
-    let mut html = format!(r#"<h1>{}</h1><p>{} Метка определяет очередь, слоты ограничивают число одновременных заданий.</p>
-<h2>Подключить раннер</h2><p>Передайте одноразовый код на нужную машину. После регистрации введите код подтверждения из её терминала. Каждый код действует 10 минут.</p>
-<form class="row" method="post">
-<label>Метка<input name="label" value="linux" maxlength="64" required></label>
-<label>Слоты<input type="number" name="slots" min="1" max="16" value="1" required></label>
-<button name="action" value="invite" class="primary">Получить код подключения</button>
-<button name="action" value="invalidate">Отозвать неиспользованные коды</button></form>"#, title, caption);
+    let target = h(&if project.is_some() { mutation_path(&path, scope) } else { path.clone() });
+    let mut html = format!(r#"<h1>{}</h1><p>{} {ui_0}</p>
+<h2>{ui_1}</h2><p>{ui_2}</p>
+<form class="row" method="post" action="{target}">
+<label>{ui_3}<input name="label" value="linux" maxlength="64" required></label>
+<label>{ui_4}<input type="number" name="slots" min="1" max="16" value="1" required></label>
+<button name="action" value="invite" class="primary">{ui_5}</button>
+<button name="action" value="invalidate">{ui_6}</button></form>"#, title, caption, target=target, ui_0=crate::i18n::s(en,"Метка определяет очередь, слоты ограничивают число одновременных заданий.","Labels select a queue; slots set the number of concurrent jobs."), ui_1=crate::i18n::s(en,"Подключить раннер","Connect a runner"), ui_2=crate::i18n::s(en,"Передайте одноразовый код на нужную машину. После регистрации введите код подтверждения из её терминала. Каждый код действует 10 минут.","Enter the one-use code on the intended machine. After registration enter the confirmation code from its terminal here. Each code lasts ten minutes."), ui_3=crate::i18n::s(en,"Метка","Label"), ui_4=crate::i18n::s(en,"Слоты","Slots"), ui_5=crate::i18n::s(en,"Получить код подключения","Get enrollment code"), ui_6=crate::i18n::s(en,"Отозвать неиспользованные коды","Revoke unused codes"));
     if post {
         let form = req.form_values().map_err(|_| Error::BadRequest)?;
         let action = value(&form, "action")?;
         if action == "invite" {
             let code = api.invite(user, scope, &value(&form, "label")?, positive(&value(&form, "slots")?)?)
                 .map_err(failure)?;
-            html.push_str(&secret("Одноразовый код подключения", &code));
+            html.push_str(&secret(crate::i18n::s(en, "Одноразовый код подключения", "One-use enrollment code"), &code));
         } else {
             match action.as_str() {
                 "invalidate" => api.cancel_invites(user, scope).map_err(failure)?,
@@ -152,89 +154,97 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
         }
     }
     let list = api.runners(user, scope).map_err(failure)?;
-    if list.is_empty() { html.push_str("<p>Нет зарегистрированных раннеров.</p>"); }
+    if list.is_empty() { html.push_str(crate::i18n::s(en, "<p>Нет зарегистрированных раннеров.</p>", "<p>No registered runners.</p>")); }
     for runner in list {
-        html.push_str(&format!(r#"<form method="post" class="item"><input type="hidden" name="id" value="{}">
-<b>{}</b><code>{}</code>"#, runner.id, h(&runner.name), h(&runner.label)));
+        html.push_str(&format!(r#"<form method="post" action="{target}" class="item"><input type="hidden" name="id" value="{}">
+<b>{}</b><code>{}</code>"#, runner.id, h(&runner.name), h(&runner.label), target=target));
         if runner.pending {
-            html.push_str(r#"<label>Код с машины<input type="password" name="confirmation" autocomplete="off"></label>
-<button name="action" value="approve">Подтвердить</button>"#);
+            html.push_str(crate::i18n::s(en, r#"<label>Код с машины<input type="password" name="confirmation" autocomplete="off"></label>
+<button name="action" value="approve">Подтвердить</button>"#, r#"<label>Code from the runner<input type="password" name="confirmation" autocomplete="off"></label>
+<button name="action" value="approve">Confirm</button>"#));
         } else {
-            html.push_str(&format!(r#"<span>Занято {} из {}</span>
+            html.push_str(&format!(r#"<span>{ui_0} {} {ui_1} {}</span>
 <button name="action" value="{}">{}</button>"#,runner.active, runner.slots,
                 if runner.paused { "resume" } else { "pause" },
-                if runner.paused { "Возобновить" } else { "Приостановить" }));
+                if runner.paused { crate::i18n::s(en, "Возобновить", "Resume") } else { crate::i18n::s(en, "Приостановить", "Pause") }, ui_0=crate::i18n::s(en,"Занято","In use:"), ui_1=crate::i18n::s(en,"из","of")));
         }
-        html.push_str(r#"<button name="action" value="revoke">Отключить</button></form>"#);
+        html.push_str(crate::i18n::s(en, r#"<button name="action" value="revoke">Отключить</button></form>"#, r#"<button name="action" value="revoke">Disconnect</button></form>"#));
     }
     if let Some(repo) = project {
         if repo.private {
             let shared = api.shared(user, scope).map_err(failure)?;
-            html.push_str(&format!(r#"<h2>Общий пул сервера</h2><p>Общие раннеры получат задания этого закрытого проекта.</p>
-<form method="post"><button name="action" value="{}">{}</button></form>"#,
+            html.push_str(&format!(r#"<h2>{ui_0}</h2><p>{ui_1}</p>
+<form method="post" action="{target}"><button name="action" value="{}">{}</button></form>"#,
                 if shared { "unshare" } else { "share" },
-                if shared { "Запретить общий пул" } else { "Разрешить общий пул" }));
+                if shared { crate::i18n::s(en, "Запретить общий пул", "Disable shared pool") } else { crate::i18n::s(en, "Разрешить общий пул", "Allow shared pool") }, target=target, ui_0=crate::i18n::s(en,"Общий пул сервера","Shared runner pool"), ui_1=crate::i18n::s(en,"Общие раннеры получат задания этого закрытого проекта.","Shared runners will receive jobs from this private project.")));
         }
-        inputs(&mut html, api, user, scope)?;
+        inputs(en, &mut html, api, user, scope, &target)?;
     }
     render(v, project, title, &html)
 }
 
-fn inputs(html: &mut String, api: &jobs::Actions, user: i64, scope: i64) -> Result<(), Error> {
-    html.push_str(r#"<h2>Переменные и секреты Actions</h2>
-<p>Имя начинается с заглавной латинской буквы. Допустимы цифры и подчёркивания. В задании к имени добавляется <code>RF_INPUT_</code>. Повторное сохранение заменит значение.</p>"#);
+fn inputs(en: bool, html: &mut String, api: &jobs::Actions, user: i64, scope: i64, target: &str) -> Result<(), Error> {
+    html.push_str(crate::i18n::s(en, r#"<h2>Переменные и секреты Actions</h2>
+<p>Имя начинается с заглавной латинской буквы. Допустимы цифры и подчёркивания. В задании к имени добавляется <code>RF_INPUT_</code>. Повторное сохранение заменит значение.</p>"#, r#"<h2>Actions variables and secrets</h2>
+<p>Start names with an uppercase ASCII letter. Digits and underscores are allowed. The job prefixes names with <code>RF_INPUT_</code>. Saving again replaces the value.</p>"#));
     for (kind, title, field, hint) in [
-        ("variable", "Переменная", "text", "Доступна каждому заданию. Значение может попасть в журнал."),
-        ("secret", "Секрет", "password", "Только для выбранного запуска. Прочитать значение после сохранения нельзя."),
+        ("variable", crate::i18n::s(en, "Переменная", "Variable"), "text", crate::i18n::s(en, "Доступна каждому заданию. Значение может попасть в журнал.", "Available to every job. Its value may appear in logs.")),
+        ("secret", crate::i18n::s(en, "Секрет", "Secret"), "password", crate::i18n::s(en, "Только для выбранного запуска. Прочитать значение после сохранения нельзя.", "Available only to the selected run. The value cannot be read after saving.")),
     ] {
-        html.push_str(&format!(r#"<p>{}</p><form method="post" class="row" autocomplete="off">
+        html.push_str(&format!(r#"<p>{}</p><form method="post" action="{target}" class="row" autocomplete="off">
 <label>{}<input name="name" maxlength="48" pattern="[A-Z][A-Z0-9_]{{0,47}}" required></label>
-<label>Значение<input type="{}" name="value" maxlength="1024" autocomplete="off" required></label>
-<button name="action" value="{}">Сохранить</button></form>"#, hint, title, field, kind));
+<label>{ui_0}<input type="{}" name="value" maxlength="1024" autocomplete="off" required></label>
+<button name="action" value="{}">{ui_1}</button></form>"#, hint, title, field, kind, target=target, ui_0=crate::i18n::s(en,"Значение","Value"), ui_1=crate::i18n::s(en,"Сохранить","Save")));
     }
     for field in api.inputs(user, scope).map_err(failure)? {
         let detail = match &field.value {
-            None => String::from("Секрет · значение скрыто"),
+            None => String::from(crate::i18n::s(en, "Секрет · значение скрыто", "Secret · value hidden")),
             Some(plain) => h(plain),
         };
-        html.push_str(&format!(r#"<form method="post" class="item"><input type="hidden" name="id" value="{}">
-<code>{}</code><span>{}</span><button name="action" value="delete">Удалить</button></form>"#,
-            field.id, h(&field.name), detail));
+        html.push_str(&format!(r#"<form method="post" action="{target}" class="item"><input type="hidden" name="id" value="{}">
+<code>{}</code><span>{}</span><button name="action" value="delete">{ui_0}</button></form>"#,
+            field.id, h(&field.name), detail, target=target, ui_0=crate::i18n::s(en,"Удалить","Delete")));
     }
     Ok(())
 }
 
 fn protected_form(html: &mut String, v: &Viewer, r: &Repo, branches: &[forge_git::Branch]) -> Result<(), Error> {
+    let en = v.en;
     let api = &v.state.actions;
     let fields = api.inputs(v.user.id, r.id).map_err(failure)?;
     if !fields.iter().any(|field| field.value.is_none()) { return Ok(()); }
     let targets = api.targets(v.user.id, r.id).map_err(failure)?;
     if targets.is_empty() {
-        html.push_str("<p>Для запуска с секретом подтвердите раннер.</p>");
+        html.push_str(crate::i18n::s(en, "<p>Для запуска с секретом подтвердите раннер.</p>", "<p>Approve a runner before running with a secret.</p>"));
         return Ok(());
     }
-    html.push_str(r#"<details><summary>Запуск с секретом</summary>
+    let target = h(&mutation_path(&format!("{}/actions",base(r)),r.id));
+    html.push_str(crate::i18n::s(en, r#"<details><summary>Запуск с секретом</summary>
 <p>Проверьте код коммита и машину. Задание получит один секрет. Вывод команды в журнал не передаётся.</p>
-<form method="post"><label>Ветка и коммит<select required name="revision"><option value="">Выберите коммит</option>"#);
+"#, r#"<details><summary>Run with a secret</summary>
+<p>Review the commit and the machine. The job receives one secret. Its output is not written to the log.</p>"#));
+    html.push_str(&format!(r#"<form method="post" action="{}">"#, target));
+    html.push_str(crate::i18n::s(en, r#"<label>Ветка и коммит<select required name="revision"><option value="">Выберите коммит</option>"#, r#"<label>Branch and commit<select required name="revision"><option value="">Choose a commit</option>"#));
     for b in branches {
         html.push_str(&format!(r#"<option value="{}:{}">{} · {}</option>"#, b.oid, h(&b.name), h(&b.name), b.oid));
     }
-    html.push_str(r#"</select></label><label>Раннер<select name="runner" required><option value="">Выберите машину</option>"#);
+    html.push_str(crate::i18n::s(en, r#"</select></label><label>Раннер<select name="runner" required><option value="">Выберите машину</option>"#, r#"</select></label><label>Runner<select name="runner" required><option value="">Choose a runner</option>"#));
     for t in targets {
-        let scope = if t.scope == 0 { "Сервер" } else if t.scope < 0 { "Личный" } else { "Проект" };
+        let scope = if t.scope == 0 { crate::i18n::s(en, "Сервер", "Server") } else if t.scope < 0 { crate::i18n::s(en, "Личный", "Personal") } else { crate::i18n::s(en, "Проект", "Project") };
         html.push_str(&format!(r#"<option value="{}">{} · {} · {}</option>"#, t.id, scope, h(&t.name),h(&t.label)));
     }
-    html.push_str(r#"</select></label><label>Секрет<select name="secret" required><option value="">Выберите секрет</option>"#);
+    html.push_str(crate::i18n::s(en, r#"</select></label><label>Секрет<select name="secret" required><option value="">Выберите секрет</option>"#, r#"</select></label><label>Secret<select name="secret" required><option value="">Choose a secret</option>"#));
     for f in fields {
         if f.value.is_none() {
             html.push_str(&format!(r#"<option value="{}">{}</option>"#, f.id,h(&f.name)));
         }
     }
-    html.push_str(r#"</select></label><button name="mode" value="protected">Запустить с секретом</button></form></details>"#);
+    html.push_str(crate::i18n::s(en, r#"</select></label><button name="mode" value="protected">Запустить с секретом</button></form></details>"#, r#"</select></label><button name="mode" value="protected">Run with secret</button></form></details>"#));
     Ok(())
 }
 
 pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Reply {
+    let en = v.en;
     if path.ends_with("/runners") { return runners(v, Some(r), req, post, false); }
     let api = &v.state.actions;
     let user = v.user.id;
@@ -247,15 +257,16 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
             return go(&format!("{}/{}", root, id));
         }
         let run = api.get(user, r.id, id).map_err(failure)?;
-        let mut html = format!(r#"<a href="{}">← Все запуски</a><h1>Запуск #{} · {}</h1>
-<p>{} · <code>{}</code> · {}</p><p>Метка <code>{}</code> · Попытка {}</p>
-<p>Раннер · {}</p>"#, root, id, status(&run.status), h(&run.branch), h(&run.oid), h(&run.author),
-            h(&run.label), run.attempt, if run.runner.is_empty() { String::from("не назначен") } else { h(&run.runner) });
+        let mut html = format!(r#"<a href="{}">← {ui_0}</a><h1>{ui_1} #{} · {}</h1>
+<p>{} · <code>{}</code> · {}</p><p>{ui_2} <code>{}</code> · {ui_3} {}</p>
+<p>{ui_4} {}</p>"#, root, id, status(en, &run.status), h(&run.branch), h(&run.oid), h(&run.author),
+            h(&run.label), run.attempt, if run.runner.is_empty() { String::from(crate::i18n::s(en, "не назначен", "unassigned")) } else { h(&run.runner) }, ui_0=crate::i18n::s(en,"Все запуски","All runs"), ui_1=crate::i18n::s(en,"Запуск","Run"), ui_2=crate::i18n::s(en,"Метка","Label"), ui_3=crate::i18n::s(en,"Попытка","Attempt"), ui_4=crate::i18n::s(en,"Раннер ·","Runner ·"));
         if r.write && run.status == "queued" {
-            html.push_str(r#"<form method="post"><button>Отменить запуск</button></form>"#);
+            html.push_str(&format!(r#"<form method="post" action="{}"><button>{}</button></form>"#,
+                h(&mutation_path(&format!("{}/{}",root,id),r.id)), crate::i18n::s(en,"Отменить запуск","Cancel run")));
         }
-        html.push_str(&format!(r#"<h2>Журнал</h2><pre>{}</pre><a href="{}/{}">Обновить</a>"#,
-            h(&run.log), root, id));
+        html.push_str(&format!(r#"<h2>{ui_0}</h2><pre>{}</pre><a href="{}/{}">{ui_1}</a>"#,
+            h(&run.log), root, id, ui_0=crate::i18n::s(en,"Журнал","Log"), ui_1=crate::i18n::s(en,"Обновить","Refresh")));
         return render(v, Some(r), "Actions", &html);
     }
     let mut html = String::from("<h1>Actions</h1>");
@@ -282,23 +293,25 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
         }
         let branches = forge_git::branches(&store).map_err(|_| Error::ServiceUnavailable)?;
         if branches.is_empty() {
-            html.push_str("<p>Отправьте первую ветку, чтобы запустить задание.</p>");
+            html.push_str(crate::i18n::s(en, "<p>Отправьте первую ветку, чтобы запустить задание.</p>", "<p>Push the first branch to run a job.</p>"));
         } else {
-            html.push_str(r#"<form method="post" class="row"><label>Ветка<select name="branch">"#);
+            html.push_str(&format!(r#"<form method="post" action="{}" class="row"><label>{}<select name="branch">"#,
+                h(&mutation_path(&root,r.id)), crate::i18n::s(en,"Ветка","Branch")));
             for b in &branches {
                 html.push_str(&format!(r#"<option value="{}">{}</option>"#, h(&b.name), h(&b.name)));
             }
-            html.push_str(r#"</select></label><label>Метка раннера<input name="label" required maxlength="64" value="linux"></label>
-<button class="primary">Запустить</button></form>"#);
+            html.push_str(crate::i18n::s(en, r#"</select></label><label>Метка раннера<input name="label" required maxlength="64" value="linux"></label>
+<button class="primary">Запустить</button></form>"#, r#"</select></label><label>Runner label<input name="label" required maxlength="64" value="linux"></label>
+<button class="primary">Run</button></form>"#));
             if r.owner == v.user.name { protected_form(&mut html, v, r, &branches)?; }
         }
     }
     let runs = api.runs(user, r.id).map_err(failure)?;
-    if runs.is_empty() { html.push_str("<p>Запусков пока нет.</p>"); }
+    if runs.is_empty() { html.push_str(crate::i18n::s(en, "<p>Запусков пока нет.</p>", "<p>No runs yet.</p>")); }
     for run in runs {
         html.push_str(&format!(r#"<a href="{}/{}" class="item"><b>#{}</b><span>{}</span>
 <code>{}</code><span>{}</span><b>{}</b></a>"#, root, run.id, run.id, h(&run.branch),
-            h(&run.oid), h(&run.label), status(&run.status)));
+            h(&run.oid), h(&run.label), status(en, &run.status)));
     }
     render(v, Some(r), "Actions", &html)
 }

@@ -10,6 +10,10 @@ mod projects;
 mod pulls;
 mod issues;
 mod style;
+mod icons;
+mod edit_file;
+mod settings;
+mod i18n;
 
 use fang::{App, ConcurrentConfig, ReferrerPolicy, ServerConfig};
 use forge_access::Access;

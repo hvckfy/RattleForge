@@ -3,3 +3,8 @@
 bin/**
 !bin/rattleforge
 !bin/rattleforge_ssh
+!docs/
+docs/**
+!docs/licenses/
+docs/licenses/**
+!docs/licenses/rattle-fang-favicon-Apache-2.0.txt

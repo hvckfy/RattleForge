@@ -138,6 +138,6 @@ fn counter_exhaustion_and_unknown_schema_fail_closed() {
     assert_eq!(create(&mut db, 1, 11, "Overflow", ""), Err(Error::Conflict));
     assert_eq!(move_issue(&mut db, 1, 11, i64::MAX, i64::MAX, "done"), Err(Error::Conflict));
     assert_eq!(get(&mut db, 1, 11, i64::MAX).unwrap().stage, "todo");
-    db.execute("UPDATE rf_work_schema SET version=2", &[]).unwrap();
+    db.execute("UPDATE rf_work_schema SET version=99", &[]).unwrap();
     assert_eq!(install(&mut db), Err(Error::Database));
 }

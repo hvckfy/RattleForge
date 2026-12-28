@@ -1,20 +1,147 @@
-use crate::views::{h, page};
-use crate::web::{Reply, Viewer, access, value};
+use crate::i18n::s;
+use crate::views::{base, h, page};
+use crate::web::{Reply, Viewer, access, go, optional, value};
 use fang::{ApplicationError as Error, Request};
 use fang_sqlite::Value;
+use forge_access::ActivityProfile;
 use std::time::{Duration, Instant};
 
-// This view is opt-in. The directory never walks every repository's history.
+fn render_grid(v: &Viewer, days: &[i64]) -> (i64, String) {
+    let mut total = 0i64;
+    let mut cells = String::new();
+    for i in 0..days.len() {
+        let n = days[i];
+        total = total.saturating_add(n);
+        let level = if n == 0 { 0 } else if n < 3 { 1 } else if n < 7 { 2 } else { 3 };
+        let age = days.len() - 1 - i;
+        let label = format!("{} · {}. {} · {}", s(v.en, "Дней назад", "Days ago"), age,
+            s(v.en, "Коммитов", "Commits"), n);
+        cells.push_str(&format!(r#"<li class="level{}" title="{}"><span>{}</span></li>"#, level, h(&label), h(&label)));
+    }
+    (total, cells)
+}
+
+fn profile_page(v: &Viewer, p: &ActivityProfile) -> Reply {
+    let title = s(v.en, "Профиль", "Profile");
+    let mut html = format!(r#"<div class="profile-title"><span class="avatar" aria-hidden="true">{}</span>
+<div><h1>{}</h1><p>{}</p></div></div>"#, h(&p.name[..1]), h(&p.name),
+        if p.own { s(v.en, "Ваш профиль", "Your profile") } else { s(v.en, "Профиль участника", "Member profile") });
+    if p.own {
+        html.push_str(&format!(r#"<div class="row"><a class="btn" href="/password">{}</a>
+<a class="btn" href="/tokens">{}</a></div>{}"#, s(v.en, "Изменить пароль", "Change password"),
+            s(v.en, "Доступ к Git", "Git credentials"), crate::i18n::form(v.display, true)));
+    }
+    let (total, cells) = render_grid(v, &p.counts);
+    html.push_str(&format!(r#"<section class="surface"><h2>{}</h2><p>{} — {} UTC</p>
+<ol class="heat" aria-label="{}">{}</ol>"#, s(v.en, "Активность за 12 недель", "12-week contributions"),
+        h(&p.first), h(&p.last), s(v.en, "Коммиты по дням, от старых к новым", "Daily commits, oldest to newest"), cells));
+    if p.configured {
+        html.push_str(&format!(r#"<p><strong>{}</strong> {} · {} / {} {}</p>"#, total,
+            s(v.en, "коммитов", "commits"), p.completed, p.total, s(v.en, "видимых репозиториев", "visible repositories")));
+        if p.completed != p.total {
+            html.push_str(&format!(r#"<p class="notice">{}</p>"#,
+                s(v.en, "Неполный снимок. Некоторые репозитории ещё не обработаны или их история недоступна.",
+                    "Partial snapshot. Some repositories haven’t been scanned yet, or their history is unavailable.")));
+        }
+        if p.fresh != p.completed {
+            html.push_str(&format!(r#"<p class="notice">{}</p>"#, s(v.en,
+                "Часть снимков старше 15 минут. Показаны последние сохранённые значения за текущий день UTC.",
+                "Some snapshots are over 15 minutes old. Last saved values for the current UTC day are shown.")));
+        }
+        html.push_str(&format!("<small>{}</small>", s(v.en,
+            "Учитываются коммиты с указанным адресом автора; адрес не проверяется. Снимки каждого репозитория сохраняются на текущий день UTC; обновление пропускает снимки моложе 15 минут. Показаны лишь проекты, доступные обеим сторонам.",
+            "Counts match the configured Git author address, which isn’t verified. Repository snapshots are retained for the current UTC day; refresh skips snapshots under 15 minutes old. Only projects visible to both people are included.")));
+    } else {
+        html.push_str(&format!("<p>{}</p>", if p.own {
+            s(v.en, "Укажите адрес автора Git, чтобы получить собственную статистику.", "Set your Git author address to see your contributions.")
+        } else { s(v.en, "Участник не публикует активность.", "This member isn’t sharing contributions.") }));
+    }
+    if p.own {
+        if p.configured {
+            html.push_str(&format!(r#"<form class="row" method="post" action="/profile">
+<button name="action" value="refresh" class="primary" type="submit">{}</button><small>{}</small></form>"#,
+                s(v.en, "Обновить снимок", "Refresh snapshot"),
+                s(v.en, "Обновление пропускает свежие снимки; может понадобиться несколько запусков.", "Refresh skips fresh snapshots and may need several passes.")));
+        }
+        html.push_str(&format!(r#"<form class="stack" method="post" action="/profile">
+<label>{}<input type="email" name="email" value="{}" autocomplete="email" maxlength="254"></label>
+<small>{}</small><label class="row"><input type="checkbox" name="share" value="1"{}>{}</label>
+<button name="action" value="save" type="submit">{}</button></form>"#,
+            s(v.en, "Адрес автора Git", "Git author email"), h(&p.email),
+            s(v.en, "Оставьте поле пустым, чтобы отключить статистику. Другие участники никогда не увидят этот адрес в профиле.",
+                "Leave blank to disable contributions. Other members never see this address on your profile."),
+            if p.share { " checked" } else { "" }, s(v.en, "Показывать мои коммиты другим участникам с доступом к проекту",
+                "Share my contribution counts with members who can see the same projects"),
+            s(v.en, "Сохранить настройки", "Save preferences")));
+    }
+    html.push_str(&format!(r#"</section><section class="surface"><h2>{}</h2><div class="tree">"#,
+        s(v.en, "Репозитории", "Repositories")));
+    for r in &p.repos {
+        html.push_str(&format!(r#"<a class="item" href="{}"><b>{}</b><small>{}</small></a>"#,
+            base(r), h(&r.name), if r.private { s(v.en, "Закрытый", "Private") } else { s(v.en, "Внутренний", "Internal") }));
+    }
+    if p.repos.is_empty() { html.push_str(&format!("<p>{}</p>", s(v.en, "Нет видимых репозиториев.", "No visible repositories."))); }
+    html.push_str("</div></section>");
+    page(v, None, title, &html)
+}
+
+pub fn profile(v: &Viewer, req: &Request, post: bool) -> Reply {
+    let query = req.query_values().map_err(|_| Error::BadRequest)?;
+    let name = optional(&query, "user")?;
+    let name = if name.is_empty() { v.user.name.as_str() } else { name.as_str() };
+    if post {
+        if name != v.user.name.as_str() { return Err(Error::Forbidden); }
+        let form = req.form_values().map_err(|_| Error::BadRequest)?;
+        match value(&form, "action")?.as_str() {
+            "save" => {
+                let email = value(&form, "email")?;
+                let share = match optional(&form, "share")?.as_str() {
+                    "" => false, "1" => true, _ => return Err(Error::BadRequest),
+                };
+                v.state.access.set_activity_profile(v.token, &email, share).map_err(access)?;
+            },
+            "refresh" => {
+                let p = v.state.access.activity_profile(v.token, name).map_err(access)?;
+                let start = Instant::now();
+                // Only self may request work. The snapshot method refuses
+                // stale generations and rechecks access immediately on save.
+                // The old activity limit also applies to every Git history walk.
+                if p.configured {
+                    for &id in &p.pending {
+                        if start.elapsed() >= Duration::from_secs(15) { break; }
+                        let store = forge_git::repo_path(&v.state.root, id).map_err(|_| Error::Internal)?;
+                        let Ok(counts) = forge_git::activity(&store, &p.email, p.today) else { continue; };
+                        v.state.access.record_activity(v.token, p.generation, id, p.today, &counts).map_err(access)?;
+                    }
+                }
+            },
+            _ => return Err(Error::BadRequest),
+        }
+        return go("/profile");
+    }
+    let p = v.state.access.activity_profile(v.token, name).map_err(|e| match e {
+        forge_access::Error::Denied | forge_access::Error::Invalid => Error::NotFound,
+        _ => access(e),
+    })?;
+    profile_page(v, &p)
+}
+
+// Historical explicit activity query: no persistence or automatic history walks.
+
 pub fn show(v: &Viewer, req: &Request, post: bool) -> Reply {
-    let title = "Частота коммитов";
+    let title = s(v.en, "Частота коммитов", "Commit activity");
     let email = if post {
         value(&req.form_values().map_err(|_| Error::BadRequest)?, "email")?
     } else { String::new() };
-    let mut html = format!(r#"<h1>Частота коммитов</h1>
-<p>За 12 недель по всем доступным репозиториям. Укажите адрес автора из настроек Git.</p>
+    let mut html = format!(r#"<h1>{}</h1>
+<p>{}</p><p><a href="/profile">{}</a></p>
 <form class="row" method="post" action="/activity">
-<label>Электронная почта<input type="email" name="email" value="{}" required maxlength="254"></label>
-<button class="primary">Показать</button></form>"#, h(&email));
+<label>{}<input type="email" name="email" value="{}" required maxlength="254"></label>
+<button class="primary">{}</button></form>"#, title,
+        s(v.en, "За 12 недель по всем доступным репозиториям. Укажите адрес автора из настроек Git.",
+            "Count commits in accessible repositories over 12 weeks by Git author address."),
+        s(v.en, "Открыть профиль", "Open profile"), s(v.en, "Электронная почта", "Email"), h(&email),
+        s(v.en, "Показать", "Show"));
     if !post { return page(v, None, title, &html); }
     if email.is_empty() || email.len() > 254 || !email.contains('@') { return Err(Error::BadRequest); }
     let mut db = forge_work::open(&v.state.db).map_err(|_| Error::ServiceUnavailable)?;
@@ -38,23 +165,16 @@ pub fn show(v: &Viewer, req: &Request, post: bool) -> Reply {
 
     // Do not return old private data if visibility changed during the scan.
     if v.state.access.repos(v.token).map_err(access)? != repositories { return Err(Error::Conflict); }
-    let mut total = 0i64;
-    let mut cells = String::new();
-    for i in 0..days.len() {
-        let n = days[i];
-        total = total.saturating_add(n);
-        let level = if n == 0 { 0 } else if n < 3 { 1 } else if n < 7 { 2 } else { 3 };
-        let age = days.len() - 1 - i;
-        cells.push_str(&format!(r#"<li class="level{}" title="Дней назад · {}. Коммитов · {}"><span>{}</span></li>"#,
-            level, age, n, n));
-    }
+    let (total, cells) = render_grid(v, &days);
     if completed != repositories.len() {
-        html.push_str(&format!(r#"<p class="notice">Неполный результат. Обработано {} из {} репозиториев. Часть истории недоступна или превышен лимит.</p>"#,
-            completed, repositories.len()));
+        html.push_str(&format!(r#"<p class="notice">{} {} / {}. {}</p>"#,
+            s(v.en, "Неполный результат. Обработано", "Partial result. Scanned"), completed, repositories.len(),
+            s(v.en, "Часть истории недоступна или превышен лимит.", "Some history is unavailable or exceeded the limit.")));
     }
-    html.push_str(&format!(r#"<h2>Коммиты · {}</h2><p>{} — {} UTC</p>
-<ol class="heat" aria-label="Коммиты по дням, от старых к новым">{}</ol>
-<p>Один столбец — семь дней. Один коммит в нескольких ветках одного проекта учитывается один раз.</p>"#,
-        total, h(first), h(last), cells));
+    html.push_str(&format!(r#"<h2>{} · {}</h2><p>{} — {} UTC</p>
+<ol class="heat" aria-label="{}">{}</ol><p>{}</p>"#, s(v.en, "Коммиты", "Commits"),
+        total, h(first), h(last), s(v.en, "Коммиты по дням, от старых к новым", "Daily commits, oldest to newest"),
+        cells, s(v.en, "Один столбец — семь дней. Один коммит в нескольких ветках одного проекта учитывается один раз.",
+            "Each column represents seven days. Shared commits across branches of one project count once.")));
     page(v, None, title, &html)
 }

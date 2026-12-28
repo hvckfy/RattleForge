@@ -4,6 +4,57 @@ use crate::{Access, Error, User, bit, digest, issue, one, text, user_row};
 use fang_password::MAX_PASSWORD_BYTES;
 use fang_sqlite::{Transaction, Value};
 
+const ACTIVITY_DAYS: usize = 84;
+const MAX_ACTIVITY_COMMITS: i64 = 10_000;
+pub struct ActivityProfile {
+    pub name: String,
+    pub own: bool,
+    pub email: String,
+    pub share: bool,
+    pub configured: bool,
+    pub generation: i64,
+    pub today: i64,
+    pub first: String,
+    pub last: String,
+    pub repos: Vec<crate::Repo>,
+    pub counts: Vec<i64>,
+    pub completed: usize,
+    pub fresh: usize,
+    pub total: usize,
+    pub pending: Vec<i64>,
+}
+
+fn valid_activity_email(email: &str) -> bool {
+    email.len() <= 254 && email.contains('@')
+        && email.bytes().all(|b| b > 32 && b != 127)
+}
+
+fn encode_counts(counts: &[i64]) -> Result<String, Error> {
+    if counts.len() != ACTIVITY_DAYS { return Err(Error::Invalid); }
+    let mut total = 0i64;
+    let mut encoded = String::new();
+    for &n in counts {
+        if n < 0 || n > MAX_ACTIVITY_COMMITS { return Err(Error::Invalid); }
+        total += n;
+        if total > MAX_ACTIVITY_COMMITS { return Err(Error::Invalid); }
+        if !encoded.is_empty() { encoded.push(','); }
+        encoded.push_str(&n.to_string());
+    }
+    Ok(encoded)
+}
+
+fn decode_counts(encoded: &str, sum: &mut [i64]) -> Result<(), Error> {
+    let mut counts = Vec::new();
+    for part in encoded.split(',') {
+        if counts.len() == ACTIVITY_DAYS { return Err(Error::Unavailable); }
+        counts.push(part.parse::<i64>().map_err(|_| Error::Unavailable)?);
+    }
+    encode_counts(&counts).map_err(|_| Error::Unavailable)?;
+    if sum.len() != ACTIVITY_DAYS { return Err(Error::Unavailable); }
+    for i in 0..ACTIVITY_DAYS { sum[i] = sum[i].saturating_add(counts[i]); }
+    Ok(())
+}
+
 pub(crate) fn valid_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 39 { return false; }
     for (i, b) in name.as_bytes().iter().enumerate() {
@@ -94,11 +145,157 @@ impl Access {
         })
     }
 
+    pub const PASSWORD_MAX_BYTES: usize = MAX_PASSWORD_BYTES;
+
+    /// Replace this user's verifier and revoke every browser session in the
+    /// same transaction. Independent Git tokens and SSH keys are unchanged.
+    pub fn change_password(&self, session: &str, current: &str, replacement: &str) -> Result<(), Error> {
+        let user = self.user(session)?;
+        if !valid_credentials(&user.name, replacement) { return Err(Error::Invalid); }
+        if !valid_credentials(&user.name, current) { return Err(Error::Denied); }
+        let rows = self.query("SELECT password_hash FROM rf_users WHERE id=?", &[Value::Integer(user.id)])?;
+        let verifier = match one(&rows)? {
+            [Value::Blob(hash)] => hash.as_slice(),
+            _ => return Err(Error::Unavailable),
+        };
+        // Expensive work uses the same bounded provider as login; never hold
+        // a SQLite transaction or the database mutex while running the KDF.
+        if !self.passwords.verify(current.as_bytes(), verifier).map_err(|_| Error::Unavailable)? {
+            return Err(Error::Denied);
+        }
+        let hash = self.passwords.hash(replacement.as_bytes()).map_err(|_| Error::Unavailable)?;
+        self.as_user(session, |tx, actor| {
+            if actor.id != user.id { return Err(Error::Denied); }
+            tx.execute("UPDATE rf_users SET password_hash=? WHERE id=? AND password_hash=?",
+                &[Value::Blob(hash.as_bytes().to_vec()), Value::Integer(actor.id), Value::Blob(verifier.to_vec())])?;
+            if !matches!(one(&tx.query("SELECT changes()", &[])?)?, [Value::Integer(1)]) {
+                return Err(Error::Conflict);
+            }
+            tx.execute("DELETE FROM rf_sessions WHERE user_id=?", &[Value::Integer(actor.id)])?;
+            Ok(())
+        })
+    }
+
     pub fn logout(&self, session: &str) -> Result<(), Error> {
         let tag = digest(&self.sessions, session)?;
         let mut db = self.db.lock().map_err(|_| Error::Unavailable)?;
         db.execute("DELETE FROM rf_sessions WHERE digest=?", &[tag])?;
         Ok(())
+    }
+
+    /// Update preferences for the current browser session only. Invalidate
+    /// snapshots on an address change; version checks reject in-flight scans.
+    pub fn set_activity_profile(&self, session: &str, email: &str, share: bool) -> Result<(), Error> {
+        if (email.is_empty() && share) || (!email.is_empty() && !valid_activity_email(email)) {
+            return Err(Error::Invalid);
+        }
+        self.as_user(session, |tx, user| {
+            let uid = Value::Integer(user.id);
+            tx.execute("INSERT INTO rf_profiles(user_id,email,share,generation) VALUES(?,?,?,1)
+                ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,share=excluded.share,
+                generation=rf_profiles.generation+1 WHERE rf_profiles.email<>excluded.email OR rf_profiles.share<>excluded.share",
+                &[uid.clone(), text(email), bit(share)])?;
+            // Preference changes (including sharing off then on) must not
+            // revive snapshots from a previous configuration.
+            tx.execute("DELETE FROM rf_profile_activity WHERE user_id=? AND generation<>
+                (SELECT generation FROM rf_profiles WHERE user_id=?)", &[uid.clone(), uid])?;
+            Ok(())
+        })
+    }
+
+    /// The account owner records one completed, bounded repository snapshot.
+    /// No scan can record a new user's counts, overwrite another generation,
+    /// or reintroduce a project after its visibility has been removed.
+    pub fn record_activity(&self, session: &str, generation: i64, repo_id: i64,
+        today: i64, counts: &[i64]) -> Result<(), Error> {
+        if generation<=0 || repo_id<=0 || today<0 { return Err(Error::Invalid); }
+        let encoded = encode_counts(counts)?;
+        self.as_user(session, |tx, user| {
+            let uid = Value::Integer(user.id);
+            let repo = Value::Integer(repo_id);
+            let gen = Value::Integer(generation);
+            let day = Value::Integer(today);
+            one(&tx.query("SELECT 1 FROM rf_profiles p JOIN rf_visible v ON v.viewer_id=p.user_id
+                WHERE p.user_id=? AND p.email<>'' AND p.generation=? AND v.id=? AND ?=unixepoch()/86400",
+                &[uid.clone(), gen.clone(), repo.clone(), day.clone()])?)?;
+            // A snapshot is good for at most 15 minutes within its UTC day.
+            // Simultaneous refreshes do not replace a currently valid result.
+            tx.execute("INSERT INTO rf_profile_activity(user_id,repo_id,generation,day,expires,counts)
+                VALUES(?,?,?,?,unixepoch()+900,?) ON CONFLICT(user_id,repo_id) DO UPDATE SET
+                generation=excluded.generation,day=excluded.day,expires=excluded.expires,counts=excluded.counts
+                WHERE rf_profile_activity.generation<>excluded.generation
+                    OR rf_profile_activity.day<>excluded.day OR rf_profile_activity.expires<=unixepoch()",
+                &[uid, repo, gen, day, text(&encoded)])?;
+            Ok(())
+        })
+    }
+
+    /// A snapshot is readable only when the viewer currently has access to
+    /// its project AND the subject currently has access to that project.
+    /// Get preferences, visible repositories, counts and generation in one
+    /// transaction. Never disclose another user's attributed author address.
+    pub fn activity_profile(&self, session: &str, name: &str) -> Result<ActivityProfile, Error> {
+        if !valid_name(name) { return Err(Error::Invalid); }
+        self.as_user(session, |tx, actor| {
+            let rows = tx.query("SELECT u.id,coalesce(p.email,''),coalesce(p.share,0),
+                coalesce(p.generation,0),unixepoch()/86400,date('now','-83 days'),date('now')
+                FROM rf_users u LEFT JOIN rf_profiles p ON p.user_id=u.id WHERE u.name=?", &[text(name)])?;
+            let [Value::Integer(subject_id), Value::Text(email), Value::Integer(share),
+                Value::Integer(generation), Value::Integer(today), Value::Text(first), Value::Text(last)] =
+                one(&rows)? else { return Err(Error::Unavailable); };
+            let own = *subject_id==actor.id;
+            let share = crate::flag(*share)?;
+            let configured = !email.is_empty() && (own || share);
+            let mut profile = ActivityProfile {
+                name: String::from(name), own, email: if own { email.clone() } else { String::new() },
+                share, configured, generation: if own { *generation } else { 0 }, today: *today,
+                first: first.clone(), last: last.clone(), repos: Vec::new(),
+                counts: vec![0i64; ACTIVITY_DAYS], completed: 0, fresh: 0, total: 0, pending: Vec::new(),
+            };
+            let mut after = 0i64;
+            loop {
+                let projects = tx.query("SELECT id,owner,name,private,can_write FROM rf_visible
+                    WHERE viewer_id=? AND owner=? AND id>? ORDER BY id LIMIT 256",
+                    &[Value::Integer(actor.id), text(name), Value::Integer(after)])?;
+                for row in &projects {
+                    let repo = crate::projects::repo_row(row)?;
+                    after = repo.id;
+                    profile.repos.push(repo);
+                }
+                if projects.len()<256 { break; }
+            }
+            if configured {
+                after = 0;
+                loop {
+                    let cached = tx.query("SELECT v.id,c.counts,c.expires>unixepoch() FROM rf_visible v
+                        JOIN rf_visible subject ON subject.id=v.id AND subject.viewer_id=?
+                        LEFT JOIN rf_profile_activity c ON c.user_id=? AND c.repo_id=v.id AND c.generation=?
+                            AND c.day=?
+                        WHERE v.viewer_id=? AND v.id>? ORDER BY v.id LIMIT 256",
+                        &[Value::Integer(*subject_id), Value::Integer(*subject_id), Value::Integer(*generation),
+                          Value::Integer(*today), Value::Integer(actor.id), Value::Integer(after)])?;
+                    for row in &cached {
+                        match row.as_slice() {
+                            [Value::Integer(id), Value::Text(counts), Value::Integer(fresh)] => {
+                                after = *id;
+                                decode_counts(counts, &mut profile.counts)?;
+                                profile.completed += 1;
+                                if crate::flag(*fresh)? { profile.fresh += 1; }
+                                else if own && profile.pending.len()<32 { profile.pending.push(*id); }
+                            },
+                            [Value::Integer(id), Value::Null, Value::Null] => {
+                                after = *id;
+                                if own && profile.pending.len()<32 { profile.pending.push(*id); }
+                            },
+                            _ => return Err(Error::Unavailable),
+                        }
+                        profile.total += 1;
+                    }
+                    if cached.len()<256 { break; }
+                }
+            }
+            Ok(profile)
+        })
     }
 
     pub fn users(&self, session: &str) -> Result<Vec<User>, Error> {

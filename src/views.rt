@@ -1,6 +1,7 @@
 use crate::web::{Reply, Viewer, access, optional};
 use fang::{ApplicationError as Error, Request, Response, Status};
 use forge_access::Repo;
+use crate::i18n::Display;
 
 // Only text nodes and quoted attributes. URL components are encoded separately.
 pub fn h(text: &str) -> String {
@@ -28,102 +29,115 @@ pub fn url(text: &str) -> String {
     out
 }
 
+pub fn profile(name: &str) -> String { format!("/profile?user={}",url(name)) }
+
 pub fn base(repo: &Repo) -> String { format!("/{}/{}", url(&repo.owner), url(&repo.name)) }
 
-fn document(status: Status, title: &str, body: &str) -> Reply {
-    let html = format!(r#"<!doctype html><html lang="ru"><head>
+// Fixed local form targets survive pagination and bind to the catalog generation.
+pub fn mutation_path(path: &str, repo_id: i64) -> String {
+    format!("{}{}repo_id={}", path, if path.contains('?') { "&" } else { "?" }, repo_id)
+}
+
+pub fn document(d: Display, status: Status, title: &str, body: &str) -> Reply {
+    let html = format!(r#"<!doctype html><html lang="{}" data-theme="{}"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{} · RattleForge</title><link rel="stylesheet" href="/style.css"></head><body>{}</body></html>"#, h(title), body);
+<title>{} · RattleForge</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="stylesheet" href="/style.css"></head><body>{}</body></html>"#, if d.en {"en"} else {"ru"}, d.theme, h(title), body);
     Response::html(status, html.into_bytes())
 }
 
 const BRAND: &str = r#"<a class="brand" href="/"><svg viewBox="0 0 24 24" width="23" height="23" aria-hidden="true"><path fill="currentColor" d="M2 2h21l-4.1 5H2zm0 7.4h15.1l-4 5H2zm0 7.4h9L5.1 23H2z"/></svg>RattleForge</a>"#;
 
-fn public(status: Status, title: &str, body: &str) -> Reply {
-    document(status, title, &format!(r#"<main class="auth">{}<h1>{}</h1>{}</main>"#, BRAND, h(title), body))
+fn public(d: Display, status: Status, title: &str, body: &str, back: &str, invite: &str) -> Reply {
+    document(d, status, title, &format!(r#"<main class="auth">{}<h1>{}</h1>{}{}</main>"#, BRAND, h(title), body, crate::i18n::form_return(d,back,invite)))
 }
 
-pub fn problem(e: Error) -> Reply {
+pub fn problem(d: Display,e: Error) -> Reply {
+    let en = d.en;
     let (status, message) = match e {
-        Error::BadRequest => (Status::BadRequest, "Проверьте параметры запроса"),
-        Error::Forbidden => (Status::Forbidden, "Доступ закрыт или ссылка устарела"),
-        Error::NotFound => (Status::NotFound, "Страница не найдена"),
-        Error::Conflict => (Status::Conflict, "Данные изменились или имя уже занято"),
-        Error::UnprocessableContent => (Status::UnprocessableContent, "Проверьте введённые данные"),
-        Error::TooManyRequests => (Status::TooManyRequests, "Попробуйте ещё раз позже"),
-        Error::ServiceUnavailable => (Status::ServiceUnavailable, "Сервис временно недоступен"),
-        Error::Internal => (Status::InternalServerError, "Не удалось выполнить операцию"),
+        Error::BadRequest => (Status::BadRequest, crate::i18n::s(en, "Проверьте параметры запроса", "Check the request parameters")),
+        Error::Forbidden => (Status::Forbidden, crate::i18n::s(en, "Доступ закрыт или ссылка устарела", "Access denied or the link has expired")),
+        Error::NotFound => (Status::NotFound, crate::i18n::s(en, "Страница не найдена", "Page not found")),
+        Error::Conflict => (Status::Conflict, crate::i18n::s(en, "Данные изменились или имя уже занято", "The data changed or the name is already in use")),
+        Error::UnprocessableContent => (Status::UnprocessableContent, crate::i18n::s(en, "Проверьте введённые данные", "Check the information you entered")),
+        Error::TooManyRequests => (Status::TooManyRequests, crate::i18n::s(en, "Попробуйте ещё раз позже", "Please try again later")),
+        Error::ServiceUnavailable => (Status::ServiceUnavailable, crate::i18n::s(en, "Сервис временно недоступен", "Service temporarily unavailable")),
+        Error::Internal => (Status::InternalServerError, crate::i18n::s(en, "Не удалось выполнить операцию", "The operation could not be completed")),
     };
-    public(status, message, r#"<a href="/">К репозиториям</a> · <a href="/login">Войти</a>"#)
+    public(d, status, message, crate::i18n::s(en, r#"<a href="/">К репозиториям</a> · <a href="/login">Войти</a>"#, r#"<a href="/">Back to repositories</a> · <a href="/login">Sign in</a>"#),"login","")
 }
 
-pub fn login(join: &str, failed: bool) -> Reply {
-    public(if failed { Status::Forbidden } else { Status::Ok }, "Вход", &format!(r#"
+pub fn login(d: Display,join: &str, failed: bool) -> Reply {
+    let en = d.en;
+    public(d, if failed { Status::Forbidden } else { Status::Ok }, crate::i18n::s(en, "Вход", "Sign in"), &format!(r#"
 <form class="stack" action="/login" method="post">{}<input type="hidden" name="join" value="{}">
-<label>Имя пользователя<input name="name" autocomplete="username" required autofocus></label>
-<label>Пароль<input type="password" name="password" autocomplete="current-password" required></label>
-<button class="primary">Войти</button></form><p>Регистрация по приглашению администратора.</p>"#,
-        if failed { "<strong>Проверьте имя и пароль</strong>" } else { "" }, h(join)))
+<label>{ui_0}<input name="name" autocomplete="username" required autofocus></label>
+<label>{ui_1}<input type="password" name="password" autocomplete="current-password" required></label>
+<button class="primary">{ui_2}</button></form><p>{ui_3}</p>"#,
+        if failed { crate::i18n::s(en, "<strong>Проверьте имя и пароль</strong>", "<strong>Check your username and password</strong>") } else { "" }, h(join), ui_0=crate::i18n::s(en,"Имя пользователя","Username"), ui_1=crate::i18n::s(en,"Пароль","Password"), ui_2=crate::i18n::s(en,"Войти","Sign in"), ui_3=crate::i18n::s(en,"Регистрация по приглашению администратора.","Registration requires an administrator's invitation.")),if join.is_empty() { "login" } else { "join" }, join)
 }
 
-pub fn registration(invite: &str) -> Reply {
-    public(Status::Ok, "Создание аккаунта", &format!(r#"
+pub fn registration(d: Display,invite: &str) -> Reply {
+    let en = d.en;
+    public(d, Status::Ok, crate::i18n::s(en, "Создание аккаунта", "Create account"), &format!(r#"
 <form class="stack" action="/register" method="post"><input type="hidden" name="invite" value="{}">
-<label>Имя пользователя<input name="name" autocomplete="username" maxlength="39" required></label>
-<small>Строчные латинские буквы и цифры. После первого символа можно использовать дефис и подчёркивание.</small>
-<label>Пароль<input name="password" type="password" autocomplete="new-password" minlength="12" required></label>
-<small>Минимум 12 символов</small><button class="primary">Создать аккаунт</button></form>"#, h(invite)))
+<label>{ui_0}<input name="name" autocomplete="username" maxlength="39" required></label>
+<small>{ui_1}</small>
+<label>{ui_2}<input name="password" type="password" autocomplete="new-password" minlength="12" required></label>
+<small>{ui_3}</small><button class="primary">{ui_4}</button></form>"#, h(invite), ui_0=crate::i18n::s(en,"Имя пользователя","Username"), ui_1=crate::i18n::s(en,"Строчные латинские буквы и цифры. После первого символа можно использовать дефис и подчёркивание.","Use lowercase ASCII letters and digits. Hyphens and underscores are allowed after the first character."), ui_2=crate::i18n::s(en,"Пароль","Password"), ui_3=crate::i18n::s(en,"Минимум 12 символов","At least 12 characters"), ui_4=crate::i18n::s(en,"Создать аккаунт","Create account")),"register",invite)
 }
 
 pub fn join(v: &Viewer, invite: &str) -> Reply {
-    page(v, None, "Приглашение", &format!(r#"<h1>Приглашение в репозиторий</h1>
+    let en = v.en;
+    page(v, None, crate::i18n::s(en, "Приглашение", "Invitation"), &format!(r#"<h1>{ui_0}</h1>
 <form action="/join" method="post"><input type="hidden" name="invite" value="{}">
-<button class="primary">Принять как {}</button></form>"#, h(invite), h(&v.user.name)))
+<button class="primary">{ui_1} {}</button></form>"#, h(invite), h(&v.user.name), ui_0=crate::i18n::s(en,"Приглашение в репозиторий","Repository invitation"), ui_1=crate::i18n::s(en,"Принять как","Accept as")))
 }
 
 pub fn page(v: &Viewer, repo: Option<&Repo>, title: &str, body: &str) -> Reply {
+    let en = v.en;
     let mut nav = String::new();
     let mut crumb = String::new();
     if let Some(r) = repo {
         let root = base(r);
-        crumb = format!(r#"<span class="crumb">/ &nbsp;{} &nbsp;/&nbsp; <a href="{}">{}</a></span>"#, h(&r.owner), root, h(&r.name));
-        for (path, label) in [("", "Код"), ("/commits", "Коммиты"), ("/issues", "Задачи"),
-            ("/board", "Доска"), ("/pulls", "Запросы на слияние"), ("/actions", "Actions"),
-            ("/runners", "Раннеры"), ("/members", "Участники")] {
-            if (path == "/members" || path == "/runners") && r.owner != v.user.name { continue; }
+        crumb = format!(r#"<span class="crumb" role="navigation" aria-label="{}"><span aria-hidden="true">/</span> <a href="{}">{}</a> <span aria-hidden="true">/</span> <a href="{}">{}</a></span>"#, crate::i18n::s(en,"Путь к репозиторию","Repository breadcrumb"), profile(&r.owner), h(&r.owner), root, h(&r.name));
+        for (path, label) in [("", crate::i18n::s(en, "Код", "Code")), ("/commits", crate::i18n::s(en, "Коммиты", "Commits")), ("/issues", crate::i18n::s(en, "Задачи", "Issues")),
+            ("/board", crate::i18n::s(en, "Доска", "Board")), ("/pulls", crate::i18n::s(en, "Запросы на слияние", "Pull requests")), ("/actions", "Actions"),
+            ("/runners", crate::i18n::s(en, "Раннеры", "Runners")), ("/members", crate::i18n::s(en, "Участники", "Members")), ("/settings", crate::i18n::s(en, "Настройки репозитория", "Repository settings"))] {
+            if (path == "/members" || path == "/runners" || path == "/settings") && r.owner != v.user.name { continue; }
             let active = if title == label { " aria-current=\"page\"" } else { "" };
             nav.push_str(&format!(r#"<a href="{}{}"{}>{}</a>"#, root, path, active, label));
         }
     } else {
-        for (path, label) in [("/", "Репозитории"), ("/mine", "Мои репозитории"),
-            ("/activity", "Частота коммитов"),
-            ("/runners", "Мои раннеры"), ("/server-runners", "Раннеры сервера"),
-            ("/tokens", "Доступ к Git"), ("/users", "Пользователи")] {
+        for (path, label) in [("/", crate::i18n::s(en, "Репозитории", "Repositories")), ("/mine", crate::i18n::s(en, "Мои репозитории", "My repositories")),
+            ("/profile", crate::i18n::s(en, "Профиль", "Profile")), ("/password", crate::i18n::s(en, "Изменить пароль", "Change password")),
+            ("/runners", crate::i18n::s(en, "Мои раннеры", "My runners")), ("/server-runners", crate::i18n::s(en, "Раннеры сервера", "Server runners")),
+            ("/tokens", crate::i18n::s(en, "Доступ к Git", "Git access")), ("/users", crate::i18n::s(en, "Пользователи", "Users"))] {
             if (path == "/users" || path == "/server-runners") && !v.user.admin { continue; }
             let active = if title == label { " aria-current=\"page\"" } else { "" };
             nav.push_str(&format!(r#"<a href="{}"{}>{}</a>"#, path, active, label));
         }
     }
-    document(Status::Ok, title, &format!(r#"<header><div class="bar">{}{}
-<div class="account"><a href="/mine">{}</a><form action="/logout" method="post"><button class="link">Выйти</button></form></div>
-</div></header><div class="shell"><nav>{}</nav><main>{}</main></div>"#, BRAND, crumb, h(&v.user.name), nav, body))
+    document(v.display, Status::Ok, title, &format!(r##"<a class="skip" href="#content">{skip}</a><header><div class="bar">{}{}
+<div class="account"><a href="/profile">{}</a><form action="/logout" method="post"><button class="link">{ui_0}</button></form></div>
+</div></header><div class="shell"><nav aria-label="{navigation}">{}</nav><main id="content" tabindex="-1">{}</main></div>"##, BRAND, crumb, h(&v.user.name), nav, body, skip=crate::i18n::s(en,"К содержимому","Skip to content"), navigation=crate::i18n::s(en,"Разделы","Sections"), ui_0=crate::i18n::s(en,"Выйти","Sign out")))
 }
 
 pub fn home(v: &Viewer, mine: bool, req: &Request) -> Reply {
+    let en = v.en;
     let query = req.query_values().map_err(|_| Error::BadRequest)?;
     let search = optional(&query, "q")?.to_ascii_lowercase();
-    let title = if mine { "Мои репозитории" } else { "Репозитории" };
-    let mut body = format!(r#"<div class="between"><h1>{}</h1><a class="btn primary" href="/new">Создать репозиторий</a></div>
-<form class="row"><input type="search" aria-label="Поиск" name="q" placeholder="Поиск по владельцу или названию" value="{}"><button>Найти</button></form>"#, title, h(&search));
+    let title = if mine { crate::i18n::s(en, "Мои репозитории", "My repositories") } else { crate::i18n::s(en, "Репозитории", "Repositories") };
+    let mut body = format!(r#"<div class="between"><h1>{}</h1><a class="btn primary" href="/new">{ui_0}</a></div>
+<form class="row"><input type="search" aria-label="{ui_1}" name="q" placeholder="{ui_2}" value="{}"><button>{ui_3}</button></form>"#, title, h(&search), ui_0=crate::i18n::s(en,"Создать репозиторий","Create repository"), ui_1=crate::i18n::s(en,"Поиск","Search"), ui_2=crate::i18n::s(en,"Поиск по владельцу или названию","Search by owner or repository"), ui_3=crate::i18n::s(en,"Найти","Search"));
     let mut count = 0;
     for repo in v.state.access.repos(v.token).map_err(access)? {
         if mine && repo.owner != v.user.name { continue; }
         if !base(&repo).to_ascii_lowercase().contains(search.as_str()) { continue; }
         count += 1;
-        body.push_str(&format!(r#"<div class="item"><a href="{}"><span>{} / </span><b>{}</b></a><small>{}</small></div>"#,
-            base(&repo), h(&repo.owner), h(&repo.name), if repo.private { "Закрытый" } else { "Внутренний" }));
+        body.push_str(&format!(r#"<div class="item"><span><a href="{}">{}</a> / <a href="{}"><b>{}</b></a></span><small>{}</small></div>"#,
+            profile(&repo.owner), h(&repo.owner), base(&repo), h(&repo.name), if repo.private { crate::i18n::s(en, "Закрытый", "Private") } else { crate::i18n::s(en, "Внутренний", "Internal") }));
     }
-    if count == 0 { body.push_str("<p>Нет подходящих репозиториев.</p>"); }
+    if count == 0 { body.push_str(crate::i18n::s(en, "<p>Нет подходящих репозиториев.</p>", "<p>No matching repositories.</p>")); }
     page(v, None, title, &body)
 }
 
@@ -132,39 +146,46 @@ pub fn secret(label: &str, text: &str) -> String {
 }
 
 pub fn account(v: &Viewer, path: &str, post: bool) -> Reply {
+    let en = v.en;
     let auth = &v.state.access;
     if path == "/users" {
         if !v.user.admin { return Err(Error::Forbidden); }
-        let mut body = String::from(r#"<div class="between"><h1>Пользователи</h1>
-<form method="post" action="/users"><button class="primary">Создать приглашение</button></form></div>"#);
+        let mut body = String::from(crate::i18n::s(en, r#"<div class="between"><h1>Пользователи</h1>
+<form method="post" action="/users"><button class="primary">Создать приглашение</button></form></div>"#, r#"<div class="between"><h1>Users</h1>
+<form method="post" action="/users"><button class="primary">Create invitation</button></form></div>"#));
         if post {
             let code = auth.invite(v.token).map_err(access)?;
-            body.push_str(&secret("Ссылка на одну регистрацию · действует 24 часа",
+            body.push_str(&secret(crate::i18n::s(en, "Ссылка на одну регистрацию · действует 24 часа", "Single-use registration link · valid for 24 hours"),
                 &format!("{}/register?invite={}", v.state.origin, url(&code))));
         }
         for u in auth.users(v.token).map_err(access)? {
-            body.push_str(&format!(r#"<div class="item"><b>{}</b><small>{}</small></div>"#,
-                h(&u.name), if u.admin { "Администратор" } else { "Пользователь" }));
+            body.push_str(&format!(r#"<div class="item"><a href="{}"><b>{}</b></a><small>{}</small></div>"#,
+                profile(&u.name), h(&u.name), if u.admin { crate::i18n::s(en, "Администратор", "Administrator") } else { crate::i18n::s(en, "Пользователь", "User") }));
         }
-        return page(v, None, "Пользователи", &body);
+        return page(v, None, crate::i18n::s(en, "Пользователи", "Users"), &body);
     }
-    let mut body = String::from(r#"<h1>Доступ к Git</h1><h2>HTTPS</h2>
+    let mut body = String::from(crate::i18n::s(en, r#"<h1>Доступ к Git</h1><h2>HTTPS</h2>
 <p>Введите свой логин и используйте токен вместо пароля. Выпуск нового токена сразу отзывает старый.</p>
 <div class="row"><form method="post" action="/tokens"><button class="primary">Выпустить токен</button></form>
-<form method="post" action="/revoke"><button>Отозвать токен</button></form></div>"#);
+<form method="post" action="/revoke"><button>Отозвать токен</button></form></div>"#, r#"<h1>Git access</h1><h2>HTTPS</h2>
+<p>Use your username and a token instead of a password. Issuing a new token immediately revokes the old one.</p>
+<div class="row"><form method="post" action="/tokens"><button class="primary">Issue token</button></form>
+<form method="post" action="/revoke"><button>Revoke token</button></form></div>"#));
     if path == "/revoke" {
         auth.revoke_git_token(v.token).map_err(access)?;
-        body.push_str("<p>Токен отозван.</p>");
+        body.push_str(crate::i18n::s(en, "<p>Токен отозван.</p>", "<p>Token revoked.</p>"));
     } else if post {
         let token = auth.issue_git_token(v.token).map_err(access)?;
-        body.push_str(&secret("Скопируйте токен сейчас. Он показывается один раз.", &token));
+        body.push_str(&secret(crate::i18n::s(en, "Скопируйте токен сейчас. Он показывается один раз.", "Copy the token now. It is only shown once."), &token));
     }
-    body.push_str(r#"<h2>SSH</h2><form action="/ssh" method="post" class="stack">
+    body.push_str(crate::i18n::s(en, r#"<h2>SSH</h2><form action="/ssh" method="post" class="stack">
 <label>Открытый ключ Ed25519<input name="key" placeholder="ssh-ed25519 AAAA…" required autocomplete="off"></label>
-<button>Добавить ключ</button></form>"#);
+<button>Добавить ключ</button></form>"#, r#"<h2>SSH</h2><form action="/ssh" method="post" class="stack">
+<label>Ed25519 public key<input name="key" placeholder="ssh-ed25519 AAAA…" required autocomplete="off"></label>
+<button>Add key</button></form>"#));
     for key in auth.ssh_keys(v.token).map_err(access)? {
         body.push_str(&format!(r#"<form class="item" method="post" action="/ssh"><code>{}</code>
-<button name="remove" value="{}">Удалить</button></form>"#, h(&key.public_key), key.id));
+<button name="remove" value="{}">{ui_0}</button></form>"#, h(&key.public_key), key.id, ui_0=crate::i18n::s(en,"Удалить","Delete")));
     }
-    page(v, None, "Доступ к Git", &body)
+    page(v, None, crate::i18n::s(en, "Доступ к Git", "Git access"), &body)
 }

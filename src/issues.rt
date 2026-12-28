@@ -1,20 +1,28 @@
-use crate::views::{self, base, h};
+use crate::i18n::s;
+use crate::views::{self, base, h, url};
 use crate::web::{Reply, Viewer, go, param};
-use fang::{ApplicationError as Error, MultipartError, MultipartLimits, Request, Response, Status};
+use fang::{ApplicationError as Error, MultipartError, MultipartLimits, Request, Status};
 use forge_access::Repo;
-use forge_work::{self as work, Comment, Issue};
+use forge_work::{self as work, Board, Comment, Issue};
 
 const STAGES: [&str; 3] = ["todo", "doing", "done"];
+const ORDERS: [&str; 6] = ["012","021","102","120","201","210"];
 
-fn label(stage: &str) -> &'static str {
+fn default_label(en: bool, stage: &str) -> &'static str {
     match stage {
-        "todo" => "К работе",
-        "doing" => "В работе",
-        "done" => "Готово",
-        _ => "Неизвестный статус",
+        "todo" => s(en,"К работе","To do"),
+        "doing" => s(en,"В работе","In progress"),
+        "done" => s(en,"Готово","Done"),
+        _ => s(en,"Неизвестный статус","Unknown status"),
     }
 }
 
+fn label<'a>(en: bool, cfg: &'a Board, stage: &str) -> &'a str {
+    for (i,key) in STAGES.iter().enumerate() {
+        if stage == *key && !cfg.names[i].is_empty() { return &cfg.names[i]; }
+    }
+    default_label(en,stage)
+}
 fn failure(e: work::Error) -> Error {
     match e {
         work::Error::Invalid => Error::UnprocessableContent,
@@ -37,47 +45,6 @@ fn positive(value: &str) -> Result<i64, Error> {
     Ok(n)
 }
 
-enum Action {
-    Create(String, String),
-    Comment(String),
-    Move(i64, String),
-}
-
-// Multipart preserves line breaks in descriptions and comments. The smaller
-// move form uses ordinary URL encoding. Reject duplicate or mixed actions.
-fn action(req: &Request, create: bool) -> Result<Action, Error> {
-    let limits = MultipartLimits { fields: 2, files: 0, field_bytes: 32768, file_bytes: 0, total_bytes: 65536 };
-    let pairs = match req.multipart(&limits) {
-        Ok(parts) => {
-            let mut fields = Vec::new();
-            for part in parts { fields.push((part.name, part.data)); }
-            fields
-        }
-        Err(MultipartError::MediaType) => req.form_pairs().map_err(|_| Error::BadRequest)?,
-        Err(_) => return Err(Error::BadRequest),
-    };
-    let mut title = None;
-    let mut body = None;
-    let mut stage = None;
-    let mut version = None;
-    for (name, bytes) in pairs {
-        let value = String::from_utf8(bytes).map_err(|_| Error::BadRequest)?;
-        match name.as_slice() {
-            b"title" if title.is_none() => title = Some(value),
-            b"body" if body.is_none() => body = Some(value),
-            b"stage" if stage.is_none() => stage = Some(value),
-            b"version" if version.is_none() => version = Some(positive(&value)?),
-            _ => return Err(Error::BadRequest),
-        }
-    }
-    match (create, title, body, stage, version) {
-        (true, Some(name), description, None, None) => Ok(Action::Create(name, description.unwrap_or(String::new()))),
-        (false, None, Some(text), None, None) => Ok(Action::Comment(text)),
-        (false, None, None, Some(column), Some(expected)) => Ok(Action::Move(expected, column)),
-        _ => Err(Error::BadRequest),
-    }
-}
-
 fn collection(root: &str, board: bool, before: i64) -> String {
     let mut path = format!("{}/{}", root, if board { "board" } else { "issues" });
     if before > 0 { path.push_str(&format!("?before={}", before)); }
@@ -92,182 +59,360 @@ fn detail(root: &str, number: i64, board: bool, before: i64, after: i64) -> Stri
     path
 }
 
-fn editor(path: &str, title: Option<&str>, body: &str) -> String {
-    let mut form = format!(r#"<form class="stack" method="post" action="{}" enctype="multipart/form-data">"#, h(path));
-    let (label, button) = if let Some(name) = title {
-        form.push_str(&format!(r#"<label>Заголовок<input name="title" value="{}" maxlength="{}" required></label>"#,
-            h(name), work::TITLE_BYTES));
-        ("Описание", "Создать задачу")
-    } else {
-        ("Комментарий", "Отправить комментарий")
+enum Action {
+    Write(Option<String>, String, Option<i64>, bool), // title, body, existing version, preview
+    Move(i64, String),
+    Delete(i64, i64), // version, number typed by owner
+}
+
+// Accept exactly one action; never let a preview button select a write action.
+fn action(req: &Request, create: bool) -> Result<Action, Error> {
+    let limits = MultipartLimits { fields: 4, files: 0, field_bytes: 32768, file_bytes: 0, total_bytes: 65536 };
+    let pairs = match req.multipart(&limits) {
+        Ok(parts) => {
+            let mut fields = Vec::new();
+            for part in parts { fields.push((part.name, part.data)); }
+            fields
+        }
+        Err(MultipartError::MediaType) => req.form_pairs().map_err(|_| Error::BadRequest)?,
+        Err(_) => return Err(Error::BadRequest),
     };
-    form.push_str(&format!(r#"<label>{}<textarea name="body" rows="5" maxlength="{}"{}>{}</textarea></label>
-<button class="primary">{}</button></form>"#, label, work::BODY_BYTES,
-        if title.is_none() { " required" } else { "" }, h(body), button));
+    let (mut title, mut body, mut stage, mut version) = (None,None,None,None);
+    let (mut edit, mut delete, mut confirm) = (None,None,None);
+    let mut preview = false;
+    for (name, bytes) in pairs {
+        let v = String::from_utf8(bytes).map_err(|_| Error::BadRequest)?;
+        match name.as_slice() {
+            b"title" if title.is_none() => title = Some(v),
+            b"body" if body.is_none() => body = Some(v),
+            b"stage" if stage.is_none() => stage = Some(v),
+            b"version" if version.is_none() => version = Some(positive(&v)?),
+            b"edit_version" if edit.is_none() => edit = Some(positive(&v)?),
+            b"delete_version" if delete.is_none() => delete = Some(positive(&v)?),
+            b"confirm_number" if confirm.is_none() => confirm = Some(positive(&v)?),
+            b"preview" if v == "1" && !preview => preview = true,
+            _ => return Err(Error::BadRequest),
+        }
+    }
+    match (create,title,body,stage,version,edit,delete,confirm,preview) {
+        (true,Some(t),b,None,None,None,None,None,p) => Ok(Action::Write(Some(t),b.unwrap_or_default(),None,p)),
+        (false,None,Some(b),None,None,None,None,None,p) => Ok(Action::Write(None,b,None,p)),
+        (false,Some(t),Some(b),None,None,Some(e),None,None,p) => Ok(Action::Write(Some(t),b,Some(e),p)),
+        (false,None,None,Some(c),Some(v),None,None,None,false) => Ok(Action::Move(v,c)),
+        (false,None,None,None,None,None,Some(d),Some(n),false) => Ok(Action::Delete(d,n)),
+        _ => Err(Error::BadRequest),
+    }
+}
+
+// File references always point into this repository's file view (default branch).
+// Never interpolate the reference as an arbitrary URL or as markup.
+fn valid_file(path: &str) -> bool {
+    !path.is_empty() && path.len() <= 1024 && !path.chars().any(|c| c.is_control()) &&
+        !path.contains('\\') && !path.contains(':') && !path.contains('[') && !path.contains(']') &&
+        path.split('/').all(|c| !c.is_empty() && c!="." && c!="..")
+}
+
+fn rich(root: &str, body: &str, refs_only: bool) -> String {
+    let mut out = String::new();
+    let mut rest = body;
+    let mut links = 0;
+    while let Some((before,tail)) = rest.split_once("[[") {
+        if !refs_only { out.push_str(&h(before)); }
+        let Some((path,after)) = tail.split_once("]]") else {
+            if !refs_only { out.push_str("[["); out.push_str(&h(tail)); }
+            return out;
+        };
+        if valid_file(path) && links < (if refs_only { 3 } else { 64 }) {
+            out.push_str(&format!(r#"<a class="issue-file" href="{}/file?path={}">{}</a>"#, root,url(path),h(path)));
+            links += 1;
+            if refs_only { out.push(' '); if links == 3 { return out; } }
+        } else if !refs_only {
+            out.push_str("[["); out.push_str(&h(path)); out.push_str("]]");
+        }
+        rest=after;
+    }
+    if !refs_only { out.push_str(&h(rest)); }
+    out
+}
+
+// Mutation forms bind the immutable project generation. The readable
+// route and redirects remain stable even after a project is renamed/recreated.
+fn mutation_path(path: &str, repo_id: i64) -> String {
+    format!("{}{}repo_id={}",path,if path.contains('?') { "&" } else { "?" },repo_id)
+}
+
+fn editor(en: bool, path: &str, repo_id: i64, title: Option<&str>, body: &str, expected: Option<i64>) -> String {
+    let mut form = format!(r#"<form class="stack issue-editor" method="post" action="{}" enctype="multipart/form-data">"#, h(&mutation_path(path,repo_id)));
+    if let Some(v) = expected {
+        form.push_str(&format!(r#"<input type="hidden" name="edit_version" value="{}">"#,v));
+    }
+    if let Some(t) = title {
+        form.push_str(&format!(r#"<label>{}<input name="title" value="{}" maxlength="{}" required></label>"#,
+            s(en,"Заголовок","Title"),h(t),work::TITLE_BYTES));
+    }
+    let field = if title.is_none() { s(en,"Комментарий","Comment") } else { s(en,"Описание","Description") };
+    let submit = if expected.is_some() { s(en,"Сохранить изменения","Save changes") }
+        else if title.is_some() { s(en,"Создать задачу","Create issue") }
+        else { s(en,"Отправить комментарий","Post comment") };
+    form.push_str(&format!(r#"<label>{}<textarea name="body" rows="7" maxlength="{}"{}>
+{}</textarea></label>
+<small>{} <code>[[src/main.rt]]</code></small><div class="row"><button class="primary" type="submit">{}</button>
+<button type="submit" name="preview" value="1" formnovalidate>{}</button></div></form>"#,
+        field,work::BODY_BYTES,if title.is_none() { " required" } else { "" },h(body),
+        s(en,"Ссылка на файл в основной ветке:","Link a file on the default branch:"),submit,s(en,"Предпросмотр","Preview")));
     form
 }
 
-fn moves(path: &str, issue: &Issue) -> String {
+fn moves(en: bool, cfg: &Board, path: &str, repo_id: i64, issue: &Issue) -> String {
     let mut form = format!(r#"<form class="row" method="post" action="{}">
-<input type="hidden" name="version" value="{}">"#, h(path), issue.version);
-    for stage in STAGES {
+<input type="hidden" name="version" value="{}">"#, h(&mutation_path(path,repo_id)), issue.version);
+    for b in cfg.order.bytes() {
+        let stage = STAGES[(b-b'0') as usize];
         if stage == issue.stage.as_str() { continue; }
-        form.push_str(&format!(r#"<button name="stage" value="{}">В «{}»</button>"#, stage, label(stage)));
+        form.push_str(&format!(r#"<button name="stage" value="{}">{} {}</button>"#,stage,
+            s(en,"В колонку","Move to"),h(label(en,cfg,stage))));
     }
     form.push_str("</form>");
     form
 }
 
-fn index(v: &Viewer, repo: &Repo, items: &[Issue], board: bool, before: i64) -> Reply {
+fn board_settings(en: bool, cfg: &Board, root: &str, repo_id: i64) -> String {
+    let mut html = format!(r#"<details class="board-settings"><summary>{}</summary>
+<form method="post" class="stack" action="{}"><input type="hidden" name="revision" value="{}">
+<p>{}</p>"#,s(en,"Настроить доску","Customize board"),h(&mutation_path(&format!("{}/board",root),repo_id)),cfg.revision,
+        s(en,"Оставьте название пустым для автоматического перевода. Только последняя по статусу колонка «Готово» закрывает задачи, независимо от её позиции.","Leave names blank to use your language. Only the Done stage closes issues, regardless of its position."));
+    for (i,key) in STAGES.iter().enumerate() {
+        html.push_str(&format!(r#"<label>{}<input name="{}" maxlength="64" value="{}" placeholder="{}"></label>"#,
+            default_label(en,key),key,h(&cfg.names[i]),default_label(en,key)));
+    }
+    html.push_str(&format!(r#"<label>{}<select name="ordering">"#,s(en,"Порядок колонок","Column order")));
+    for order in ORDERS {
+        let names: Vec<String> = order.bytes().map(|b| h(label(en,cfg,STAGES[(b-b'0') as usize]))).collect();
+        html.push_str(&format!(r#"<option value="{}"{}>{}</option>"#,order,
+            if cfg.order==order { " selected" } else { "" },names.join(" → ")));
+    }
+    html.push_str(&format!("</select></label><button class=\"primary\">{}</button></form></details>",
+        s(en,"Сохранить доску","Save board")));
+    html
+}
+
+fn index(v: &Viewer, repo: &Repo, items: &[Issue], cfg: &Board, board: bool, before: i64) -> Reply {
+    let en = v.en;
     let root = base(repo);
-    let title = if board { "Доска" } else { "Задачи" };
-    let alt = if board { "Список задач" } else { "Доска" };
-    let mut html = format!(r#"<div class="between"><h1>{}</h1><a href="{}">{}</a></div>"#,
-        title, collection(&root, !board, before), alt);
+    let title = if board { s(en,"Доска","Board") } else { s(en,"Задачи","Issues") };
+    let alt = if board { s(en,"Список задач","Issue list") } else { s(en,"Доска","Board") };
+    let mut html = format!(r#"<div class="between"><h1>{}</h1><a class="btn" href="{}">{}</a></div>"#,
+        title, collection(&root,!board,before),alt);
     if repo.write {
-        let path = if board { format!("{}/issues?board=1", root) } else { format!("{}/issues", root) };
-        html.push_str(&format!(r#"<details><summary class="btn primary">Новая задача</summary>
-<p>Заголовок до {} байт. Описание до {} байт.</p>{}</details>"#,
-            work::TITLE_BYTES, work::BODY_BYTES, editor(&path, Some(""), "")));
+        let path = if board { format!("{}/issues?board=1",root) } else { format!("{}/issues",root) };
+        html.push_str(&format!(r#"<details><summary class="btn primary">{}</summary>{}</details>"#,
+            s(en,"Новая задача","New issue"),editor(en,&path,repo.id,Some(""),"",None)));
     }
+    if board && repo.owner == v.user.name { html.push_str(&board_settings(en,cfg,&root,repo.id)); }
     if before > 0 {
-        html.push_str(&format!(r#"<p><a href="{}">К новым задачам</a></p>"#, collection(&root, board, 0)));
+        html.push_str(&format!(r#"<p><a href="{}">{}</a></p>"#,collection(&root,board,0),s(en,"К новым задачам","Newest issues")));
     }
-    if items.is_empty() {
-        html.push_str(if before == 0 { "<p>В проекте пока нет задач.</p>" } else { "<p>Более ранних задач нет.</p>" });
-    } else if board {
+    if board {
         html.push_str(r#"<div class="board">"#);
-        for stage in STAGES {
-            let mut cards = String::new();
-            let mut count = 0;
+        for b in cfg.order.bytes() {
+            let stage=STAGES[(b-b'0') as usize];
+            let mut cards=String::new();
+            let mut count=0;
             for item in items {
-                if item.stage.as_str() != stage { continue; }
-                let path = detail(&root, item.number, true, before, 0);
-                cards.push_str(&format!(r#"<div class="card"><small>#{} · {}</small>
-<div><a href="{}"><b>{}</b></a></div>"#, item.number, h(&item.author), h(&path), h(&item.title)));
-                if repo.write { cards.push_str(&moves(&path, item)); }
+                if item.stage.as_str()!=stage { continue; }
+                let path=detail(&root,item.number,true,before,0);
+                cards.push_str(&format!(r#"<div class="card board-card"><small>#{} · {}</small>
+<div><a href="{}"><b>{}</b></a></div>{}"#,item.number,h(&item.author),h(&path),h(&item.title),rich(&root,&item.body,true)));
+                if repo.write { cards.push_str(&moves(en,cfg,&path,repo.id,item)); }
                 cards.push_str("</div>");
-                count += 1;
+                count+=1;
             }
-            html.push_str(&format!("<section><h2>{} <small>· {}</small></h2>{}</section>",
-                label(stage), count, cards));
+            if count==0 { cards.push_str(&format!(r#"<p class="board-empty">{}</p>"#,s(en,"Нет задач на этой странице","No issues on this page"))); }
+            html.push_str(&format!(r#"<section class="board-column" data-stage="{}"><h2>{} <small class="board-count">{}</small></h2>{}</section>"#,
+                stage,h(label(en,cfg,stage)),count,cards));
         }
         html.push_str("</div>");
+    } else if items.is_empty() {
+        html.push_str(&format!("<p>{}</p>",if before==0 { s(en,"В проекте пока нет задач.","No issues yet.") }
+            else { s(en,"Более ранних задач нет.","No older issues.") }));
     } else {
         for item in items {
-            let path = detail(&root, item.number, false, before, 0);
             html.push_str(&format!(r#"<a class="item" href="{}"><span>#{}</span><b>{}</b>
-<small>{}</small><small>{}</small></a>"#, h(&path), item.number, h(&item.title), h(&item.author), label(&item.stage)));
+<small>{}</small><small>{}</small></a>"#,h(&detail(&root,item.number,false,before,0)),item.number,h(&item.title),h(&item.author),h(label(en,cfg,&item.stage))));
         }
     }
-    if let Some(last) = items.last() {
-        if items.len() == work::PAGE_SIZE && last.number > 1 {
-            html.push_str(&format!(r#"<p><a class="btn" href="{}">Более ранние задачи</a></p>"#,
-                collection(&root, board, last.number)));
+    if let Some(last)=items.last() {
+        if items.len()==work::PAGE_SIZE && last.number>1 {
+            html.push_str(&format!(r#"<p><a class="btn" href="{}">{}</a></p>"#,collection(&root,board,last.number),s(en,"Более ранние задачи","Older issues")));
         }
     }
-    views::page(v, Some(repo), title, &html)
+    views::page(v,Some(repo),title,&html)
 }
 
-fn issue_page(v: &Viewer, repo: &Repo, issue: &Issue, thread: &[Comment],
+fn issue_page(v: &Viewer, repo: &Repo, issue: &Issue, cfg: &Board, thread: &[Comment],
     board: bool, before: i64, after: i64, more: bool) -> Reply {
+    let en = v.en;
     let root = base(repo);
-    let path = detail(&root, issue.number, board, before, after);
+    let path = detail(&root,issue.number,board,before,after);
     let mut html = format!(r#"<p><a href="{}">← {}</a></p><h1>#{} · {}</h1>
-<p>Автор · {} &nbsp; {} </p>"#, collection(&root, board, before),
-        if board { "К доске" } else { "К задачам" }, issue.number, h(&issue.title), h(&issue.author), label(&issue.stage));
-    if repo.write { html.push_str(&moves(&path, issue)); }
-    if !issue.body.is_empty() { html.push_str(&format!("<pre>{}</pre>", h(&issue.body))); }
-    html.push_str("<h2>Обсуждение</h2>");
-    if after > 0 {
-        html.push_str(&format!(r#"<p><a href="{}">В начало обсуждения</a></p>"#,
-            h(&detail(&root, issue.number, board, before, 0))));
+<p>{} · {} &nbsp; {}</p>"#,collection(&root,board,before),
+        if board { s(en,"К доске","Back to board") } else { s(en,"К задачам","Back to issues") },
+        issue.number,h(&issue.title),s(en,"Автор","Author"),h(&issue.author),h(label(en,cfg,&issue.stage)));
+    if !issue.body.is_empty() { html.push_str(&format!(r#"<div class="issue-text">{}</div>"#,rich(&root,&issue.body,false))); }
+    if repo.write {
+        html.push_str(&moves(en,cfg,&path,repo.id,issue));
+        html.push_str(&format!(r#"<details><summary class="btn">{}</summary>{}</details>"#,
+            s(en,"Редактировать задачу","Edit issue"),editor(en,&path,repo.id,Some(&issue.title),&issue.body,Some(issue.version))));
+    }
+    html.push_str(&format!("<h2>{}</h2>",s(en,"Обсуждение","Discussion")));
+    if after>0 {
+        html.push_str(&format!(r#"<p><a href="{}">{}</a></p>"#,h(&detail(&root,issue.number,board,before,0)),
+            s(en,"В начало обсуждения","First comments")));
     } else if thread.is_empty() {
-        html.push_str("<p>Комментариев пока нет.</p>");
+        html.push_str(&format!("<p>{}</p>",s(en,"Комментариев пока нет.","No comments yet.")));
     }
     for comment in thread {
-        html.push_str(&format!(r#"<article id="comment-{}"><b>{}</b><pre>{}</pre></article>"#,
-            comment.id, h(&comment.author), h(&comment.body)));
+        html.push_str(&format!(r#"<article id="comment-{}"><b>{}</b><div class="issue-text">{}</div></article>"#,
+            comment.id,h(&comment.author),rich(&root,&comment.body,false)));
     }
     if more {
-        if let Some(last) = thread.last() {
-            html.push_str(&format!(r#"<p><a class="btn" href="{}">Следующие комментарии</a></p>"#,
-                h(&detail(&root, issue.number, board, before, last.id))));
+        if let Some(last)=thread.last() {
+            html.push_str(&format!(r#"<p><a class="btn" href="{}">{}</a></p>"#,h(&detail(&root,issue.number,board,before,last.id)),
+                s(en,"Следующие комментарии","More comments")));
         }
     }
-    if repo.write { html.push_str(&editor(&path, None, "")); }
-    views::page(v, Some(repo), "Задачи", &html)
+    if repo.write { html.push_str(&editor(en,&path,repo.id,None,"",None)); }
+    if repo.owner==v.user.name && repo.write {
+        html.push_str(&format!(r#"<details class="danger-zone"><summary>{}</summary>
+<form method="post" class="stack" action="{}"><p>{}</p>
+<input type="hidden" name="delete_version" value="{}"><label>{} {}
+<input name="confirm_number" inputmode="numeric" pattern="{}" autocomplete="off" required></label>
+<button class="danger" type="submit">{}</button></form></details>"#,
+            s(en,"Удалить задачу","Delete issue"),h(&mutation_path(&path,repo.id)),
+            s(en,"Задача и все её комментарии будут удалены без возможности восстановления.",
+                "This permanently deletes the issue and all its comments."),
+            issue.version,s(en,"Для подтверждения введите номер","To confirm, enter the number"),
+            issue.number,issue.number,s(en,"Удалить навсегда","Delete permanently")));
+    }
+    views::page(v,Some(repo),s(en,"Задачи","Issues"),&html)
 }
 
-fn feedback(status: Status, message: &str, path: &str, form: &str) -> Reply {
-    let html = format!(r#"<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Задачи · RattleForge</title><link rel="stylesheet" href="/style.css"></head>
-<body><main class="auth"><h1>{}</h1>{}<p><a href="{}">Вернуться</a></p></main></body></html>"#,
-        h(message), form, h(path));
-    Response::html(status, html.into_bytes())
+fn feedback(v: &Viewer, status: Status, message: &str, path: &str, content: &str) -> Reply {
+    let html = format!(r#"<main class="auth"><h1>{}</h1>{}<p><a href="{}">{}</a></p></main>"#,
+        h(message),content,h(path),s(v.en,"Вернуться","Back"));
+    views::document(v.display,status,message,&html)
 }
 
-fn retry(e: work::Error, path: &str, title: Option<&str>, body: &str) -> Reply {
-    let (status, message) = match e {
-        work::Error::Invalid => (Status::UnprocessableContent,
-            "Проверьте текст. Заголовок до 240 байт, описание и комментарий до 8192 байт."),
-        work::Error::Database => (Status::ServiceUnavailable, "Не удалось сохранить текст. Попробуйте ещё раз."),
+fn retry(v: &Viewer, e: work::Error, path: &str, repo_id: i64, title: Option<&str>, body: &str, expected: Option<i64>) -> Reply {
+    let en=v.en;
+    let (status,message)=match e {
+        work::Error::Invalid => (Status::UnprocessableContent,s(en,"Проверьте текст: заголовок до 240 байт, описание и комментарий до 8192 байт.",
+            "Check the text: titles allow up to 240 bytes, descriptions and comments up to 8192 bytes.")),
+        work::Error::Database => (Status::ServiceUnavailable,s(en,"Не удалось сохранить текст. Попробуйте ещё раз.","Could not save your text. Try again.")),
+        work::Error::Conflict => {
+            // Do not silently resubmit a stale draft with the new version.
+            let draft=format!(r#"<p>{}</p><label>{}<input readonly value="{}"></label><label>{}<textarea readonly>
+{}</textarea></label>"#,
+                s(en,"Задача изменилась. Скопируйте нужный текст и откройте текущую версию.",
+                    "The issue changed. Copy what you need, then open the current version."),
+                s(en,"Ваш заголовок","Your title"),h(title.unwrap_or("")),s(en,"Ваш текст","Your text"),h(body));
+            return feedback(v,Status::Conflict,s(en,"Изменения не сохранены","Changes not saved"),path,&draft);
+        }
         _ => return Err(failure(e)),
     };
-    feedback(status, message, path, &editor(path, title, body))
+    feedback(v,status,message,path,&editor(en,path,repo_id,title,body,expected))
 }
 
-pub fn page(v: &Viewer, repo: &Repo, req: &Request, path: &str, post: bool) -> Reply {
-    if post && !repo.write { return Err(Error::Forbidden); }
-    let viewer = v.user.id;
-    let root = base(repo);
-    let before = cursor(req, b"before")?;
-    let board = path.ends_with("/board") || cursor(req, b"board")? == 1;
-    let mut db = work::open(&v.state.db).map_err(failure)?;
+fn show_preview(v: &Viewer,root: &str, path: &str, repo_id: i64,title: Option<&str>,body: &str,expected: Option<i64>) -> Reply {
+    if title.unwrap_or("").len()>work::TITLE_BYTES || body.len()>work::BODY_BYTES {
+        return retry(v,work::Error::Invalid,path,repo_id,title,body,expected);
+    }
+    let html=format!(r#"<section class="notice"><h2>{}</h2><div class="issue-text">{}</div></section>{}"#,
+        h(title.unwrap_or("")),rich(root,body,false),editor(v.en,path,repo_id,title,body,expected));
+    feedback(v,Status::Ok,s(v.en,"Предпросмотр · не сохранено","Preview · not saved"),path,&html)
+}
+
+fn save_board(v: &Viewer,repo: &Repo,req: &Request,db: &mut fang_sqlite::Connection,root: &str) -> Reply {
+    if repo.owner!=v.user.name { return Err(Error::Forbidden); }
+    let form=req.form_values().map_err(|_| Error::BadRequest)?;
+    let get=|key| crate::web::value(&form,key);
+    let raw=get("revision")?;
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) { return Err(Error::BadRequest); }
+    let revision=raw.parse::<i64>().map_err(|_| Error::BadRequest)?;
+    let a=get("todo")?;
+    let b=get("doing")?;
+    let c=get("done")?;
+    let order=get("ordering")?;
+    work::configure_board(db,v.user.id,repo.id,revision,[&a,&b,&c],&order).map_err(failure)?;
+    go(&collection(root,true,0))
+}
+
+pub fn page(v: &Viewer,repo: &Repo,req: &Request,path: &str,post: bool) -> Reply {
+    if post {
+        if !repo.write { return Err(Error::Forbidden); }
+        if cursor(req,b"repo_id")? != repo.id { return Err(Error::Conflict); }
+    }
+    let viewer=v.user.id;
+    let root=base(repo);
+    let before=cursor(req,b"before")?;
+    let board=path.ends_with("/board") || cursor(req,b"board")?==1;
+    let mut db=work::open(&v.state.db).map_err(failure)?;
+    if path.ends_with("/board") && post { return save_board(v,repo,req,&mut db,&root); }
+    let cfg=work::board(&mut db,viewer,repo.id).map_err(failure)?;
     if path.ends_with("/issues") || path.ends_with("/board") {
         if post {
-            let Action::Create(title, body) = action(req, true)? else { return Err(Error::BadRequest); };
-            return match work::create(&mut db, viewer, repo.id, &title, &body) {
-                Ok(number) => go(&detail(&root, number, board, 0, 0)),
-                Err(e) => retry(e, &collection(&root, false, 0), Some(&title), &body),
+            let Action::Write(Some(title),body,None,preview)=action(req,true)? else {return Err(Error::BadRequest);};
+            let path=if board { format!("{}/issues?board=1",root) } else { format!("{}/issues",root) };
+            if preview { return show_preview(v,&root,&path,repo.id,Some(&title),&body,None); }
+            return match work::create(&mut db,viewer,repo.id,&title,&body) {
+                Ok(number)=>go(&detail(&root,number,board,0,0)),
+                Err(e)=>retry(v,e,&path,repo.id,Some(&title),&body,None),
             };
         }
-        let items = work::list(&mut db, viewer, repo.id, before).map_err(failure)?;
-        return index(v, repo, &items, board, before);
+        let items=work::list(&mut db,viewer,repo.id,before).map_err(failure)?;
+        return index(v,repo,&items,&cfg,board,before);
     }
 
-    let number = positive(param(req, b"number")?)?;
-    let after = cursor(req, b"after")?;
+    let number=positive(param(req,b"number")?)?;
+    let after=cursor(req,b"after")?;
     if post {
-        let item = detail(&root, number, board, before, after);
-        return match action(req, false)? {
-            Action::Comment(body) => match work::comment(&mut db, viewer, repo.id, number, &body) {
-                Ok(()) => go(&item),
-                Err(e) => retry(e, &item, None, &body),
-            },
-            Action::Move(version, stage) => {
-                match work::move_issue(&mut db, viewer, repo.id, number, version, &stage) {
-                    Ok(()) if board => go(&collection(&root, true, before)),
-                    Ok(()) => go(&item),
-                    Err(work::Error::Conflict) => {
-                        let current = work::get(&mut db, viewer, repo.id, number).map_err(failure)?;
-                        let message = format!("Задача #{} уже изменена. Сейчас она в колонке «{}».",
-                            number, label(&current.stage));
-                        feedback(Status::Conflict, &message, &item, &moves(&item, &current))
-                    }
-                    Err(e) => Err(failure(e)),
-                }
+        let item=detail(&root,number,board,before,after);
+        return match action(req,false)? {
+            Action::Write(title,body,expected,true) => {
+                work::get(&mut db,viewer,repo.id,number).map_err(failure)?;
+                show_preview(v,&root,&item,repo.id,title.as_deref(),&body,expected)
             }
-            Action::Create(_, _) => Err(Error::BadRequest),
+            Action::Write(None,body,None,false) => match work::comment(&mut db,viewer,repo.id,number,&body) {
+                Ok(())=>go(&item),Err(e)=>retry(v,e,&item,repo.id,None,&body,None),
+            },
+            Action::Write(Some(title),body,Some(expected),false) => match work::edit_issue(&mut db,viewer,repo.id,number,expected,&title,&body) {
+                Ok(())=>go(&item),Err(e)=>retry(v,e,&item,repo.id,Some(&title),&body,Some(expected)),
+            },
+            Action::Move(version,stage)=> match work::move_issue(&mut db,viewer,repo.id,number,version,&stage) {
+                Ok(()) if board=>go(&collection(&root,true,before)),
+                Ok(())=>go(&item),
+                Err(work::Error::Conflict)=>{
+                    let current=work::get(&mut db,viewer,repo.id,number).map_err(failure)?;
+                    let message=format!("{} #{} · {}: {}",s(v.en,"Задача изменена","Issue changed"),number,
+                        s(v.en,"Текущая колонка","Current column"),label(v.en,&cfg,&current.stage));
+                    feedback(v,Status::Conflict,&message,&item,&moves(v.en,&cfg,&item,repo.id,&current))
+                }
+                Err(e)=>Err(failure(e)),
+            },
+            Action::Delete(expected,typed)=>{
+                if repo.owner!=v.user.name {return Err(Error::Forbidden);}
+                if typed!=number {return Err(Error::UnprocessableContent);}
+                work::delete_issue(&mut db,viewer,repo.id,number,expected).map_err(failure)?;
+                go(&collection(&root,board,before))
+            }
+            _=>Err(Error::BadRequest),
         };
     }
-    let issue = work::get(&mut db, viewer, repo.id, number).map_err(failure)?;
-    let thread = work::comments(&mut db, viewer, repo.id, number, after).map_err(failure)?;
-    let more = match thread.last() {
-        Some(last) if thread.len() == work::PAGE_SIZE =>
-            !work::comments(&mut db, viewer, repo.id, number, last.id).map_err(failure)?.is_empty(),
-        _ => false,
+    let issue=work::get(&mut db,viewer,repo.id,number).map_err(failure)?;
+    let thread=work::comments(&mut db,viewer,repo.id,number,after).map_err(failure)?;
+    let more=match thread.last() {
+        Some(last) if thread.len()==work::PAGE_SIZE=>!work::comments(&mut db,viewer,repo.id,number,last.id).map_err(failure)?.is_empty(),
+        _=>false,
     };
-    issue_page(v, repo, &issue, &thread, board, before, after, more)
+    issue_page(v,repo,&issue,&cfg,&thread,board,before,after,more)
 }

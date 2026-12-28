@@ -5,12 +5,14 @@
 //! The caller supplies an authorized repository under a service-owned root.
 
 mod activity;
+mod edit;
 mod parse;
 mod process;
 mod pull;
 mod validate;
 
 pub use self::activity::{ACTIVITY_DAYS, MAX_ACTIVITY_COMMITS, activity};
+pub use self::edit::{MAX_EDIT_BYTES, EditError, PreparedEdit, editable_file, editor_text, prepare_edit};
 pub use self::pull::{diff, is_ancestor, merge};
 use self::process::{git, run};
 use rattle_process::Command;

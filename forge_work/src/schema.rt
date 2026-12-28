@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use crate::Error;
-use fang_sqlite::{Connection, Value};
+use fang_sqlite::{Connection, Transaction, Value};
 
 /// Install after forge_access has created the identity tables and rf_visible.
 pub fn install(db: &mut Connection) -> Result<(), Error> {
@@ -9,8 +9,11 @@ pub fn install(db: &mut Connection) -> Result<(), Error> {
     tx.execute("CREATE TABLE IF NOT EXISTS rf_work_schema(version INTEGER PRIMARY KEY) STRICT", &[])?;
     let versions = tx.query("SELECT version FROM rf_work_schema", &[])?;
     if let Some(row) = versions.first() {
-        if versions.len() != 1 || !matches!(row.as_slice(), [Value::Integer(1)]) {
-            return Err(Error::Database);
+        if versions.len() != 1 { return Err(Error::Database); }
+        match row.as_slice() {
+            [Value::Integer(1)] => install_board(&mut tx)?,
+            [Value::Integer(2)] => (),
+            _ => return Err(Error::Database),
         }
         tx.commit()?;
         return Ok(());
@@ -35,6 +38,24 @@ pub fn install(db: &mut Connection) -> Result<(), Error> {
     ) STRICT", &[])?;
     tx.execute("CREATE INDEX rf_issue_thread ON rf_issue_comments(repo_id,number,id)", &[])?;
     tx.execute("INSERT INTO rf_work_schema(version) VALUES(1)", &[])?;
+    install_board(&mut tx)?;
     tx.commit()?;
+    Ok(())
+}
+
+fn install_board(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    // Deleting the highest issue must never reassign its public URL or let a
+    // stale edit/delete form address an unrelated new issue.
+    tx.execute("CREATE TABLE rf_issue_floor(
+        repo_id INTEGER PRIMARY KEY REFERENCES rf_repos(id) ON DELETE CASCADE,
+        last_deleted INTEGER NOT NULL CHECK(last_deleted>0)
+    ) STRICT", &[])?;
+    tx.execute("CREATE TABLE rf_work_board(
+        repo_id INTEGER PRIMARY KEY REFERENCES rf_repos(id) ON DELETE CASCADE,
+        todo TEXT NOT NULL, doing TEXT NOT NULL, done TEXT NOT NULL,
+        ordering TEXT NOT NULL CHECK(ordering IN ('012','021','102','120','201','210')),
+        revision INTEGER NOT NULL CHECK(revision>0)
+    ) STRICT", &[])?;
+    tx.execute("UPDATE rf_work_schema SET version=2 WHERE version=1", &[])?;
     Ok(())
 }

@@ -8,7 +8,7 @@ mod schema;
 mod tests;
 
 use fang_sqlite::{Connection, Transaction, Value};
-pub use read::{comments, get, list};
+pub use read::{board, comments, get, list};
 pub use schema::install;
 
 pub const PAGE_SIZE: usize = 50;
@@ -30,7 +30,7 @@ pub struct Issue {
     pub author: String,
     /// Only the done column represents a closed issue.
     pub stage: String,
-    /// Changes on transitions, independent of the discussion.
+    /// Changes on transitions and text edits, independent of discussion.
     pub version: i64,
 }
 
@@ -69,16 +69,21 @@ fn version(tx: &mut Transaction<'_>, repo: i64, number: i64) -> Result<i64, Erro
     }
 }
 
+fn valid_description(title: &str, body: &str) -> bool {
+    title.len() <= TITLE_BYTES && !title.trim().is_empty() &&
+        !title.as_bytes().iter().any(|b| *b < 32 || *b == 127) && valid_body(body)
+}
+
 /// Allocate a project-local number and publish a card in todo atomically.
 pub fn create(db: &mut Connection, viewer: i64, repo: i64, title: &str, body: &str) -> Result<i64, Error> {
-    if title.len() > TITLE_BYTES || title.trim().is_empty() ||
-        title.as_bytes().iter().any(|b| *b < 32 || *b == 127) || !valid_body(body) {
+    if !valid_description(title, body) {
         return Err(Error::Invalid);
     }
     let mut tx = db.transaction()?;
     require_write(&mut tx, viewer, repo)?;
-    let rows = tx.query("SELECT coalesce(max(number),0) FROM rf_issues WHERE repo_id=?",
-        &[Value::Integer(repo)])?;
+    let rows = tx.query("SELECT max(coalesce((SELECT max(number) FROM rf_issues WHERE repo_id=?),0),
+        coalesce((SELECT last_deleted FROM rf_issue_floor WHERE repo_id=?),0))",
+        &[Value::Integer(repo), Value::Integer(repo)])?;
     let row = rows.first().ok_or(Error::Database)?;
     let number = match row.as_slice() {
         [Value::Integer(last)] => last.checked_add(1).ok_or(Error::Conflict)?,
@@ -114,6 +119,72 @@ pub fn comment(db: &mut Connection, viewer: i64, repo: i64, number: i64, body: &
     version(&mut tx, repo, number)?;
     tx.execute("INSERT INTO rf_issue_comments(repo_id,number,author_id,body) VALUES(?,?,?,?)",
         &[Value::Integer(repo), Value::Integer(number), Value::Integer(viewer), text(body)])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Custom labels are presentation only; an empty label uses the localized default.
+pub struct Board {
+    pub names: [String; 3],
+    pub order: String,
+    /// Zero means that the board has never been customized.
+    pub revision: i64,
+}
+
+fn require_owner(tx: &mut Transaction<'_>, viewer: i64, repo: i64) -> Result<(), Error> {
+    require_write(tx, viewer, repo)?;
+    let rows = tx.query("SELECT 1 FROM rf_repos WHERE id=? AND owner_id=?",
+        &[Value::Integer(repo), Value::Integer(viewer)])?;
+    if rows.len() != 1 { return Err(Error::Denied); }
+    Ok(())
+}
+
+pub fn edit_issue(db: &mut Connection, viewer: i64, repo: i64, number: i64, expected: i64,
+    title: &str, body: &str) -> Result<(), Error> {
+    if number <= 0 || expected <= 0 || !valid_description(title, body) { return Err(Error::Invalid); }
+    let mut tx = db.transaction()?;
+    require_write(&mut tx, viewer, repo)?;
+    if version(&mut tx, repo, number)? != expected { return Err(Error::Conflict); }
+    let next = expected.checked_add(1).ok_or(Error::Conflict)?;
+    tx.execute("UPDATE rf_issues SET title=?,body=?,version=? WHERE repo_id=? AND number=?",
+        &[text(title),text(body),Value::Integer(next),Value::Integer(repo),Value::Integer(number)])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Owner-only deletion; issue comments are removed by their composite FK.
+pub fn delete_issue(db: &mut Connection, viewer: i64, repo: i64, number: i64, expected: i64) -> Result<(), Error> {
+    if number <= 0 || expected <= 0 { return Err(Error::Invalid); }
+    let mut tx = db.transaction()?;
+    require_owner(&mut tx, viewer, repo)?;
+    if version(&mut tx, repo, number)? != expected { return Err(Error::Conflict); }
+    tx.execute("INSERT INTO rf_issue_floor(repo_id,last_deleted) VALUES(?,?)
+        ON CONFLICT(repo_id) DO UPDATE SET last_deleted=max(last_deleted,excluded.last_deleted)",
+        &[Value::Integer(repo),Value::Integer(number)])?;
+    tx.execute("DELETE FROM rf_issues WHERE repo_id=? AND number=?", &[Value::Integer(repo),Value::Integer(number)])?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn configure_board(db: &mut Connection, viewer: i64, repo: i64, expected: i64,
+    names: [&str; 3], order: &str) -> Result<(), Error> {
+    if expected < 0 || !matches!(order, "012" | "021" | "102" | "120" | "201" | "210") ||
+        names.iter().any(|n| n.len()>64 || n.trim()!=*n || n.chars().any(|c| c.is_control())) {
+        return Err(Error::Invalid);
+    }
+    let mut tx = db.transaction()?;
+    require_owner(&mut tx, viewer, repo)?;
+    let rows = tx.query("SELECT revision FROM rf_work_board WHERE repo_id=?", &[Value::Integer(repo)])?;
+    let actual = match rows.first() {
+        None => 0,
+        Some(row) => match row.as_slice() { [Value::Integer(n)] => *n, _ => return Err(Error::Database) },
+    };
+    if actual != expected { return Err(Error::Conflict); }
+    let next = expected.checked_add(1).ok_or(Error::Conflict)?;
+    tx.execute("INSERT INTO rf_work_board(repo_id,todo,doing,done,ordering,revision) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(repo_id) DO UPDATE SET todo=excluded.todo,doing=excluded.doing,done=excluded.done,
+        ordering=excluded.ordering,revision=excluded.revision",
+        &[Value::Integer(repo),text(names[0]),text(names[1]),text(names[2]),text(order),Value::Integer(next)])?;
     tx.commit()?;
     Ok(())
 }

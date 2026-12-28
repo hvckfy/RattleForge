@@ -16,8 +16,10 @@ pub(crate) fn migrate(db: &mut Connection) -> Result<(), Error> {
         },
         [v] if matches!(v.as_slice(), [Value::Integer(1)]) => install_ssh(&mut tx)?,
         [v] if matches!(v.as_slice(), [Value::Integer(2)]) => (),
+        [v] if matches!(v.as_slice(), [Value::Integer(3)]) => return Ok(tx.commit()?),
         _ => return Err(Error::Unavailable),
     }
+    install_profiles(&mut tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -99,6 +101,30 @@ fn install_ssh(tx: &mut Transaction<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+// Separately versioned profile preference and per-repository contribution
+// snapshots. Only the account owner configures email or sharing. Cache rows
+// contain counts, never commit subjects, author addresses or object IDs.
+fn install_profiles(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    tx.execute("CREATE TABLE rf_profiles(
+        user_id INTEGER PRIMARY KEY REFERENCES rf_users(id) ON DELETE CASCADE,
+        email TEXT NOT NULL CHECK(length(CAST(email AS BLOB))<=254),
+        share INTEGER NOT NULL CHECK(share IN (0,1)),
+        generation INTEGER NOT NULL CHECK(generation>0),
+        CHECK(email<>'' OR share=0)
+    ) STRICT", &[])?;
+    tx.execute("CREATE TABLE rf_profile_activity(
+        user_id INTEGER NOT NULL REFERENCES rf_profiles(user_id) ON DELETE CASCADE,
+        repo_id INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
+        generation INTEGER NOT NULL,
+        day INTEGER NOT NULL,
+        expires INTEGER NOT NULL,
+        counts TEXT NOT NULL CHECK(length(counts)<=504),
+        PRIMARY KEY(user_id,repo_id)
+    ) STRICT", &[])?;
+    tx.execute("UPDATE rf_access_schema SET version=3 WHERE version=2", &[])?;
+    Ok(())
+}
+
 #[test]
 fn upgrades_existing_accounts_without_rebuilding_their_tables() {
     let mut db = Connection::memory(0).unwrap();
@@ -110,7 +136,7 @@ fn upgrades_existing_accounts_without_rebuilding_their_tables() {
         tx.commit().unwrap();
     }
     migrate(&mut db).unwrap();
-    assert_eq!(db.query("SELECT version FROM rf_access_schema", &[]).unwrap()[0][0], Value::Integer(2));
+    assert_eq!(db.query("SELECT version FROM rf_access_schema", &[]).unwrap()[0][0], Value::Integer(3));
     assert_eq!(db.query("SELECT name FROM rf_users", &[]).unwrap()[0][0], Value::Text(String::from("sam")));
     assert!(db.query("SELECT id FROM rf_ssh_keys", &[]).unwrap().is_empty());
 }

@@ -37,6 +37,21 @@ fn owned(tx: &mut Transaction<'_>, actor: &User, owner: &str, name: &str) -> Res
     }
 }
 
+fn owned_exact(tx: &mut Transaction<'_>, actor: &User, owner: &str, name: &str,
+    expected_id: i64) -> Result<i64, Error> {
+    if expected_id <= 0 { return Err(Error::Invalid); }
+    let id = owned(tx, actor, owner, name)?;
+    if id != expected_id { return Err(Error::Conflict); }
+    Ok(id)
+}
+
+fn changed_member(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    if !matches!(one(&tx.query("SELECT changes()", &[])?)?, [Value::Integer(1)]) {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+
 impl Access {
     /// Reserve an ID for external bare-repository initialization. A retry of
     /// exactly the same unfinished operation must get the same disk path.
@@ -65,6 +80,42 @@ impl Access {
                 &[Value::Integer(id), Value::Integer(user.id)])?;
             let rows = tx.query("SELECT changes()", &[])?;
             if !matches!(one(&rows)?, [Value::Integer(1)]) { return Err(Error::Denied); }
+            Ok(())
+        })
+    }
+
+    /// Serialize the final short compare-and-swap of an already prepared Git
+    /// edit with concurrent session revocation, project deletion and demotion.
+    /// The callback must not re-enter Access or acquire another DB lock; do
+    /// content reads, object creation and all other long work before calling.
+    pub fn with_repo_writer<T, F: FnOnce() -> T>(&self, session: &str, owner: &str,
+        name: &str, expected_id: i64, publish: F) -> Result<T, Error> {
+        if expected_id <= 0 || !crate::valid_project_path(owner, name) { return Err(Error::Denied); }
+        self.as_user(session, |tx, user| {
+            let rows = tx.query("SELECT 1 FROM rf_visible
+                WHERE viewer_id=? AND id=? AND owner=? AND name=? AND can_write=1",
+                &[Value::Integer(user.id), Value::Integer(expected_id), text(owner), text(name)])?;
+            one(&rows)?;
+            Ok(publish())
+        })
+    }
+
+    /// Delete only the published generation that this owner confirmed.
+    /// The catalog owns related metadata via foreign keys and triggers.
+    /// AUTOINCREMENT prevents the retired ID (including its bare Git path)
+    /// from being reused if the owner recreates the same name.
+    pub fn delete_repo(&self, session: &str, owner: &str, name: &str,
+        expected_id: i64, confirmation: &str) -> Result<(), Error> {
+        if expected_id <= 0 || !crate::valid_project_path(owner, name)
+            || confirmation != format!("{}/{}", owner, name).as_str() { return Err(Error::Invalid); }
+        self.as_user(session, |tx, user| {
+            let id = owned(tx, &user, owner, name)?;
+            if id != expected_id { return Err(Error::Conflict); }
+            tx.execute("DELETE FROM rf_repos WHERE id=? AND owner_id=? AND name=? AND ready=1",
+                &[Value::Integer(id), Value::Integer(user.id), text(name)])?;
+            if !matches!(one(&tx.query("SELECT changes()", &[])?)?, [Value::Integer(1)]) {
+                return Err(Error::Conflict);
+            }
             Ok(())
         })
     }
@@ -115,6 +166,17 @@ impl Access {
         })
     }
 
+    /// New UI forms bind invitations to their original repository ID.
+    pub fn invite_repo_exact(&self, session: &str, owner: &str, name: &str,
+        expected_id: i64, write: bool) -> Result<String, Error> {
+        self.as_user(session, |tx, user| {
+            let id = owned_exact(tx, &user, owner, name, expected_id)?;
+            let (wire, tag) = issue(&self.invites)?;
+            store_invite(tx, tag, user.id, Value::Integer(id), write)?;
+            Ok(wire)
+        })
+    }
+
     pub fn join_repo(&self, session: &str, invitation: &str) -> Result<Repo, Error> {
         let tag = digest(&self.invites, invitation)?;
         self.as_user(session, |tx, user| {
@@ -158,6 +220,49 @@ impl Access {
                 }
                 if rows.len() < 256 { return Ok(members); }
             }
+        })
+    }
+
+    /// Add a registered user directly. A duplicate membership is a conflict,
+    /// not an implicit role change. Server administrators have no special
+    /// authority here and the owner is never an explicit member.
+    pub fn add_member(&self, session: &str, owner: &str, name: &str,
+        expected_id: i64, member: &str, write: bool) -> Result<(), Error> {
+        if !valid_name(member) || member == owner { return Err(Error::Invalid); }
+        self.as_user(session, |tx, user| {
+            let id = owned_exact(tx, &user, owner, name, expected_id)?;
+            let rows = tx.query("SELECT id FROM rf_users WHERE name=?", &[text(member)])?;
+            let [Value::Integer(member_id)] = one(&rows)? else { return Err(Error::Unavailable); };
+            tx.execute("INSERT INTO rf_members(repo_id,user_id,can_write) VALUES(?,?,?)",
+                &[Value::Integer(id), Value::Integer(*member_id), bit(write)])?;
+            Ok(())
+        })
+    }
+
+    /// Change an explicit member's read/write role. An UPDATE, not an upsert,
+    /// prevents a stale form from adding a member who has since been removed.
+    /// Existing Actions revocation triggers retire runs on a write downgrade.
+    pub fn update_member(&self, session: &str, owner: &str, name: &str,
+        expected_id: i64, member: &str, write: bool) -> Result<(), Error> {
+        if !valid_name(member) || member == owner { return Err(Error::Invalid); }
+        self.as_user(session, |tx, user| {
+            let id = owned_exact(tx, &user, owner, name, expected_id)?;
+            tx.execute("UPDATE rf_members SET can_write=? WHERE repo_id=? AND user_id=(SELECT id FROM rf_users WHERE name=?)",
+                &[bit(write), Value::Integer(id), text(member)])?;
+            changed_member(tx)
+        })
+    }
+
+    /// Revoke this explicit membership only in the confirmed repository
+    /// generation. Other valid invitation links retain their usual semantics.
+    pub fn remove_member_exact(&self, session: &str, owner: &str, name: &str,
+        expected_id: i64, member: &str) -> Result<(), Error> {
+        if !valid_name(member) || member == owner { return Err(Error::Invalid); }
+        self.as_user(session, |tx, user| {
+            let id = owned_exact(tx, &user, owner, name, expected_id)?;
+            tx.execute("DELETE FROM rf_members WHERE repo_id=? AND user_id=(SELECT id FROM rf_users WHERE name=?)",
+                &[Value::Integer(id), text(member)])?;
+            changed_member(tx)
         })
     }
 

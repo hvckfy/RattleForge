@@ -1,0 +1,96 @@
+//! An editor for existing, bounded regular text files on one branch.
+//! The router verifies session + Origin. No repository path is opened by the UI.
+use crate::i18n::s;
+use crate::views::{base, document, h, page as render, url};
+use crate::web::{Reply, Viewer, access, go, value};
+use fang::{ApplicationError as Error, MultipartLimits, Request, Status};
+use forge_access::Repo;
+use forge_git::{self as git, EditError};
+
+fn fail(e: EditError) -> Error {
+    match e {
+        EditError::Conflict => Error::Conflict,
+        EditError::Failure(git::Error::InvalidInput) | EditError::Failure(git::Error::InvalidData)
+            | EditError::Failure(git::Error::Limit) => Error::UnprocessableContent,
+        EditError::Failure(git::Error::Git) => Error::NotFound,
+        _ => Error::ServiceUnavailable,
+    }
+}
+
+fn conflict(v: &Viewer, file: &str, body: &str, message: &str) -> Reply {
+    let title = s(v.en, "Изменения не опубликованы", "Changes not published");
+    let html = format!(r#"<main class="standalone"><h1>{}</h1><p>{}</p>
+<label>{}<input readonly value="{}"></label><label>{}<textarea readonly rows="18">
+{}</textarea></label><p><a class="btn" href="{}">{}</a></p></main>"#,
+        title, s(v.en, "Ветка изменилась или файл не отличается от исходного. Скопируйте нужные правки и откройте последнюю версию.",
+            "The branch changed, or your file is unchanged. Copy any edits you want to keep, then open the latest file."),
+        s(v.en, "Сообщение коммита", "Commit message"), h(message),
+        s(v.en, "Ваш текст", "Your draft"), h(body), h(file), s(v.en, "Открыть файл", "Open latest file"));
+    document(v.display, Status::Conflict, title, &html)
+}
+
+fn fields(req: &Request) -> Result<(String, String), Error> {
+    // Multipart preserves blank text and avoids silently truncating URL-encoded fields.
+    // Browsers transport each textarea newline as CRLF, including for an LF file.
+    let limits = MultipartLimits { fields: 2, files: 0, field_bytes: git::MAX_EDIT_BYTES * 2,
+        file_bytes: 0, total_bytes: git::MAX_EDIT_BYTES * 2 + 8192 };
+    let parts = req.multipart(&limits).map_err(|_| Error::BadRequest)?;
+    let mut body = None;
+    let mut message = None;
+    for part in parts {
+        let text = String::from_utf8(part.data).map_err(|_| Error::BadRequest)?;
+        match part.name.as_slice() {
+            b"content" if body.is_none() => body = Some(text),
+            b"message" if message.is_none() && text.len() <= 240 => message = Some(text),
+            _ => return Err(Error::BadRequest),
+        }
+    }
+    Ok((body.ok_or(Error::BadRequest)?, message.ok_or(Error::BadRequest)?))
+}
+
+pub fn page(v: &Viewer, r: &Repo, req: &Request, post: bool) -> Reply {
+    if !r.write { return Err(Error::Forbidden); }
+    let params = req.query_values().map_err(|_| Error::BadRequest)?;
+    let branch = value(&params, "ref")?;
+    let path = value(&params, "path")?;
+    let at = value(&params, "at")?;
+    if !git::valid_branch(&branch) || !git::valid_oid(&at) { return Err(Error::BadRequest); }
+    let repo = git::repo_path(&v.state.root, r.id).map_err(|_| Error::Internal)?;
+    let file = format!("{}/file?ref={}&path={}", base(r), url(&branch), url(&path));
+    if post {
+        // A retired repository's old editor must not address a new project
+        // with that name, even if both repositories have the same commit.
+        let expected = req.query_u64(b"repo_id").map_err(|_| Error::BadRequest)?;
+        if r.id <= 0 || expected != Some(r.id as u64) { return Err(Error::Conflict); }
+        let (body, message) = fields(req)?;
+        let prepared = match git::prepare_edit(&repo, &branch, &at, &path, &body, &message, &v.user.name) {
+            Ok(p) => p,
+            Err(EditError::Conflict) => return conflict(v, &file, &body, &message),
+            Err(e) => return Err(fail(e)),
+        };
+        // Recheck the session, exact repository ID and write permission under
+        // the database lock only for the final atomic reference update.
+        let result = v.state.access.with_repo_writer(v.token, &r.owner, &r.name, r.id,
+            || prepared.publish()).map_err(access)?;
+        match result {
+            Ok(()) => return go(&file),
+            Err(EditError::Conflict) => return conflict(v, &file, &body, &message),
+            Err(e) => return Err(fail(e)),
+        }
+    }
+    let content = git::editable_file(&repo, &branch, &at, &path).map_err(fail)?;
+    let title = s(v.en, "Редактировать файл", "Edit file");
+    let html = format!(r#"<h1>{}</h1><p><code>{}</code> · <strong>{}</strong> · <code>{}</code></p>
+<form class="stack" method="post" enctype="multipart/form-data" action="{}/edit?ref={}&amp;path={}&amp;at={}&amp;repo_id={}">
+<label>{}<textarea class="file-editor" name="content" rows="22" spellcheck="false" wrap="soft">
+{}</textarea></label>
+<small>{}</small><label>{}<input name="message" maxlength="240" required></label>
+<div class="row"><button class="primary">{}</button><a class="btn" href="{}">{}</a></div></form>"#,
+        title, h(&path), h(&branch), h(&at[..8]), base(r), url(&branch), url(&path), at, r.id,
+        s(v.en, "Содержимое файла", "File contents"), h(&content),
+        s(v.en, "До 32 КиБ UTF-8. Коммит сохранится в показанной ветке, только если она не изменилась.",
+            "Up to 32 KiB of UTF-8. The commit goes to the branch shown above only if its tip is unchanged."),
+        s(v.en, "Сообщение коммита", "Commit message"), s(v.en, "Сохранить коммит", "Commit changes"),
+        h(&file), s(v.en, "Отмена", "Cancel"));
+    render(v, Some(r), title, &html)
+}
