@@ -18,7 +18,7 @@ stage=rattleforge_release_metadata
 # A just-published tag or asset can briefly return an HTTP error. Only retry
 # acquisition. Digest, revision and signature checks still fail immediately.
 get() { curl --connect-timeout 15 --max-time 150 --max-filesize 536870912 --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --retry-all-errors --retry-delay 5 --retry-max-time 170 -o "$1" "$2"; }
-get release.json "https://api.github.com/repos/hvckfy/RattleForge/releases/tags/$RATTLE_RELEASE"
+cp "$RUNNER_TEMP/release.json" release.json
 digest=$(jq -er --arg f "$asset" --arg tag "$RATTLE_RELEASE" 'select(.draft == false and .tag_name == $tag) | [.assets[] | select(.name==$f) | .digest] | select(length==1) | .[0] | select(type=="string")' release.json)
 [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
 stage=rattleforge_release_archive
@@ -40,7 +40,7 @@ with tarfile.open(src,"r:gz") as archive:
         Path(dest).write_bytes(data)
 PY
 stage=rattleforge_tag_identity
-get tag_commit.json "https://api.github.com/repos/hvckfy/RattleForge/commits/$RATTLE_RELEASE"
+cp "$RUNNER_TEMP/tag_commit.json" tag_commit.json
 # This endpoint resolves lightweight and annotated release tags to commits.
 # Exactly one archival revision line; never accept an extra or foreign line.
 python3 - <<'PY'
