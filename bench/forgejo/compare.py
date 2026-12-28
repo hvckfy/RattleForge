@@ -143,7 +143,13 @@ class Client:
             require(bool(b),"Incomplete client receipt")
             self.buf.extend(b)
         row,_,rest=self.buf.partition(b"\n");self.buf=bytearray(rest)
-        return json.loads(row)
+        value=json.loads(row)
+        if isinstance(value,dict) and value.get("phase")=="failed":
+            lines=value.get("lines")
+            if isinstance(lines,list) and all(type(n) is int and 0<n<10000 for n in lines):
+                print("Driver failure at lines",lines[:8],file=sys.stderr)
+            raise RuntimeError("Client stopped")
+        return value
     def ack(self):self.p.stdin.write(b"go\n");self.p.stdin.flush()
     def finish(self):
         require(not self.buf and self.p.wait(timeout=15)==0,"Invalid client completion")
@@ -286,6 +292,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as d:
         root=Path(d);cert=root/"tls";cert.mkdir()
         run("openssl","req","-newkey","rsa:2048","-nodes","-x509","-days","1","-subj","/CN=localhost","-addext","subjectAltName=DNS:localhost",
+            "-addext","basicConstraints=critical,CA:FALSE","-addext","keyUsage=critical,digitalSignature,keyEncipherment",
+            "-addext","extendedKeyUsage=serverAuth",
             "-keyout",cert/"key.pem","-out",cert/"cert.pem")
         oid=None;baseline_limits={}
         for i,pair in enumerate(orders):
@@ -294,5 +302,7 @@ def main():
 if __name__=="__main__":
     try:main()
     except Exception:
+        import traceback
+        print("Comparison lines", [line.lineno for line in traceback.extract_tb(sys.exc_info()[2])],file=sys.stderr)
         print("Comparison failed: incomplete local measurement or identity receipt; no ranking.",file=sys.stderr)
         raise SystemExit(1) from None

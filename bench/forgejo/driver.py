@@ -288,5 +288,7 @@ def main():
 if __name__=="__main__":
     try:main()
     except Exception:
+        import traceback
+        emit(phase="failed",lines=[f.lineno for f in traceback.extract_tb(sys.exc_info()[2]) if f.filename==__file__])
         print("Local fixture client failed: readiness, semantic parity, or bounded request.",file=sys.stderr)
         raise SystemExit(1) from None
