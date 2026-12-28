@@ -88,9 +88,20 @@ def issue_form(page, expected, creation):
 def discover_issue_form(get_path,expected,creation):
     st,html=req("GET",get_path);check(st==200,"Fixture issue form unavailable")
     return issue_form(html,expected,creation)
-def submit_issue(spec,fields):
+def forgejo_redirect(body, expected):
+    # Forgejo 17 NewIssuePost and NewComment use JSONRedirect. Treat its
+    # value only as a receipt. The later GET always uses the fixture path.
+    data=json.loads(body)
+    check(isinstance(data,dict) and not data.get("error"),"Fixture mutation failed")
+    dest=data.get("redirect")
+    check(isinstance(dest,str) and dest.partition("#")[0] in (expected,ORIGIN+expected),
+          "Unexpected fixture issue destination")
+
+def submit_issue(spec,fields,expected):
     action,token=spec
-    st,_=post(action,{**token,**fields})
+    st,body=post(action,{**token,**fields})
+    if not RF and st==200:
+        return forgejo_redirect(body,expected)
     check(st in ((303,) if RF else (302,303)),"Fixture form mutation did not redirect")
 
 def req(method,path,body=None,ctype=None,auth=None):
@@ -165,7 +176,7 @@ def seed():
     check(git("ls-remote",REMOTE,"refs/heads/main").split()[0]==oid,"Bad seeded ref")
     if RF:
         route=RP+"/issues"
-        submit_issue(discover_issue_form(route,route,True),{"title":"fixture-issue","body":"fixture-issue-body"})
+        submit_issue(discover_issue_form(route,route,True),{"title":"fixture-issue","body":"fixture-issue-body"},route+"/1")
     else:api("/api/v1/repos/bench/example/issues",{"title":"fixture-issue","body":"fixture-issue-body"})
     return w,oid
 def window(name,n,concurrency,action,verifier):
@@ -213,7 +224,7 @@ def issue_work():
     b=discover_issue_form(create,create,True)
     def create_one(i):
         title="fixture-ticket-%02d"%i
-        submit_issue(b,{"title":title,textkey:"fixture-body-%02d"%i})
+        submit_issue(b,{"title":title,textkey:"fixture-body-%02d"%i},issues+"/"+str(2+i))
         return i
     def verify_issues(ids):
         for i in ids:
@@ -226,7 +237,7 @@ def issue_work():
     specs=comment_forms()
     def comment(i,text):
         at=i%8
-        submit_issue(specs[at],{textkey:text})
+        submit_issue(specs[at],{textkey:text},details[at])
         return (at,text)
     def verify_comments(rows):
         for i,text in rows:
