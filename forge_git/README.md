@@ -5,7 +5,7 @@ Use `repo_path(root, id)` with a positive database ID and serialize creation
 for an unpublished reservation. The new directory has mode 0700. A retry can
 resume an empty private directory or recognize an initialized private bare
 repository with the same HEAD and no refs. Other interrupted states need
-inspection. The library never removes existing files. Directory checks reject
+inspection. Initialization never removes existing files. Directory checks reject
 observed links and assume local users cannot replace the hierarchy or edit
 repository metadata concurrently.
 
@@ -19,6 +19,12 @@ Pull requests compare two immutable snapshots. A fast-forward requires an
 ancestor relationship and a changed tree. Git verifies both original branch
 tips under the locks of one update-ref transaction. Reconcile a timeout or
 failed database update by checking the target tip and commit ancestry.
+
+The web branch deletion operation requires the full expected commit ID.
+It rejects default and protected branches, and atomically verifies a second
+surviving branch alongside the deletion under `refs/heads/`. This works even
+when the repository's symbolic HEAD points to an unborn branch. It does
+not delete tags or run garbage collection.
 
 The legacy email report visits all local branches in a single traversal. A shared commit
 counts once. The result has 84 UTC days ending today, filtered by the exact

@@ -102,7 +102,7 @@ class Browser:
         check(response.status == expected, f"{route} gave {response.status}, expected {expected}")
         if redirect is not None:
             check(response.getheader("Location") == redirect, f"Wrong redirect after {route}")
-        if path not in ("/style.css", "/editor.js"):
+        if path not in ("/style.css", "/editor.js", "/navigation.js", "/browse.js"):
             check(response.getheader("Cache-Control") == "private, no-store", f"No cache policy on {route}")
             check(response.getheader("Referrer-Policy") == "strict-origin", f"Unexpected referrer policy on {route}")
             check("frame-ancestors 'none'" in response.getheader("Content-Security-Policy", ""),
@@ -259,6 +259,19 @@ def accounts(password):
     home_nav = member.request("/").split("<nav ", 1)[1].split("</nav>", 1)[0]
     check('rf-bell' in home_nav and 'href="/users"' not in home_nav and
           'href="/server-runners"' not in home_nav, "Unexpected account navigation")
+    check('href="/settings"' in home_nav and 'rf-gear' in home_nav and
+          not any(p in home_nav for p in ("/password", "/tokens", "/mcp-token", "/appearance")),
+          "Account settings should have a single sidebar entry")
+    check('sessionStorage' in owner.request('/navigation.js'), "Menu script missing")
+    profile = owner.request("/profile")
+    check('/navigation.js' in profile and '/password' not in profile and 'prefs-form' not in profile,
+          "Profile should not duplicate settings")
+    for path, field in (("/settings", "key"), ("/tokens", None), ("/mcp-token", "generation"),
+                        ("/password", "current"), ("/appearance", "language")):
+        page = owner.request(path)
+        check('class="settings-tabs"' in page and f'href="{path}" aria-current="page"' in page and
+              'href="/settings" aria-current="page"' in page, "Missing active settings tab or section")
+        check(f'name="{field}"' in page if field else 'action="/tokens"' in page, "Missing settings control")
     return owner, member
 
 
@@ -402,6 +415,9 @@ def discussion(owner, member):
     check("&lt;/textarea&gt;" in draft, "Invalid comment lost its escaped draft")
 
     join(owner, member, "read")
+    check('class="branch-delete' not in member.request(PRIVATE), "Reader can see branch removal")
+    member.request(project_target(PRIVATE + "/explore", ids[0]), {"kind": "delete-branch",
+                   "branch": "feature/one", "confirm": "feature/one", "at": "1"*40}, status=403)
     activity(member, 3)
     start_review(owner, member)
     member.request(PRIVATE + "/actions", {"branch": "main", "label": "linux"}, status=403)
@@ -690,6 +706,8 @@ def workspace(owner, root):
     check("README.md" in owner.request(explore + "?mode=code&ref=main&q=project"), "Code search")
     check('class="commit-map"' in owner.request(explore+"?mode=graph&ref=main"), "Graph")
     toolbar = owner.request(PRIVATE)
+    check(toolbar.count('class="ref-menu" name="repo-tools"') == 2 and
+          toolbar.count('class="ref-entry"') == 2, "Branch and tag menus must share one disclosure group")
     check(all(f'rf-icon rf-{icon}"' in toolbar for icon in ("graph", "branch", "new-branch")),
           "Graph, branch picker and branch creation must have distinct icons")
     for kind in ("branch", "tag"):
@@ -700,6 +718,30 @@ def workspace(owner, root):
         owner.request(project_target(explore, generation), data, status=409)
         ref = ("refs/tags/" if kind == "tag" else "refs/heads/") + dest
         check(git(root, "ls-remote", "origin", ref).split()[0].decode() == data["at"], "Ref target")
+    target = project_target(explore, generation)
+    name = "fixture-branch"
+    old = tip(name)
+    remove = dict(kind="delete-branch", branch=name, at=old, confirm=name)
+    link, = [url for url in Controls(owner.request(PRIVATE)).links
+             if "mode=delete-branch" in url and "ref=" + name + "&" in url]
+    check(Controls(owner.request(link)).value("at") == old, "Deletion must bind the displayed tip")
+    owner.request(target, dict(remove, confirm="typo"), status=400)
+    owner.request(target, dict(remove, branch="main", confirm="main"), status=409)
+    owner.request(target, dict(remove, branch="fixture-tag", confirm="fixture-tag"), status=409)
+    owner.request(target, remove, status=403, origin=None)
+    owner.request(project_target(explore, str(int(generation)+1)), remove, status=403)
+    owner.request(target, dict(branch=name, protect="1"), redirect=explore+"?mode=rules")
+    check('name="confirm"' not in owner.request(link), "Protected branch must not offer confirmation")
+    owner.request(target, remove, status=409)
+    owner.request(target, dict(branch=name, protect="0"), redirect=explore+"?mode=rules")
+    new = git(root, "commit-tree", "HEAD^{tree}", "-p", old, "-m", "New branch tip").decode()
+    git(root, "push", "origin", new + ":refs/heads/" + name)
+    owner.request(link, status=409)
+    owner.request(target, remove, status=409)
+    check(tip(name) == new, "Stale deletion removed a newer commit")
+    owner.request(target, dict(remove, at=new), redirect=PRIVATE)
+    check(not git(root, "ls-remote", "origin", "refs/heads/" + name) and
+          git(root, "ls-remote", "origin", "refs/tags/fixture-tag"), "Wrong ref removed")
     for mode in ("history", "blame"):
         owner.request(explore + "?ref=main&path=README.md&mode=" + mode)
     owner.request(project_target(explore, generation), {"branch":"main", "protect":"1"}, redirect=explore+"?mode=rules")

@@ -27,6 +27,7 @@ pub fn save(req: &Request) -> Reply {
     let back = value(&form, "back")?;
     let path = match back.as_str() {
         "profile" => String::from("/profile"), "login" => String::from("/login"),
+        "appearance" => String::from("/appearance"),
         "register"|"join" => {
             let code = optional(&form,"return_invitation")?;
             if code.is_empty() || code.len() > 512 { return Err(Error::BadRequest); }
@@ -39,16 +40,17 @@ pub fn save(req: &Request) -> Reply {
     Ok(response)
 }
 
-pub fn form(d: Display, profile: bool) -> String {
-    form_return(d, if profile {"profile"} else {"login"}, "")
+pub fn form_return(d: Display, back: &str, invitation: &str) -> String {
+    format!(r#"<details class="prefs"><summary class="btn">{}</summary>{}</details>"#,
+        s(d.en,"Язык и тема","Language and theme"), form(d, back, invitation))
 }
 
-pub fn form_return(d: Display, back: &str, invitation: &str) -> String {
+pub fn form(d: Display, back: &str, invitation: &str) -> String {
     let (a,b) = if d.en { ("", " selected") } else { (" selected","") };
-    format!(r#"<details class="prefs"><summary class="btn">{}</summary><form action="/preferences" method="post" class="prefs-form stack">
+    format!(r#"<form action="/preferences" method="post" class="prefs-form stack">
 <input type="hidden" name="back" value="{}"><input type="hidden" name="return_invitation" value="{}"><label>{}<select name="language"><option value="ru"{}>Русский</option><option value="en"{}>English</option></select></label>
-<label>{}<select name="theme"><option value="system"{}>{}</option><option value="light"{}>{}</option><option value="dark"{}>{}</option></select></label><button class="primary">{}</button></form></details>"#,
-        s(d.en,"Язык и тема","Language and theme"), crate::views::h(back),crate::views::h(invitation),
+<label>{}<select name="theme"><option value="system"{}>{}</option><option value="light"{}>{}</option><option value="dark"{}>{}</option></select></label><button class="primary">{}</button></form>"#,
+        crate::views::h(back),crate::views::h(invitation),
         s(d.en,"Язык","Language"),a,b,s(d.en,"Оформление","Appearance"),
         if d.theme=="system" {" selected"} else {""}, s(d.en,"Как в системе","Use system setting"),
         if d.theme=="light" {" selected"} else {""}, s(d.en,"Светлая","Light"),

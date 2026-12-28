@@ -108,6 +108,9 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
         Err(e) => return Err(access(e)),
     };
     let viewer = Viewer { state, token, user, en: display.en, display };
+    if path == "/appearance" {
+        return crate::settings::account_page(&viewer, path, &crate::i18n::form(display, "appearance", ""));
+    }
     if path == "/mcp-token" {
         let auth = state.mcp.as_ref().ok_or(Error::NotFound)?;
         return crate::mcp_profile::manage(auth, &viewer, req, post);
@@ -138,9 +141,9 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
             let key_id = id.parse::<i64>().map_err(|_| Error::BadRequest)?;
             state.access.remove_ssh_key(token, key_id).map_err(access)?;
         }
-        return go("/tokens");
+        return go("/settings");
     }
-    if path == "/users" || path == "/tokens" || path == "/revoke" {
+    if path == "/users" || path == "/tokens" || path == "/revoke" || path == "/settings" {
         return views::account(&viewer, path, post);
     }
     if path == "/notifications" {return crate::inbox::show(&viewer,req,post);}
@@ -182,23 +185,19 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
     projects::browse(&viewer, &repo, req, path)
 }
 
-fn protect(reply: Reply, display: crate::i18n::Display, editor: bool) -> Reply {
+fn protect(reply: Reply, display: crate::i18n::Display, policy: &str) -> Reply {
     let mut response = match reply {
         Ok(r) => r,
         Err(e) => views::problem(display,e)?,
     };
     response.add_header(b"Cache-Control", b"private, no-store").map_err(|_| Error::Internal)?;
-    let policy = if editor {
-        "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-    } else {
-        "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-    };
     response.add_header(b"Content-Security-Policy", policy.as_bytes())
         .map_err(|_| Error::Internal)?;
     Ok(response)
 }
 
 pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
+    app.get(b"/navigation.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",views::NAVIGATION.as_bytes().to_vec()))?;
     app.get(b"/markdown.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::markdown::JS.as_bytes().to_vec()))?;
     app.get(b"/browse.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::markdown::BROWSE.as_bytes().to_vec()))?;
     app.get(b"/pipeline.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::pipeline_ui::SCRIPT.as_bytes().to_vec()))?;
@@ -207,7 +206,7 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     app.get(b"/editor.js", |_, _| Response::binary(Status::Ok, b"text/javascript; charset=utf-8", crate::editor::JS.as_bytes().to_vec()))?;
     app.get(b"/style.css", |_, _| Response::binary(Status::Ok, b"text/css; charset=utf-8", style::CSS.as_bytes().to_vec()))?;
     app.get(b"/forge-mark.svg", |_, _| Response::binary(Status::Ok, b"image/svg+xml", crate::icons::FAVICON.as_bytes().to_vec()))?;
-    let get = ["/notifications","/:owner/:project/explore","/:owner/:project/releases","/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/profile", "/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new", "/runners", "/server-runners",
+    let get = ["/settings","/appearance","/notifications","/:owner/:project/explore","/:owner/:project/releases","/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/profile", "/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new", "/runners", "/server-runners",
         "/:owner/:project", "/:owner/:project/file", "/:owner/:project/commits",
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/board",
         "/:owner/:project/issues/:number", "/:owner/:project/pulls", "/:owner/:project/pulls/:number",
@@ -220,7 +219,14 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
         for &path in routes {
             let shared = state.clone();
             let editor = method == "GET" && (path.contains("/issues") || path.ends_with("/board") || path.ends_with("/commits") || path.contains("/pulls") || path == "/:owner/:project" || path == "/notifications" || path == "/:owner/:project/actions" || path == "/:owner/:project/actions/:number" || path == "/:owner/:project/edit" || path == "/:owner/:project/file");
-            app.route(method.as_bytes(), path.as_bytes(), move |req, _| protect(dispatch(&shared, req, path), crate::i18n::display(req), editor))?;
+            let mut policy = String::from("default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+            if editor {
+                policy.push_str("; script-src 'self'; connect-src 'self'");
+            } else if path != "/login" && path != "/register" {
+                // Account pages only need the menu helper, never arbitrary scripts or fetch.
+                policy.push_str(&format!("; script-src {}/navigation.js", state.origin));
+            }
+            app.route(method.as_bytes(), path.as_bytes(), move |req, _| protect(dispatch(&shared, req, path), crate::i18n::display(req), &policy))?;
         }
     }
     Ok(())

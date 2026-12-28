@@ -93,6 +93,47 @@ pub fn join(v: &Viewer, invite: &str) -> Reply {
 <button class="primary">{ui_1} {}</button></form>"#, h(invite), h(&v.user.name), ui_0=crate::i18n::s(en,"Приглашение в репозиторий","Repository invitation"), ui_1=crate::i18n::s(en,"Принять как","Accept as")))
 }
 
+// Run before the shell is painted. Only carry state to the exact link
+// selected in this tab, then let hover and keyboard focus take over.
+pub const NAVIGATION: &str = r#"
+(()=>{
+ const key='rf:next-section', root=document.documentElement;
+ const desktop=matchMedia('(min-width:851px) and (hover:hover) and (pointer:fine)');
+ let next;
+ try {
+   next=JSON.parse(sessionStorage.getItem(key));
+   sessionStorage.removeItem(key);
+ } catch {}
+ if(desktop.matches && next?.url===location.href && Date.now()-next.time<15000){
+   root.dataset.navOpen='';
+   const release=()=>delete root.dataset.navOpen;
+   document.addEventListener('DOMContentLoaded',()=>{
+     const nav=document.querySelector('.shell > nav');
+     if(!nav)return release();
+     nav.scrollTop=next.scroll;
+     if(next.keyboard){
+       [...nav.querySelectorAll('a')].find(a=>a.href===next.url)?.focus({preventScroll:true});
+       release();
+     }
+   },{once:true});
+   for(const event of ['pointermove','pointerdown','keydown','focusin'])
+     document.addEventListener(event,release,{once:true,capture:true});
+   window.addEventListener('pagehide',release,{once:true});
+   window.addEventListener('blur',release,{once:true});
+   document.addEventListener('pointerleave',release,{once:true});
+ }
+ document.addEventListener('click',e=>{
+   const a=e.target.closest('.shell > nav a');
+   if(!a || !desktop.matches || e.defaultPrevented || e.button!==0 ||
+      e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || a.target || a.origin!==location.origin)return;
+   try {
+     sessionStorage.setItem(key,JSON.stringify({url:a.href,time:Date.now(),
+       scroll:a.closest('nav').scrollTop,keyboard:e.detail===0}));
+   } catch {}
+ });
+})();
+"#;
+
 fn nav_link(nav: &mut String, root: &str, path: &str, icon: &str, label: &str, title: &str) {
     let active = if title == label { r#" aria-current="page""# } else { "" };
     nav.push_str(&format!(r#"<a href="{}{}"{}>{}<span>{}</span></a>"#,
@@ -134,19 +175,16 @@ pub fn page(v: &Viewer, repo: Option<&Repo>, title: &str, body: &str) -> Reply {
             ("/", "repositories", s(en,"Репозитории","Repositories")),
             ("/mine", "folder", s(en,"Мои репозитории","My repositories")),
             ("/profile", "profile", s(en,"Профиль","Profile")),
-            ("/password", "password", s(en,"Изменить пароль","Change password")),
             ("/runners", "runner", s(en,"Мои раннеры","My runners")),
             ("/server-runners", "rack", s(en,"Раннеры сервера","Server runners")),
-            ("/tokens", "key", s(en,"Доступ к Git","Git access")),
-            ("/mcp-token", "connector", s(en,"Токен MCP","MCP token")),
+            ("/settings", "gear", s(en,"Настройки","Settings")),
             ("/users", "members", s(en,"Пользователи","Users")),
         ] {
-            if path == "/mcp-token" && v.state.mcp.is_none() { continue; }
             if (path == "/users" || path == "/server-runners") && !v.user.admin { continue; }
             nav_link(&mut nav,"",path,icon,label,title);
         }
     }
-    document(v.display, Status::Ok, title, &format!(r##"<a class="skip" href="#content">{skip}</a><header><div class="bar">{}{}
+    document(v.display, Status::Ok, title, &format!(r##"<script src="/navigation.js"></script><a class="skip" href="#content">{skip}</a><header><div class="bar">{}{}
 <div class="account"><a href="/profile">{}</a><form action="/logout" method="post"><button class="link">{ui_0}</button></form></div>
 </div></header><div class="shell"><nav aria-label="{navigation}">{}</nav><main id="content" tabindex="-1">{}</main></div>"##, BRAND, crumb, h(&v.user.name), nav, body, skip=crate::i18n::s(en,"К содержимому","Skip to content"), navigation=crate::i18n::s(en,"Разделы","Sections"), ui_0=crate::i18n::s(en,"Выйти","Sign out")))
 }
@@ -193,10 +231,22 @@ pub fn account(v: &Viewer, path: &str, post: bool) -> Reply {
         }
         return page(v, None, crate::i18n::s(en, "Пользователи", "Users"), &body);
     }
-    let mut body = String::from(crate::i18n::s(en, r#"<h1>Доступ к Git</h1><h2>HTTPS</h2>
+    if path == "/settings" {
+        let mut body = String::from(crate::i18n::s(en, r#"<form action="/ssh" method="post" class="stack">
+<label>Открытый ключ Ed25519<input name="key" placeholder="ssh-ed25519 AAAA…" required autocomplete="off"></label>
+<button class="primary">Добавить ключ</button></form>"#, r#"<form action="/ssh" method="post" class="stack">
+<label>Ed25519 public key<input name="key" placeholder="ssh-ed25519 AAAA…" required autocomplete="off"></label>
+<button class="primary">Add key</button></form>"#));
+        for key in auth.ssh_keys(v.token).map_err(access)? {
+            body.push_str(&format!(r#"<form class="item" method="post" action="/ssh"><code>{}</code>
+<button name="remove" value="{}">{}</button></form>"#, h(&key.public_key), key.id, crate::i18n::s(en,"Удалить","Delete")));
+        }
+        return crate::settings::account_page(v, path, &body);
+    }
+    let mut body = String::from(crate::i18n::s(en, r#"
 <p>Введите свой логин и используйте токен вместо пароля. Выпуск нового токена сразу отзывает старый.</p>
 <div class="row"><form method="post" action="/tokens"><button class="primary">Выпустить токен</button></form>
-<form method="post" action="/revoke"><button>Отозвать токен</button></form></div>"#, r#"<h1>Git access</h1><h2>HTTPS</h2>
+<form method="post" action="/revoke"><button>Отозвать токен</button></form></div>"#, r#"
 <p>Use your username and a token instead of a password. Issuing a new token immediately revokes the old one.</p>
 <div class="row"><form method="post" action="/tokens"><button class="primary">Issue token</button></form>
 <form method="post" action="/revoke"><button>Revoke token</button></form></div>"#));
@@ -207,14 +257,5 @@ pub fn account(v: &Viewer, path: &str, post: bool) -> Reply {
         let token = auth.issue_git_token(v.token).map_err(access)?;
         body.push_str(&secret(crate::i18n::s(en, "Скопируйте токен сейчас. Он показывается один раз.", "Copy the token now. It is only shown once."), &token));
     }
-    body.push_str(crate::i18n::s(en, r#"<h2>SSH</h2><form action="/ssh" method="post" class="stack">
-<label>Открытый ключ Ed25519<input name="key" placeholder="ssh-ed25519 AAAA…" required autocomplete="off"></label>
-<button>Добавить ключ</button></form>"#, r#"<h2>SSH</h2><form action="/ssh" method="post" class="stack">
-<label>Ed25519 public key<input name="key" placeholder="ssh-ed25519 AAAA…" required autocomplete="off"></label>
-<button>Add key</button></form>"#));
-    for key in auth.ssh_keys(v.token).map_err(access)? {
-        body.push_str(&format!(r#"<form class="item" method="post" action="/ssh"><code>{}</code>
-<button name="remove" value="{}">{ui_0}</button></form>"#, h(&key.public_key), key.id, ui_0=crate::i18n::s(en,"Удалить","Delete")));
-    }
-    page(v, None, crate::i18n::s(en, "Доступ к Git", "Git access"), &body)
+    crate::settings::account_page(v, "/tokens", &body)
 }

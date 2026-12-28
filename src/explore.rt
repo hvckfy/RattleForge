@@ -35,11 +35,12 @@ pub fn tools(en:bool,r:&Repo,root:&str,branch:&str,oid:&str)->String{
     if r.write {
         out.push_str(&tool(&format!("{}/edit?ref={}&at={}",root,url(branch),oid),"new",s(en,"Новый файл","New file"),false));
         for (kind,label) in [("branch",s(en,"Создать ветку","Create branch")),("tag",s(en,"Создать тег","Create tag"))] {
-            out.push_str(&format!(r#"<details class="ref-menu"><summary class="icon-tool" title="{0}" aria-label="{0}">{1}</summary>
+            out.push_str(&format!(r#"<details class="ref-menu" name="repo-tools"><summary class="icon-tool" title="{0}" aria-label="{0}">{1}</summary>
 <form class="popup" method="post" action="{2}"><input type="hidden" name="branch" value="{3}"><input type="hidden" name="at" value="{4}">
-<strong>{0}</strong><small>{3} · {5}</small><input name="name" aria-label="{0}" required maxlength="200" placeholder="{6}"><button class="primary" name="kind" value="{7}">{0}</button></form></details>"#,
+<div class="ref-source"><strong>{0}</strong><small title="{3}">{3}</small><code>{5}</code></div>
+<div class="ref-entry"><input name="name" aria-label="{0}" required maxlength="200" autocomplete="off" placeholder="{6}"><button class="primary" name="kind" value="{7}" aria-label="{0}">{8}</button></div></form></details>"#,
                 label,icon(if kind=="branch" {"new-branch"} else {kind}),h(&mutation_path(&format!("{}/explore",root),r.id)),h(branch),oid,&oid[..8],
-                if kind=="branch"{"feature/task"}else{"v1.0.0"},kind));
+                if kind=="branch"{"feature/task"}else{"v1.0.0"},kind,s(en,"Создать","Create")));
         }
     }
     out.push_str(r#"</div><script src="/browse.js" defer></script>"#);
@@ -61,6 +62,13 @@ pub fn browse(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
         let form=req.form_values().map_err(|_|Error::BadRequest)?;
         let name=value(&form,"branch")?;
         let kind=optional(&form,"kind")?;
+        if kind=="delete-branch" {
+            let at=value(&form,"at")?;
+            if value(&form,"confirm")? != name {return Err(Error::BadRequest);}
+            v.state.access.with_repo_writer(v.token,&r.owner,&r.name,r.id,||git::delete_branch(&store,&name,&at))
+                .map_err(access)?.map_err(|_|Error::Conflict)?;
+            return go(&root);
+        }
         if kind=="branch" || kind=="tag" {
             let at=value(&form,"at")?;
             let dest=value(&form,"name")?;
@@ -76,6 +84,30 @@ pub fn browse(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
         return go(&format!("{}/explore?mode=rules",root));
     }
     let link=format!("{}/explore",root);
+    if mode=="delete-branch" {
+        if !r.write || req.query_u64(b"repo_id").map_err(|_|Error::BadRequest)?!=Some(r.id as u64){return Err(Error::Forbidden);}
+        let at=value(&fields,"at")?;
+        if !git::valid_oid(&at) || git::resolve(&store,&branch).map_err(|_|Error::NotFound)?!=at {return Err(Error::Conflict);}
+        let title=s(en,"Удалить ветку","Delete branch");
+        let mut html=format!(r#"<section class="stack branch-confirm"><h2 id="branch-title">{} <code>{}</code>?</h2>"#,title,h(&branch));
+        let locked=branch==git::default_branch(&store).map_err(|_|Error::Internal)? || git::protected(&store,&branch).map_err(|_|Error::Internal)?;
+        if locked {
+            html.push_str(s(en,"<p>Основную или защищённую ветку удалить нельзя.</p>","<p>Default and protected branches cannot be deleted.</p>"));
+        } else {
+            html.push_str(&format!(r#"<p>{} <code>{}</code>. {}</p>
+<form class="stack" method="post" action="{}"><input type="hidden" name="branch" value="{}"><input type="hidden" name="at" value="{}">
+<input type="hidden" name="kind" value="delete-branch"><label>{}<input name="confirm" required autocomplete="off" spellcheck="false"></label>"#,
+                s(en,"Последний коммит","Latest commit"),&at[..8],
+                s(en,"Неслитые изменения могут быть потеряны.","Unmerged changes may be lost."),
+                h(&mutation_path(&link,r.id)),h(&branch),at,s(en,"Введите имя ветки для подтверждения","Enter the branch name to confirm")));
+        }
+        html.push_str(&format!(r#"<div class="row"><a class="btn branch-cancel" href="{}">{}</a>"#,root,s(en,"Отмена","Cancel")));
+        if !locked {
+            html.push_str(&format!(r#"<button class="danger" type="submit">{}</button></div></form>"#,title));
+        } else { html.push_str("</div>"); }
+        html.push_str("</section>");
+        return page(v,Some(r),title,&html);
+    }
     if mode=="rules" && v.user.name==r.owner {
         let title=s(en,"Защита веток","Branch protection");
         let mut html=format!("<h1>{}</h1><p>{}</p>",title,s(en,"Защищённые ветки принимают изменения только через PR после успешного запуска Actions на его исходном коммите.","Protected branches require a PR with a successful Actions run on the source commit."));

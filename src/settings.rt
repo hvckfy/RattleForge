@@ -6,6 +6,26 @@ use forge_access::{Access, Repo};
 use std::fs;
 use std::io::ErrorKind;
 
+pub fn account_page(v: &Viewer, active: &str, body: &str) -> Reply {
+    let title = s(v.en, "Настройки", "Settings");
+    let mut html = format!(r#"<h1>{0}</h1><div class="settings-tabs" role="navigation" aria-label="{0}">"#, title);
+    for (path, label) in [
+        ("/settings", s(v.en, "SSH-ключи", "SSH keys")),
+        ("/tokens", s(v.en, "HTTPS-токен", "HTTPS token")),
+        ("/mcp-token", s(v.en, "Токен MCP", "MCP token")),
+        ("/password", s(v.en, "Пароль", "Password")),
+        ("/appearance", s(v.en, "Язык и тема", "Language and theme")),
+    ] {
+        if path == "/mcp-token" && v.state.mcp.is_none() { continue; }
+        html.push_str(&format!(r#"<a href="{}"{}>{}</a>"#, path,
+            if active == path { r#" aria-current="page""# } else { "" }, label));
+    }
+    html.push_str(r#"</div><section class="account-settings">"#);
+    html.push_str(body);
+    html.push_str("</section>");
+    page(v, None, title, &html)
+}
+
 fn show(v: &Viewer, repo: Option<&Repo>, title: &str, body: &str, problem: Option<(Status, &str)>) -> Reply {
     if let Some((status, message)) = problem {
         return document(v.display, status, title, &format!(
@@ -16,21 +36,21 @@ fn show(v: &Viewer, repo: Option<&Repo>, title: &str, body: &str, problem: Optio
 
 fn password_form(v: &Viewer, problem: Option<(Status, &str)>) -> Reply {
     let title = s(v.en, "Изменить пароль", "Change password");
-    let body = format!(r#"<h1>{}</h1>
-<form class="stack" method="post" action="/password">
+    let body = format!(r#"<form class="stack" method="post" action="/password">
 <label>{}<input type="password" name="current" autocomplete="current-password" required></label>
 <label>{}<input type="password" name="new" autocomplete="new-password" aria-describedby="password-policy" required></label>
 <small id="password-policy">{} 12–{} {}.</small>
 <label>{}<input type="password" name="confirm" autocomplete="new-password" required></label>
 <p>{}</p><div class="row"><button class="primary" type="submit">{}</button>
-<a href="/tokens">{}</a></div></form>"#,
-        title, s(v.en, "Текущий пароль", "Current password"), s(v.en, "Новый пароль", "New password"),
+<a href="/settings">{}</a></div></form>"#,
+        s(v.en, "Текущий пароль", "Current password"), s(v.en, "Новый пароль", "New password"),
         s(v.en, "Длина:", "Length:"), Access::PASSWORD_MAX_BYTES, s(v.en,"байт (UTF-8)","bytes (UTF-8)"),
         s(v.en, "Повторите новый пароль", "Confirm new password"),
         s(v.en, "После смены пароля потребуется снова войти на всех устройствах. Токен Git и ключи SSH не изменятся.",
             "You’ll need to sign in again on every device. Your Git token and SSH keys will not change."),
         title, s(v.en, "Отмена", "Cancel"));
-    show(v, None, title, &body, problem)
+    if problem.is_some() { return show(v, None, title, &body, problem); }
+    account_page(v, "/password", &body)
 }
 
 pub fn password(v: &Viewer, req: &Request, post: bool) -> Reply {

@@ -101,6 +101,55 @@ pub const BROWSE:&str=r###"
 (()=>{
  const f=document.querySelector('.finder');if(!f)return;
  const q=f.elements.q, box=f.querySelector('.found'),en=document.documentElement.lang==='en';
+ const menus=document.querySelectorAll('details[name="repo-tools"]');
+ function dismiss(target){
+   for(const menu of menus)if(menu.open && !menu.contains(target))menu.open=false;
+   if(!f.contains(target))close()
+ }
+ for(const menu of menus)menu.addEventListener('toggle',()=>{
+   if(!menu.open)return;
+   dismiss(menu);
+   menu.querySelector('.ref-entry input')?.focus({preventScroll:true})
+ });
+ const dialog=document.getElementById('branch-dialog');
+ if(dialog?.showModal){
+   const picker=document.querySelector('.branch-menu');
+   picker.addEventListener('click',async e=>{
+     const a=e.target.closest('a.branch-delete');
+     if(!a || e.button!==0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey)return;
+     e.preventDefault();
+     picker.open=false;
+     picker.querySelector('summary').focus();
+     dialog.textContent=en?'Checking branch…':'Проверяем ветку…';
+     dialog.showModal();
+     const controller=new AbortController();
+     dialog.addEventListener('close',()=>controller.abort(),{once:true});
+     try {
+       const res=await fetch(a.href,{signal:controller.signal,redirect:'error'});
+       if(!res.ok)throw Error();
+       const content=new DOMParser().parseFromString(await res.text(),'text/html').querySelector('.branch-confirm');
+       if(!content)throw Error();
+       if(!dialog.open || controller.signal.aborted)return;
+       dialog.replaceChildren(content);
+       const cancel=content.querySelector('.branch-cancel');
+       cancel.onclick=event=>{event.preventDefault();dialog.close()};
+       const input=content.querySelector('input[name=confirm]');
+       if(input){
+         const submit=input.form.querySelector('button[type=submit]');
+         submit.disabled=true;
+         input.oninput=()=>{submit.disabled=input.value!==input.form.elements.branch.value};
+         input.focus()
+       }else cancel.focus()
+     }catch(err){
+       if(!controller.signal.aborted && dialog.open)location.assign(a.href)
+     }
+   });
+   dialog.addEventListener('click',e=>{
+     if(e.target!==dialog)return;
+     const rect=dialog.getBoundingClientRect();
+     if(e.clientX<rect.left||e.clientX>rect.right||e.clientY<rect.top||e.clientY>rect.bottom)dialog.close()
+   })
+ }
  let timer,request;
  function close(){clearTimeout(timer);request?.abort();box.hidden=true;box.replaceChildren()}
  function search(){
@@ -131,6 +180,10 @@ pub const BROWSE:&str=r###"
  q.oninput=search;q.onfocus=search;
  f.onsubmit=e=>{e.preventDefault();box.querySelector('a')?.click()};
  document.addEventListener('keydown',e=>{
+   if(e.key==='Escape'){
+     const menu=[...menus].find(m=>m.open);
+     if(menu){e.preventDefault();menu.open=false;menu.querySelector('summary').focus();return}
+   }
    if(e.key==='t'&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!e.target.closest('input,textarea,select,[contenteditable]')){e.preventDefault();q.focus();q.select()}
    if(f.contains(e.target)){
      if(e.key==='Escape'){q.focus();close()}
@@ -139,7 +192,8 @@ pub const BROWSE:&str=r###"
      }
    }
  });
- document.addEventListener('click',e=>{if(!f.contains(e.target))close()});
+ document.addEventListener('click',e=>dismiss(e.target));
+ document.addEventListener('focusin',e=>dismiss(e.target));
 })();
 "###;
 

@@ -66,11 +66,6 @@ fn profile_page(v: &Viewer, p: &ActivityProfile) -> Reply {
     let mut html = format!(r#"<div class="profile-title"><span class="avatar" aria-hidden="true">{}</span>
 <div><h1>{}</h1><p>{}</p></div></div>"#, h(&p.name[..1]), h(&p.name),
         if p.own { s(v.en, "Ваш профиль", "Your profile") } else { s(v.en, "Профиль участника", "Member profile") });
-    if p.own {
-        html.push_str(&format!(r#"<div class="row"><a class="btn" href="/password">{}</a>
-<a class="btn" href="/tokens">{}</a>{}</div>"#, s(v.en, "Изменить пароль", "Change password"),
-            s(v.en, "Доступ к Git", "Git credentials"), crate::i18n::form(v.display, true)));
-    }
     html.push_str(r#"<section class="surface contributions">"#);
     if p.own {
         html.push_str(&calendar(v, p));

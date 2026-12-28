@@ -233,7 +233,7 @@ pub fn browse(v: &Viewer, repo: &Repo, req: &Request, route: &str) -> Reply {
     let file = route.ends_with("/file");
     let title = if history { crate::i18n::s(en, "Коммиты", "Commits") } else { crate::i18n::s(en, "Код", "Code") };
     let mut body = format!(r#"<div class="between"><h1>{}</h1><small>{}</small>
-<details><summary class="btn primary">{ui_0}</summary><div class="popup">
+<details name="repo-tools"><summary class="btn primary">{ui_0}</summary><div class="popup">
 <label>HTTPS<input readonly value="{}{}.git"></label>
 <label>SSH<input readonly value="git@{}:{}.git"></label><a href="/tokens">{ui_1}</a></div></details></div>"#,
         h(&repo.name), if repo.private { crate::i18n::s(en, "Закрытый", "Private") } else { crate::i18n::s(en, "Внутренний", "Internal") }, h(&v.state.origin), root,
@@ -265,15 +265,21 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
     let oid = &current.oid;
 
     let view = if history { "/commits" } else if file { "/file" } else { "" };
-    body.push_str(&format!(r#"<div class="repo-tools"><details class="branch-menu"><summary class="btn">{}<span class="sr-only">{ui_0}: </span><span>{}</span><b aria-hidden="true">⌄</b></summary>
+    body.push_str(&format!(r#"<div class="repo-tools"><details class="branch-menu" name="repo-tools"><summary class="btn">{}<span class="sr-only">{ui_0}: </span><span>{}</span><b aria-hidden="true">⌄</b></summary>
 <form class="branch-items" action="{}{}"><input type="hidden" name="path" value="{}"><small>{ui_0}</small>"#,
         crate::icons::icon("branch"), h(&current.name), root, view, h(&path), ui_0=crate::i18n::s(en,"Ветка","Branch")));
     for b in &branches {
-        body.push_str(&format!(r#"<button name="ref" value="{}"{}><span>{}</span>{}</button>"#,
+        body.push_str(&format!(r#"<div class="branch-option"><button name="ref" value="{}"{}><span>{}</span>{}</button>"#,
             h(&b.name), if b.name==current.name {" aria-current=\"true\""} else {""},h(&b.name),
             if b.name==current.name {"<b aria-hidden=\"true\">✓</b>"} else {""}));
+        if repo.write && branches.len() > 1 && b.name != default {
+            let label = crate::i18n::s(en, "Удалить ветку", "Delete branch");
+            body.push_str(&format!(r#"<a class="branch-delete icon-tool" href="{}/explore?mode=delete-branch&amp;ref={}&amp;at={}&amp;repo_id={}" title="{}" aria-label="{} {}">{}</a>"#,
+                root, url(&b.name), b.oid, repo.id, label, label, h(&b.name), crate::icons::icon("trash")));
+        }
+        body.push_str("</div>");
     }
-    body.push_str("</form></details><div class=\"tool-group\">");
+    body.push_str(r#"</form></details><dialog class="issue-confirm" id="branch-dialog" aria-labelledby="branch-title"></dialog><div class="tool-group">"#);
     body.push_str(&crate::icons::tool(&format!("{}?ref={}",root,branch),"folder",crate::i18n::s(en, "Файлы", "Files"),!history));
     body.push_str(&crate::icons::tool(&format!("{}/commits?ref={}",root,branch),"history",crate::i18n::s(en, "История", "History"),history));
     body.push_str("</div>");

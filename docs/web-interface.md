@@ -10,15 +10,24 @@ appearance follows the operating system. User-provided content is not translated
 
 - On desktop, hover over the icons on the left or use **Tab** to reveal the
   section names. The content slides aside as the menu expands and returns
-  when the pointer and focus leave. Touch screens keep the labels visible.
+  when the pointer and focus leave. Following a sidebar link keeps it open
+  through the next page load in that tab. Touch screens keep the labels visible.
   On narrow screens, scroll the navigation row sideways to reach more sections.
 - Select an owner in the top breadcrumb or directory to open their profile. Your
   name at the right opens your own profile. A profile link is not a permission grant.
+- Open **Settings** in the account sidebar to manage SSH keys, your HTTPS token,
+  your password, language and theme. The MCP token tab appears only if the
+  administrator configured MCP. Repository settings stay on the repository sidebar.
 - Select a branch from the disclosure beside the file/history buttons. This
   preserves the selected path. If that path does not exist on the new branch, use
   Files to return to the root. Select a directory in the breadcrumb to move up.
-- To create a branch, select the branching arrow in the repository toolbar.
+- The branching arrow creates a branch and the tag icon creates a tag.
+  Opening one menu closes the other. Press Escape to return to its icon.
   The connected dots open the commit graph.
+- To delete a branch, open the branch picker, select its trash icon, check the
+  commit and type the exact branch name. A writer can delete an unmerged
+  branch. Keep a copy of any commits you need. The server refuses to delete
+  the default branch, a protected branch, the last branch or a changed tip.
 - The Files, History and Edit icons have accessible names and hover/focus labels.
   Touch layouts add visible labels; standard choice fields keep keyboard and
   native picker semantics. The hand-drawn file glyphs indicate types visually;
@@ -93,7 +102,7 @@ accounts; revocation removes the explicit membership, not that shared read
 access. In-flight operations may finish. Outstanding unused invitation links
 remain valid until their normal expiration or redemption.
 
-Password changes require the current password and revoke all browser sessions.
+Password changes require the current password and revoke all browser sessions and the MCP token.
 Git tokens and SSH keys remain independently revocable. Repository removal is an
 owner-only operation, confirmed with the full owner/name and bound to the
 specific numeric repository ID. Project mutation forms also carry the
