@@ -1,11 +1,10 @@
 //! Optional direct listener for installations without a reverse proxy.
 use crate::{invalid, setting};
-use fang::{Router, ServerConfig};
+use fang::{Router, ServerConfig, Shutdown};
 use fang_https_openssl::{HttpsServer, MAX_CERTIFICATE_BYTES, MAX_KEY_BYTES, Outcome};
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -29,13 +28,13 @@ fn listen(config: ServerConfig) -> io::Result<HttpsServer> {
     HttpsServer::bind_with_keep_alive(address, config, 4, Duration::from_secs(5), 16, &chain, &key.0)
 }
 
-fn worker(server: &HttpsServer, router: &Router, stop: &AtomicBool) -> io::Result<()> {
-    while !stop.load(Ordering::Acquire) {
-        match server.serve_one_with_stop(router, stop) {
+fn worker(server: &HttpsServer, router: &Router, stop: &Shutdown) -> io::Result<()> {
+    while !stop.is_stopped() {
+        match server.serve_one_with_shutdown(router, stop) {
             Ok(Outcome::Cancelled) => break,
             Ok(_) => (),
             Err(e) => {
-                stop.store(true, Ordering::Release);
+                stop.stop()?;
                 return Err(e);
             }
         }
@@ -45,7 +44,7 @@ fn worker(server: &HttpsServer, router: &Router, stop: &AtomicBool) -> io::Resul
 
 pub fn serve(config: ServerConfig, router: Router) -> io::Result<()> {
     let server = listen(config)?;
-    let stop = AtomicBool::new(false);
+    let stop = Shutdown::new()?;
     thread::scope(|scope| {
         let a = scope.spawn(|| worker(&server, &router, &stop));
         let b = scope.spawn(|| worker(&server, &router, &stop));

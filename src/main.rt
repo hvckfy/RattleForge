@@ -24,11 +24,11 @@ mod mcp_profile;
 mod mcp_reader;
 mod i18n;
 
-use fang::{App, ConcurrentConfig, ReferrerPolicy, ServerConfig};
+use fang::{App, ConcurrentConfig, ReferrerPolicy, Server, ServerConfig, Shutdown};
 use forge_access::Access;
 use std::env;
 use std::io;
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 struct State {
@@ -129,9 +129,11 @@ fn main() -> io::Result<()> {
     actions::mount(&mut app, state.clone())?;
     mcp::mount(&mut app, state.clone())?;
     web::mount(&mut app, state)?;
-    if args[1] == "serve-tls" { return tls::serve(config, app.into_router()?); }
-    app.configure(config);
-    app.run_concurrent_on("127.0.0.1:8080", &AtomicBool::new(false),
+    let router = app.into_router()?;
+    if args[1] == "serve-tls" { return tls::serve(config, router); }
+    let shutdown = Shutdown::new()?;
+    let server = Server::bind("127.0.0.1:8080", config)?;
+    server.run_concurrent_with_shutdown(&router, &shutdown,
         ConcurrentConfig { workers: 4, queue_capacity: 32, drain_timeout: Duration::from_secs(30) })
 }
 

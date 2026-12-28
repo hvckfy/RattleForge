@@ -15,7 +15,7 @@ git_override(
 )
 
 # The Fang packages live in the same repository and must agree on one revision.
-FANG_REV = "dce855a079850ae300f01f4e996a20fa1ece9ce4"
+FANG_REV = "1238583eeed30c2ae093c7732e5d2ca69d7aca5f"
 FANG_REMOTE = "https://github.com/hvckfy/Rattle-Fang.git"
 bazel_dep(name = "fang", version = "0.2.0")
 bazel_dep(name = "fang_https_openssl", version = "0.1.0")

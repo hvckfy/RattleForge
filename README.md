@@ -9,6 +9,13 @@ JavaScript. Local scripts enhance Markdown, diff preview, syntax coloring and li
 Use a disposable data directory for the first Linux validation. Do not
 point it at existing Forgejo storage.
 
+Both server modes use Fang's wakeable shutdown on Linux. The reverse-proxy
+listener keeps four fixed workers and 32 queue slots. Direct HTTPS shares
+one shutdown signal among four workers. After a short period of inactivity,
+idle listeners wait for connections or a signal. Active TLS sessions still
+occupy their worker until completion or timeout. All Fang modules use the
+same revision pinned in [MODULE.bazel](MODULE.bazel).
+
 ## What is connected
 
 - A local bootstrap command creates the first administrator. Later accounts
