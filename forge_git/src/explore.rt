@@ -43,12 +43,19 @@ pub fn protect(repo:&str,branch:&str,enable:bool) -> Result<(),Error> {
     Ok(())
 }
 
-pub fn protected(repo:&str,branch:&str) -> Result<bool,Error> {
+pub fn protected_refs(repo:&str) -> Result<Vec<String>,Error> {
     let mut cmd=repository(repo)?;
     cmd.arg(b"config").arg(b"--local").arg(b"--get-all").arg(b"receive.hideRefs");
     let raw=matches_or_empty(&cmd,65536)?;
-    let target=format!("refs/heads/{}",branch);
-    Ok(crate::parse::text(&raw)?.lines().any(|line|line==target))
+    let mut names=Vec::new();
+    for line in crate::parse::text(&raw)?.lines() {
+        if let Some(name)=line.strip_prefix("refs/heads/"){names.push(name.to_string());}
+    }
+    Ok(names)
+}
+
+pub fn protected(repo:&str,branch:&str) -> Result<bool,Error> {
+    Ok(protected_refs(repo)?.iter().any(|name|name==branch))
 }
 
 pub fn create_tag(repo:&str,tag:&str,branch:&str,oid:&str) -> Result<(),Error> {

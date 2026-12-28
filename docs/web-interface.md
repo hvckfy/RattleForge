@@ -17,7 +17,11 @@ appearance follows the operating system. User-provided content is not translated
   Touch layouts add visible labels; standard choice fields keep keyboard and
   native picker semantics. The hand-drawn file glyphs indicate types visually;
   the actual file name remains the link text.
-- A writer can edit an **existing regular text file only**. Choose **Commit changes…** to
+- Writers can add a file on a populated branch or change its path to rename
+  or move it. **Delete file** removes the file at the original path. Use
+  **Preview diff** to inspect edits. For large changes it shows the entire
+  changed block. Tab inserts spaces, Shift+Tab leaves the editor.
+  Enter a new branch name to create a branch and PR together. Choose **Commit changes…** to
   enter a message, then confirm. Escape returns to the editor with your draft.
   Without JavaScript the message field expands inline. The local script colors
   common source and configuration files up to 256 Ki characters, including
@@ -25,18 +29,44 @@ appearance follows the operating system. User-provided content is not translated
   The editor binds the write to the displayed branch and commit;
   concurrent changes return a conflict rather than overwriting them. Large
   files, mixed line endings, links, submodules and binary files are not editable
-  here. Use your Git client for those, and for creating or renaming paths.
+  here. Use your Git client for those.
+- Press **T** on a tree or file page. Search returns at most 200 matching paths
+  or literal code hits. Code links target numbered lines. Git output is capped
+  at 1 MiB. The graph shows the latest 150 commits across branches and tags.
+- Raw returns plain UTF-8 text or a binary download. Copy uses the browser
+  clipboard on HTTPS. PNG, GIF, JPEG and WebP files up to 1 MiB display inline.
+  Markdown up to 128 KiB uses a local copy of markdown-it 14.1.1 with embedded
+  HTML and image loading disabled. A basic README view works without scripts.
+
+## Branches and releases
+
+An owner can protect existing branches. RattleForge manages Git's local
+receive.hideRefs entries to block direct pushes through both transports.
+Leave these entries under application control. Configure protection while
+no receive operation is in flight. Existing web edits must use a new branch.
+Protected PRs require the latest Actions run on the exact source branch and
+commit to have succeeded. This does not certify a particular workflow or runner.
+Fast-forward and tip checks still apply.
+
+Writers can create a lightweight tag and release from the selected branch tip.
+An optional attachment is limited to 48 KiB, with an ASCII filename starting
+with a letter or digit and containing letters, digits, dot, underscore or hyphen.
+Back up both the Git directory and SQLite. A database failure after tag creation
+may leave a tag without release notes. The release preserves its original
+commit ID even if a Git client subsequently moves the tag.
 
 ## Profiles and contributions
 
 Click the owner in a repository breadcrumb, or your name in the header.
-A profile lists only repositories the visitor can already see. The rectangular
-12-week calendar counts commits matching a configured Git author email, not
-verified authorship. Refresh the snapshot on your own profile. This is explicit:
-opening somebody's profile does not walk their Git history. Sharing totals is
-opt-in; the email itself is not public. The visible counts exclude repositories
-that either person cannot access and label a partial snapshot instead of
-presenting incomplete results as a full count.
+A profile lists only repositories the visitor can already see. A private year
+calendar counts newly delivered commits by SSH push day in UTC. Shared history
+within a repository counts once. Older unrecorded pushes cannot be reconstructed
+from the author's address. The legacy /activity report remains separate.
+
+Notifications lists up to 100 recent mentions and replies to your issues
+and PRs, subject to current repository permissions. The inbox and active job
+pages refresh every 15 seconds when visible and idle. Event recording begins
+when this version is installed.
 
 ## Manage work and accounts
 

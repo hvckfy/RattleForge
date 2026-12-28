@@ -1,5 +1,5 @@
-//! Replace one existing regular text blob, without a checkout, temporary index,
-//! reflog-derived identity, external filter, or shell. Only publish() moves a ref.
+//! Change a regular text file, without a checkout, temporary index,
+//! reflog-derived identity, external filter, or shell. Only publication moves a ref.
 use crate::{Error, MAX_ENTRIES, MAX_LIST_BYTES, parse, repository, resolve, valid_branch, valid_oid, validate};
 use crate::process::{run, run_input};
 use rattle_process::{Command, Stdio};
@@ -182,6 +182,7 @@ fn splice(repo: &str, tree: &str, path: &str, entry: Option<&str>, width: usize,
         let raw = run(&ls, MAX_LIST_BYTES.min(*budget))?;
         *budget -= raw.len();
         if mktree(repo, &raw, width)? != tree { return Err(Error::InvalidData.into()); }
+        if raw.iter().filter(|b| **b==0).count()>MAX_ENTRIES { return Err(Error::Limit.into()); }
         for row in raw.split(|b| *b == 0) {
             if row.is_empty() { continue; }
             let tab = row.iter().position(|b| *b == 9).ok_or(Error::InvalidData)?;
@@ -211,6 +212,7 @@ fn splice(repo: &str, tree: &str, path: &str, entry: Option<&str>, width: usize,
         out.extend_from_slice(format!("{}\t{}\0",header,part).as_bytes());
     }
     if out.is_empty() { return Ok(String::new()); }
+    if out.len()>MAX_LIST_BYTES || out.iter().filter(|b| **b==0).count()>MAX_ENTRIES {return Err(Error::Limit.into());}
     Ok(mktree(repo, &out, width)?)
 }
 

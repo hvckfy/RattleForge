@@ -106,6 +106,11 @@ def exercise(helper, root, db):
     check(git(root, owner, "ls-remote", URL, "refs/heads/main").split()[0] == head,
           "Push from a newly granted writer did not reach main")
 
+    git(root, "", "-C", "repos/1.git", "config", "--add", "receive.hideRefs", "refs/heads/main")
+    git(root, reader, "-C", "copy", "commit", "--allow-empty", "-m", "Protected")
+    git(root, reader, "-C", "copy", "push", "origin", "HEAD:main", refused=True)
+    check(git(root, owner, "ls-remote", URL, "refs/heads/main").split()[0] == head,
+          "Protected branch moved through SSH")
     with db:
         db.execute("DELETE FROM rf_ssh_keys WHERE id=2")
     lookup(helper, root, body, None)

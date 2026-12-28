@@ -1,7 +1,8 @@
 # RattleForge
 
 A small, invite-only Git forge for a private domain. The server uses Rattle,
-Fang, SQLite and the system Git executable. It serves Russian and English HTML and needs no browser-side JavaScript for the web interface.
+Fang, SQLite and the system Git executable. It serves Russian and English HTML. Editing works without
+JavaScript. Local scripts enhance Markdown, diff preview, syntax coloring and live updates.
 
 **Pilot for Linux x86-64.** See the [server](deploy/server/README.md) and
 [runner](deploy/runner/README.md) installation guides for systemd and Docker.
@@ -21,9 +22,13 @@ point it at existing Forgejo storage.
   breadcrumb to open their profile; your name at the top right opens yours.
   The branch menu, file breadcrumbs and Files/History buttons support keyboard
   navigation. Files, commits and the root README are rendered from Git objects.
-  Writers can edit an existing regular UTF-8 file (up to 32 KiB) and commit it
-  to the visible branch. A changed branch tip cannot silently overwrite a push.
+  Writers can create, edit, move and delete regular UTF-8 files (up to 32 KiB).
+  They can commit directly or create a branch and open a PR. A changed branch tip cannot silently overwrite a push.
   See [Git limits](forge_git/README.md).
+- Press **T** in a repository to find a file or search code. File views offer
+  Raw, Copy, History and Blame. Repository navigation includes tags, releases
+  with a small attachment, and owner-managed branch protection.
+- **Notifications** shows mentions and replies to your issues and PRs.
 - On your profile, choose English or Russian and light, dark or system appearance.
   Your private calendar counts new commits sent via your SSH keys by UTC
   push date across currently accessible repositories. A commit counts once

@@ -225,7 +225,8 @@ def repository_content(owner, root):
     page = owner.request(file)
     check("A &lt; B &amp;&amp; B &gt; C" in page, "Escaped source missing")
     check('/editor.js' in page and 'showModal' in owner.request('/editor.js'), "Local editor script missing")
-    edit, = [href for href in Controls(page).links if href.startswith(PRIVATE + "/edit?")]
+    edit, = [href for href in Controls(page).links if href.startswith(PRIVATE + "/edit?")
+             and parse_qs(urlsplit(href).query).get("path") == [name]]
     editor = owner.request(edit)
     check('class="confirm-edit"' in editor and 'name="message"' in editor and '/editor.js' in editor,
           "Editor confirmation missing")
@@ -391,6 +392,7 @@ def discussion(owner, member):
     member.request(write_item, {"body": "Review <tag>\r\nLine two"}, multiline=True, redirect=item)
     page = owner.request(item)
     check("Review &lt;tag&gt;\r\nLine two" in page and "<b>bob</b>" in page, "Missing discussion")
+    check("Issue &lt;one&gt;" in owner.request("/notifications"), "Missing reply notification")
     member.request(write_item, {"version": version, "stage": "doing"}, redirect=item)
     stale = owner.request(write_item, {"version": version, "stage": "done"}, status=409)
     check("В работе" in stale, "Conflict did not show the current column")
@@ -539,6 +541,7 @@ def revoke(owner, member):
     activity(member, 0)
     check(PRIVATE not in member.request("/"), "Revoked repository is still visible")
     member.request("/alice/shared")
+    check(PRIVATE not in member.request("/notifications"), "Revoked event still visible")
     member.request("/logout", {}, redirect="/login")
     check(not member.cookie, "Logout failed to clear the cookie")
     member.request("/", redirect="/login")

@@ -20,7 +20,7 @@ ancestor relationship and a changed tree. Git verifies both original branch
 tips under the locks of one update-ref transaction. Reconcile a timeout or
 failed database update by checking the target tip and commit ancestry.
 
-Activity visits all local branches in a single traversal. A shared commit
+The legacy email report visits all local branches in a single traversal. A shared commit
 counts once. The result has 84 UTC days ending today, filtered by the exact
 author email. The traversal inspects at most 10,000 commits plus one sentinel
 and 1 MiB of metadata. Larger histories return an error without partial counts.
@@ -30,7 +30,7 @@ branches, more than 4096 entries in one directory and history requests above
 100 commits fail with `Error::Limit`. Git's own disk and memory use need
 deployment-level limits.
 
-On x86-64 Linux with glibc 2.34 or newer and Git 2.29+ in /usr/bin or /bin, the
+On x86-64 Linux with glibc 2.34 or newer and Git 2.30+ in /usr/bin or /bin, the
 standalone probe checks version and inputs. The Python fixture creates local
 repositories and exercises actual pushes, SHA-1 and SHA-256 fast-forwards,
 stale branch checks, divergent histories and the diff byte limit.
@@ -43,8 +43,7 @@ python3 forge_git/tests/test_git.py bazel-bin/forge_git/git_probe
 
 ## Editing a file in the browser
 
-Writers can commit a change to an existing regular UTF-8 file from its branch
-view. The editor accepts up to 32 KiB and 16 path components, preserves the
+Writers can add, edit, move or remove regular UTF-8 files on a populated branch. The editor accepts up to 32 KiB and 16 path components, preserves the
 executable bit and the original LF or CRLF convention, and refuses mixed
 line endings, other control bytes (except tab), binary data, symlinks and
 submodules. Use a Git client for those files or very large directory trees
@@ -52,7 +51,7 @@ submodules. Use a Git client for those files or very large directory trees
 
 The commit has the signed-in account as author with a local synthetic email.
 No worktree, host file path or temporary shared index is used. Only trees on
-the selected file's path are rebuilt; unchanged entries retain their original
+the affected paths are rebuilt; unchanged entries retain their original
 object IDs. The server rechecks the session and write grant before atomically
 updating the branch from the exact tip shown in the editor. If a push wins
 the race, the editor shows the submitted text to copy rather than overwriting

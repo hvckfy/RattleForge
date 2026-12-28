@@ -58,8 +58,9 @@ pub fn browse(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
     if mode=="rules" && v.user.name==r.owner {
         let title=s(en,"Защита веток","Branch protection");
         let mut html=format!("<h1>{}</h1><p>{}</p>",title,s(en,"Защищённые ветки принимают изменения только через PR после успешного запуска Actions на его исходном коммите.","Protected branches require a PR with a successful Actions run on the source commit."));
+        let rules=git::protected_refs(&store).map_err(|_|Error::Internal)?;
         for b in git::branches(&store).map_err(|_|Error::Internal)?{
-            let locked=git::protected(&store,&b.name).map_err(|_|Error::Internal)?;
+            let locked=rules.contains(&b.name);
             html.push_str(&format!(r#"<form class="item" method="post" action="{}"><input type="hidden" name="branch" value="{}"><b>{}</b><button name="protect" value="{}">{}</button></form>"#,
                 h(&mutation_path(&link,r.id)),h(&b.name),h(&b.name),if locked{"0"}else{"1"},
                 if locked{s(en,"Снять защиту","Unprotect")}else{s(en,"Защитить","Protect")}));

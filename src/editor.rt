@@ -125,14 +125,17 @@ pub const JS: &str = r###"
       } catch {copy.textContent=ru?'Ошибка':'Failed';}
     };
   }
-  const name = document.querySelector('.editor-heading h1, .file-bar b')?.textContent.toLowerCase() || '';
-  const ext = name.split('.').pop();
-  const config = ['yml','yaml','toml','ini','json','jsonc'].includes(ext);
-  const hash = ['yml','yaml','toml','ini','py','rb','sh','bash','zsh','dockerfile'].includes(ext);
-  if (!config && !hash && !['rt','rs','js','jsx','ts','tsx','go','java','c','h','cpp','hpp','css','cs','swift','kt'].includes(ext)) return;
+  const destination = area?.form.elements.destination;
+  const extension = () => (destination?.value || document.querySelector('.file-bar b')?.textContent || '').toLowerCase().split('.').pop();
+  const ext = extension();
   const words = new Set(('as async await break case catch class const continue def default do else enum export extern false fn for from func function if impl import in interface let match mod move mut new null None of package private pub public return self static struct switch throw trait true try type use var void while yield True False').split(' '));
   const tokens = /\$\{\{.*?\}\}|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60[^\x60]*\x60|\/\/|#|[A-Za-z_$][\w$-]*|\b\d+(?:\.\d+)?\b/g;
-  function paint(node, text) {
+  function paint(node, text, syntax=ext) {
+    const config = ['yml','yaml','toml','ini','json','jsonc'].includes(syntax);
+    const hash = ['yml','yaml','toml','ini','py','rb','sh','bash','zsh','dockerfile'].includes(syntax);
+    if(!config && !hash && !['rt','rs','js','jsx','ts','tsx','go','java','c','h','cpp','hpp','css','cs','swift','kt'].includes(syntax)){
+      node.textContent=text;return;
+    }
     const fragment = document.createDocumentFragment();
     let start = 0;
     for (const match of text.matchAll(tokens)) {
@@ -178,9 +181,10 @@ pub const JS: &str = r###"
   }
   function draw() {
     const content = document.createDocumentFragment();
+    const syntax=extension();
     for (const line of area.value.split('\n')) {
       const row = document.createElement('bdi');
-      paint(row,line);
+      paint(row,line,syntax);
       content.append(row,'\n');
     }
     layer.replaceChildren(content);
@@ -190,6 +194,7 @@ pub const JS: &str = r###"
   area.parentElement.classList.add('highlighted');
   area.addEventListener('scroll',sync);
   area.addEventListener('input',draw);
+  destination.addEventListener('input',draw);
   window.addEventListener('pageshow',draw);
   if (window.ResizeObserver) new ResizeObserver(sync).observe(area);
 })();
