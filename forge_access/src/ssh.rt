@@ -81,7 +81,11 @@ fn existing(path: &str) -> Result<Connection, Error> {
     if !metadata.is_file() || metadata.is_symlink() { return Err(Error::Unavailable); }
     let mut db = Connection::file(path, 1500)?;
     let versions = db.query("SELECT version FROM rf_access_schema", &[])?;
-    if !matches!(one(&versions)?, [Value::Integer(2)]) { return Err(Error::Unavailable); }
+    // Schema 3 only adds profile tables; SSH still reads the schema 2 tables.
+    let version = one(&versions)?;
+    if !matches!(version, [Value::Integer(2)]) && !matches!(version, [Value::Integer(3)]) {
+        return Err(Error::Unavailable);
+    }
     Ok(db)
 }
 
