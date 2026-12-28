@@ -1,0 +1,36 @@
+name: Compare local Git forges
+on:
+  workflow_dispatch:
+    inputs:
+      rattle_release:
+        description: Published RattleForge tag (e.g. v0.1.0-alpha.1); server package only
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: manual-forge-comparison
+  cancel-in-progress: false
+jobs:
+  compare:
+    if: github.repository == 'hvckfy/RattleForge' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Acquire public amd64 releases and prepare disposable runtime
+        env:
+          RATTLE_RELEASE: ${{ inputs.rattle_release }}
+        run: bash bench/forgejo/prepare.sh
+      - name: Run paired local comparisons
+        run: python3 bench/forgejo/compare.py
+      - name: Upload measurements, never work directories
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: forge-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bench-output/*.json
+          retention-days: 14
+          if-no-files-found: warn
