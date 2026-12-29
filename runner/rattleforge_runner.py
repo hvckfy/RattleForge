@@ -612,6 +612,12 @@ def native_module():
 
 
 def main():
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        # The bootloader's private DLL directory also affects subprocesses.
+        # Git and PowerShell must load their own system libraries.
+        import ctypes
+        if not ctypes.windll.kernel32.SetDllDirectoryW(None):
+            raise Failure("Could not restore the system DLL search path")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--origin", help="trusted server, e.g. https://forge.example")
     parser.add_argument("--token-file", type=Path, help="absolute credential path")

@@ -355,7 +355,7 @@ def run(argv, cwd, env, lease, deadline, *, visible=False, capture=False, limits
             proc.stdout.close()
         if proc.stdin:
             proc.stdin.close()
-    require(proc.returncode == 0, "Command failed")
+    require(proc.returncode == 0, f"Command failed (exit {proc.returncode})")
     return bytes(output)
 
 
@@ -485,8 +485,16 @@ def self_test():
     from masking import Masker
 
     class Offline:
+        # Use the same input handshake, stderr redirection and log reader as
+        # an ordinary shell task. No user job or runner credentials are used.
+        logs_enabled = True
+        output = ""
+
         def flush(self):
             pass
+
+        def append(self, text, final=False):
+            self.output = (self.output + text)[-1024:]
 
     require(transfers.BLOCK > 0 and "test" not in Masker(["test"]).feed("test", final=True))
     with tempfile.TemporaryDirectory(prefix="rf-check-") as tmp:
@@ -494,13 +502,20 @@ def self_test():
         env = environment({}, root)
         git = shutil.which("git", path=env["PATH"])
         require(git and Path(git).is_absolute(), "Git unavailable")
-        deadline = time.monotonic() + 30
-        version = run([git, "--version"], root, env, Offline(), deadline, capture=True)
+        deadline = time.monotonic() + 45
+        try:
+            version = run([git, "--version"], root, env, Offline(), deadline, capture=True)
+        except Rejected as exc:
+            raise Rejected(f"Git self-test: {exc}") from None
         require(version.startswith(b"git version "), "Unexpected Git response")
         spec = dict(cpu=15, cpus=1, memory=1024, network=True,
                     run="Write-Output 'rf-ready'" if WINDOWS else "printf rf-ready")
-        result = run(shell_command(spec), root, env, Offline(), deadline, capture=True, limits=spec)
-        require(result.strip() == b"rf-ready", "Unexpected shell output")
+        lease = Offline()
+        try:
+            run(shell_command(spec), root, env, lease, deadline, visible=True, limits=spec)
+        except Rejected as exc:
+            raise Rejected(f"Shell self-test: {exc}") from None
+        require(lease.output.strip() == "rf-ready", "Unexpected shell output")
 
 
 def execute(config, job, lease, timeout):
