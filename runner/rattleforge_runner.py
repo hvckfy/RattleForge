@@ -315,6 +315,11 @@ class Lease:
         self.next_flush = time.monotonic() + 1
         self.offset = 0
         self.pending = bytearray()
+        self.masker = None
+
+    @property
+    def logs_enabled(self):
+        return not self.protected or self.masker is not None
 
     def heartbeat(self):
         now = time.monotonic()
@@ -324,22 +329,28 @@ class Lease:
 
     def flush(self, force=False):
         self.heartbeat()
-        if self.protected:
+        if not self.logs_enabled:
             return
         while self.pending and (force or len(self.pending) >= CHUNK or time.monotonic() >= self.next_flush):
             self.heartbeat()
             end = min(len(self.pending), CHUNK)
             while end < len(self.pending) and self.pending[end] & 0xC0 == 0x80:
                 end -= 1
-            self.client.post("log", dict(self.params, offset=self.offset), bytes(self.pending[:end]))
+            params = dict(self.params, offset=self.offset)
+            if self.masker is not None:
+                params["masked"] = 1
+            self.client.post("log", params, bytes(self.pending[:end]))
             self.offset += end
             del self.pending[:end]
             self.next_flush = time.monotonic() + 1
 
-    def append(self, text):
-        if self.protected:
+    def append(self, text, *, final=False):
+        if not self.logs_enabled:
             return
-        data = "".join(c if c in "\n\t" or c.isprintable() else " " for c in text).encode("utf-8")
+        if self.masker is not None:
+            data = self.masker.feed(text, final=final).encode("utf-8")
+        else:
+            data = "".join(c if c in "\n\t" or c.isprintable() else " " for c in text).encode("utf-8")
         # Reserve enough room for the final timeout or truncation diagnostic.
         free = LOG_LIMIT - 128 - self.offset - len(self.pending)
         if len(data) > free:

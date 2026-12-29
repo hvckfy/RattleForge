@@ -31,7 +31,7 @@ INPUT = re.compile(r"[A-Z][A-Z0-9_]{0,47}")
 IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9./_:@-]{0,511}")
 REQUIRED = {"origin", "project", "label", "refs", "login", "token", "inputs", "executor",
             "network", *LIMITS}
-OPTIONAL = {"images", "docker_config", "volumes", "work_root", "path"}
+OPTIONAL = {"images", "docker_config", "volumes", "work_root", "path", "masked_logs"}
 FIELDS = {"run", "historical", "tag", "cpu", "memory", "timeout", "inputs"}
 EXTRA = {"image", "network", "cpus", "disk", "downloads", "cache", "artifacts"}
 WINDOWS = sys.platform == "win32"
@@ -104,6 +104,9 @@ def read_profile(path, origin, windows_acl):
         private(Path(config["work_root"]), windows_acl, True)
     require(not config.get("volumes") or "work_root" in config)
     require(WINDOWS or os.geteuid() != 0, "Use a dedicated non-root worker")
+    if "masked_logs" in config:
+        require(kind == "shell" and type(config["masked_logs"]) is bool,
+                "Masked logs require a trusted Shell worker")
     if kind == "docker":
         images = config.get("images")
         require(sys.platform == "linux" and type(images) is list and images and
@@ -206,7 +209,7 @@ def run(argv, cwd, env, lease, deadline, *, visible=False, capture=False, limits
         proc = subprocess.Popen(
             argv, cwd=cwd, env=env, close_fds=True, start_new_session=not WINDOWS, bufsize=0,
             stdin=subprocess.PIPE if WINDOWS and limits else subprocess.DEVNULL,
-            stdout=subprocess.PIPE if capture or (visible and not lease.protected) else subprocess.DEVNULL,
+            stdout=subprocess.PIPE if capture or (visible and lease.logs_enabled) else subprocess.DEVNULL,
             stderr=subprocess.STDOUT if visible else subprocess.DEVNULL,
         )
     except BaseException:
@@ -286,7 +289,7 @@ def run(argv, cwd, env, lease, deadline, *, visible=False, capture=False, limits
                 output.extend(block)
                 require(len(output) <= 128, "Unexpected Git response")
             else:
-                lease.append(decoder.decode(block, final=eof))
+                lease.append(decoder.decode(block, final=eof), final=eof)
     finally:
         done.set()
         if watcher is not None:
@@ -424,6 +427,9 @@ def execute(config, job, lease, timeout):
                 subprocess.run([binary, "rm", "-f", name], env=env, cwd=root, stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
         else:
+            if lease.protected and config.get("masked_logs") is True:
+                from masking import Masker
+                lease.masker = Masker(job["secrets"].values())
             run(shell_command(spec), work, {**env, **inputs}, lease, deadline,
                 visible=True, limits=spec, directory=root)
         workspace_bytes(root, spec["disk"] * MIB, lease)

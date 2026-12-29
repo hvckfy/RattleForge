@@ -32,7 +32,7 @@ sudo useradd --system --gid rattleforge-runner --no-create-home \
 sudo install -d -o rattleforge-runner -g rattleforge-runner -m 0700 /var/lib/rattleforge-runner
 sudo install -d -o root -g rattleforge-runner -m 0750 /etc/rattleforge-runner
 sudo install -d -o root -g root -m 0755 /opt/rattleforge-runner
-sudo install -m 0644 runner/rattleforge_runner.py runner/native_executor.py runner/transfers.py /opt/rattleforge-runner/
+sudo install -m 0644 runner/rattleforge_runner.py runner/native_executor.py runner/masking.py runner/transfers.py /opt/rattleforge-runner/
 sudo install -m 0755 runner/linux_executor.py /opt/rattleforge-runner/
 sudo sh deploy/runner/install-rootfs.sh
 sudo install -m 0600 deploy/runner/runner.env.example /etc/rattleforge-runner/runner.env

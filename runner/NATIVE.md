@@ -27,7 +27,7 @@ requires the Docker CLI and daemon. A manual native workflow run only
 produces GitHub Actions artifacts.
 
 Alternatively install Python 3.9+ with `rattleforge_runner.py`,
-`native_executor.py`, `windows_job.py` and `transfers.py` in the same
+`native_executor.py`, `windows_job.py`, `masking.py` and `transfers.py` in the same
 operator-controlled directory and replace the executable below with
 `python3 -I /opt/rattleforge-runner/rattleforge_runner.py`.
 
@@ -100,7 +100,7 @@ private Docker config directory provisioned by the operator.
 - `refs` accepts exact fully qualified branches and tags. Every input
   and secret must be allowlisted by name under `inputs`. The client
   requires `--allow-secrets` to accept protected jobs and suppresses their
-  entire output. No automatic artifact transfers or volume mounts are
+  entire output by default. No automatic artifact transfers or volume mounts are
   provided to protected jobs. Keep protected workers separate.
 - `images` is an exact allowlist with the default image first. Pin
   registry digests where possible. Docker uses the image's `/bin/sh`,
@@ -134,6 +134,22 @@ private Docker config directory provisioned by the operator.
   execution and cannot exceed the CLI limit or 86400. Transfer requests
   also have separate network timeouts. Profiles set ceilings, and job
   values may only narrow them.
+
+## Optional masked logs
+
+Leave `masked_logs` absent for the default behavior. A protected job sends
+no log bytes. On a dedicated, fully trusted Shell profile only, setting
+`"masked_logs": true` together with `--allow-secrets` enables stdout and
+stderr forwarding for protected jobs. The server must support protected
+log chunks with `masked=1`. Every literal secret value is replaced before
+sending, including overlapping values and values split across reads.
+A short tail is held until the stream ends. Cancellation can discard that
+tail. Docker and the isolated adapter always suppress protected output.
+
+Literal masking only helps with accidental output. A script can encode or
+split a secret, change its case, or send it elsewhere. Only enable logging
+if everyone with access to the build log may see such output. Keep masked
+logging disabled for deployment credentials unless explicitly required.
 
 ## Job examples
 
