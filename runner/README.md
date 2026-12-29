@@ -130,9 +130,12 @@ for detached containers and remote workloads, including after a forced stop.
 The executor deadline defaults to 600 seconds and accepts 1–86400 seconds.
 The worker sends heartbeats every 20 seconds for a 90-second lease. For
 ordinary jobs it sends UTF-8 chunks of at most 8192 bytes using byte offsets.
-Each attempt allows 64 MiB of log data, including 128 bytes reserved for a final
-diagnostic. Exceeding the output limit or deadline stops the local process
-group and fails the job.
+Each attempt stores up to 64 MiB of logs. Near the limit the runner retains
+the last 64 KiB for the end of the job and drains excess output without
+stopping the build. A marker indicates omitted text in ordinary logs.
+Write declared output values and benchmark lines at the end of the job,
+since markers in the omitted section cannot be recovered. The execution
+deadline still stops the local process group and fails the job.
 Invalid UTF-8 is replaced, and control characters except tabs and newlines
 become spaces.
 

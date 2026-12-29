@@ -315,6 +315,8 @@ class Lease:
         self.next_flush = time.monotonic() + 1
         self.offset = 0
         self.pending = bytearray()
+        self.tail = bytearray()
+        self.truncated = False
         self.masker = None
         self._file_token = None
 
@@ -363,14 +365,33 @@ class Lease:
             data = self.masker.feed(text, final=final).encode("utf-8")
         else:
             data = "".join(c if c in "\n\t" or c.isprintable() else " " for c in text).encode("utf-8")
-        # Reserve enough room for the final timeout or truncation diagnostic.
-        free = LOG_LIMIT - 128 - self.offset - len(self.pending)
-        if len(data) > free:
-            self.pending.extend(data[:free].decode("utf-8", "ignore").encode("utf-8"))
-            raise JobFailure("Executor output limit reached")
-        self.pending.extend(data)
+        # Stream the head and keep a bounded tail for final diagnostics and
+        # output markers. A noisy process must keep running and draining its pipe.
+        reserve = min(65536, LOG_LIMIT // 4)
+        free = max(0, LOG_LIMIT - reserve - 192 - self.offset - len(self.pending))
+        if not self.tail and len(data) <= free:
+            self.pending.extend(data)
+            return
+        if not self.tail:
+            cut = free
+            while cut and data[cut] & 0xC0 == 0x80:
+                cut -= 1
+            self.pending.extend(data[:cut])
+            data = data[cut:]
+        self.tail.extend(data)
+        if len(self.tail) > reserve:
+            self.truncated = True
+            del self.tail[:-reserve]
 
     def finish(self, success, reason=""):
+        if self.truncated:
+            # Tabs prevent a broken line from becoming a valid output directive.
+            # Do not synthesize arbitrary text on the masked channel.
+            self.pending.extend(b"\t\n\t" if self.protected else b"\t[log output limit reached, middle omitted]\n\t")
+            self.pending.extend(self.tail.decode("utf-8", "ignore").encode("utf-8"))
+        else:
+            self.pending.extend(self.tail)
+        self.tail.clear()
         if reason and not self.protected:
             self.pending.extend(("\n" + reason + "\n").encode("ascii")[:128])
         self.flush(force=True)

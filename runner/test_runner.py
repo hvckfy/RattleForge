@@ -295,15 +295,15 @@ class ExecutorTests(unittest.TestCase):
     def test_opted_in_worker_still_logs_ordinary_jobs(self):
         self.assertEqual(self.execute("print('done')", allow_secrets=True), (True, b"done\n"))
 
-    def test_nonzero_and_output_limits_fail_closed(self):
+    def test_nonzero_fails_but_large_output_continues(self):
         result, log = self.execute("import sys\nsys.stdout.buffer.write(b'\\x00\\xff')\nsys.exit(1)\n")
         self.assertFalse(result)
         self.assertIn(b"Executor failed", log)
         with patch.object(runner, "LOG_LIMIT", 65536):
             result, log = self.execute("print('x' * 100000)\n")
-        self.assertFalse(result)
+        self.assertTrue(result)
         self.assertIn(b"output limit", log)
-        self.assertLessEqual(len(log), runner.LOG_LIMIT)
+        self.assertLessEqual(len(log), 65536)
 
     def test_timeout(self):
         result, log = self.execute("import time\ntime.sleep(30)\n", timeout=1)

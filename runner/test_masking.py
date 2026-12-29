@@ -54,6 +54,36 @@ class MaskingTests(unittest.TestCase):
         lease.finish(False, "failure")
         self.assertFalse(client.log)
 
+    def test_long_build_keeps_draining_and_retains_output_markers(self):
+        client = Client(None)
+        lease = runner.Lease(client, JOB)
+        with patch.object(runner, "LOG_LIMIT", 65536):
+            lease.append("start\n")
+            for _ in range(40):
+                lease.append("💡" * 2048)
+                lease.flush()
+                self.assertLessEqual(len(lease.tail), 16384)
+            lease.append("\nRF_OUTPUT RESULT=success\n", final=True)
+            lease.finish(True)
+        self.assertLessEqual(len(client.log), 65536)
+        text = client.log.decode("utf-8")
+        self.assertTrue(text.startswith("start\n"))
+        self.assertEqual(text.count("middle omitted"), 1)
+        self.assertTrue(text.endswith("\nRF_OUTPUT RESULT=success\n"))
+        self.assertEqual(client.calls[-1][1]["success"], 1)
+
+    def test_masked_tail_respects_log_limit_and_stays_redacted(self):
+        client = Client(None)
+        lease = runner.Lease(client, dict(JOB, secrets={"VALUE": "limit"}))
+        lease.masker = Masker(["limit"])
+        with patch.object(runner, "LOG_LIMIT", 4096):
+            lease.append("limit" * 2500)
+            lease.append("safe", final=True)
+            lease.finish(False)
+        self.assertLessEqual(len(client.log), 4096)
+        self.assertNotIn(b"limit", client.log)
+        self.assertTrue(client.log.decode().endswith("safe"))
+
     def test_masked_transport_and_final_tail(self):
         secrets = {"REGION": "alpha", "DEPLOY": "alpha-beta"}
         job = dict(JOB, env={}, secrets=secrets, pipeline=json.dumps(SCRIPT))
