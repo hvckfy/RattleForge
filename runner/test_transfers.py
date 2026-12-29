@@ -53,8 +53,11 @@ class Transfers(unittest.TestCase):
         self.assertGreaterEqual(self.lease.heartbeat.call_count, beat + 5)
 
     def test_paths_and_members(self):
+        # The Windows ZIP writer normalizes the separator before storing it.
+        with self.assertRaises(ValueError):
+            store._parts(r"bin\bad")
         for name in ("../outside", "bin/../above", "bin//path", "/absolute", "C:/file",
-                     "bin\\bad", "foo:bar", "a/.Git/config", ".rf-artifacts/1/f",
+                     "foo:bar", "a/.Git/config", ".rf-artifacts/1/f",
                      "con", "com1.txt", "a/aux.exe", "name.", "last "):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 store._unpack(bundle((name, b"data")), self.work, self.lease.heartbeat)
