@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use crate::{Access, Error, User, bit, digest, issue, one, text, user_row};
+use crate::{Access, Error, GitToken, User, bit, credential_name, digest, issue, one, text, user_row};
 use fang_password::MAX_PASSWORD_BYTES;
 use fang_sqlite::{Transaction, Value};
 
@@ -330,19 +330,45 @@ impl Access {
         })
     }
 
-    pub fn issue_git_token(&self, session: &str) -> Result<String, Error> {
+    pub fn issue_git_token(&self, session: &str, name: &str) -> Result<String, Error> {
+        let name = credential_name(name)?;
         self.as_user(session, |tx, user| {
             let (wire, tag) = issue(&self.git)?;
-            tx.execute("INSERT INTO rf_git_tokens(user_id,digest) VALUES(?,?)
-                ON CONFLICT(user_id) DO UPDATE SET digest=excluded.digest",
-                &[Value::Integer(user.id), tag])?;
+            tx.execute("INSERT INTO rf_git_tokens(user_id,name,digest) VALUES(?,?,?)",
+                &[Value::Integer(user.id), text(name), tag])?;
             Ok(wire)
         })
     }
 
-    pub fn revoke_git_token(&self, session: &str) -> Result<(), Error> {
+    pub fn git_tokens(&self, session: &str) -> Result<Vec<GitToken>, Error> {
         self.as_user(session, |tx, user| {
-            tx.execute("DELETE FROM rf_git_tokens WHERE user_id=?", &[Value::Integer(user.id)])?;
+            let mut tokens = Vec::new();
+            let mut after = 0i64;
+            loop {
+                let rows = tx.query("SELECT id,name FROM rf_git_tokens WHERE user_id=? AND id>? ORDER BY id LIMIT 256",
+                    &[Value::Integer(user.id), Value::Integer(after)])?;
+                for row in &rows {
+                    match row.as_slice() {
+                        [Value::Integer(id), Value::Text(name)] => {
+                            after = *id;
+                            tokens.push(GitToken { id: *id, name: name.clone() });
+                        },
+                        _ => return Err(Error::Unavailable),
+                    }
+                }
+                if rows.len() < 256 { return Ok(tokens); }
+            }
+        })
+    }
+
+    pub fn revoke_git_token(&self, session: &str, id: i64) -> Result<(), Error> {
+        if id <= 0 { return Err(Error::Invalid); }
+        self.as_user(session, |tx, user| {
+            tx.execute("DELETE FROM rf_git_tokens WHERE id=? AND user_id=?",
+                &[Value::Integer(id), Value::Integer(user.id)])?;
+            if !matches!(one(&tx.query("SELECT changes()", &[])?)?, [Value::Integer(1)]) {
+                return Err(Error::Denied);
+            }
             Ok(())
         })
     }

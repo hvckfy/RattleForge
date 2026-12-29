@@ -41,19 +41,69 @@ pub fn save(req: &Request) -> Reply {
 }
 
 pub fn form_return(d: Display, back: &str, invitation: &str) -> String {
-    format!(r#"<details class="prefs"><summary class="btn">{}</summary>{}</details>"#,
+    format!(r#"<details class="prefs"><summary>{}<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg></summary>{}</details>"#,
         s(d.en,"Язык и тема","Language and theme"), form(d, back, invitation))
 }
 
+fn checked(active: bool) -> &'static str { if active { " checked" } else { "" } }
+
+fn theme_option(d: Display, theme: &str, icon: &str, label: &str) -> String {
+    format!(r#"<label><input type="radio" name="theme" value="{}"{}><span>
+<svg width="16" height="16" aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">{}</svg>{}</span></label>"#,
+        theme, checked(d.theme == theme), icon, label)
+}
+
 pub fn form(d: Display, back: &str, invitation: &str) -> String {
-    let (a,b) = if d.en { ("", " selected") } else { (" selected","") };
+    let monitor = r#"<rect x="2" y="3" width="16" height="11" rx="2"/><path d="M10 14v3m-3 0h6"/>"#;
+    let sun = r#"<circle cx="10" cy="10" r="3.6"/><path d="M10 1.5v2m0 13v2M1.5 10h2m13 0h2M4 4l1.4 1.4m9.2 9.2L16 16m0-12-1.4 1.4m-9.2 9.2L4 16"/>"#;
+    let moon = r#"<path d="M17.3 12.4A7.8 7.8 0 0 1 7.6 2.7a7.8 7.8 0 1 0 9.7 9.7Z"/>"#;
     format!(r#"<form action="/preferences" method="post" class="prefs-form stack">
-<input type="hidden" name="back" value="{}"><input type="hidden" name="return_invitation" value="{}"><label>{}<select name="language"><option value="ru"{}>Русский</option><option value="en"{}>English</option></select></label>
-<label>{}<select name="theme"><option value="system"{}>{}</option><option value="light"{}>{}</option><option value="dark"{}>{}</option></select></label><button class="primary">{}</button></form>"#,
-        crate::views::h(back),crate::views::h(invitation),
-        s(d.en,"Язык","Language"),a,b,s(d.en,"Оформление","Appearance"),
-        if d.theme=="system" {" selected"} else {""}, s(d.en,"Как в системе","Use system setting"),
-        if d.theme=="light" {" selected"} else {""}, s(d.en,"Светлая","Light"),
-        if d.theme=="dark" {" selected"} else {""}, s(d.en,"Тёмная","Dark"),
+<input type="hidden" name="back" value="{}"><input type="hidden" name="return_invitation" value="{}">
+<fieldset><legend>{}</legend><div class="prefs-options prefs-language">
+<label lang="ru"><input type="radio" name="language" value="ru" aria-label="RU — Русский"{}><span>RU</span></label>
+<label lang="en"><input type="radio" name="language" value="en" aria-label="EN — English"{}><span>EN</span></label>
+</div></fieldset>
+<fieldset><legend>{}</legend><div class="prefs-options prefs-theme">{}{}{}</div></fieldset>
+<button type="submit" class="primary">{}</button></form>"#,
+        crate::views::h(back), crate::views::h(invitation),
+        s(d.en,"Язык","Language"), checked(!d.en), checked(d.en), s(d.en,"Тема","Theme"),
+        theme_option(d,"system",monitor,s(d.en,"Авто","Auto")),
+        theme_option(d,"light",sun,s(d.en,"Светлая","Light")),
+        theme_option(d,"dark",moon,s(d.en,"Тёмная","Dark")),
         s(d.en,"Сохранить","Save"))
 }
+
+pub const APPEARANCE_CSS: &str = r#"
+.prefs-form{container-type:inline-size;gap:18px}
+.prefs-form fieldset{margin:0;padding:0;border:0;min-inline-size:0}
+.prefs-form legend{padding:0;margin-bottom:6px;font-weight:550}
+.prefs-options{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);
+  gap:2px;padding:3px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.prefs-language{width:min(100%,8.5rem)}
+.prefs-theme{width:min(100%,22.5rem)}
+.prefs-options label{position:relative;display:flex;min-width:0}
+.prefs-options input[type=radio]{position:absolute;inset:0;width:100%;height:100%;
+  margin:0;padding:0;opacity:0;cursor:pointer}
+.prefs-options span{display:flex;align-items:center;justify-content:center;gap:6px;
+  width:100%;min-height:32px;padding:5px 3px;border-radius:5px;line-height:1.35;
+  font-size:13px;font-weight:500;overflow-wrap:anywhere;color:var(--mid)}
+.prefs-options svg{flex:none}
+.prefs-options label:hover span{background:var(--hover);color:var(--ink)}
+.prefs-options input:checked+span{background:light-dark(#e9efff,#222f49);color:var(--link);font-weight:650}
+.prefs-options input:focus-visible+span,.prefs-form button:focus-visible,.prefs summary:focus-visible{
+  outline:1px solid var(--mid);outline-offset:1px}
+.prefs summary{display:flex;align-items:center;gap:6px;width:fit-content;list-style:none;
+  font-size:13px;color:var(--sub);min-height:30px;border-radius:4px}
+.prefs summary::-webkit-details-marker{display:none}
+.prefs summary:hover,.prefs[open] summary{color:var(--ink)}
+.prefs[open] summary svg{transform:rotate(180deg)}
+.auth .prefs{margin-top:12px}
+.auth .prefs-form{gap:12px;margin-top:8px}
+.auth .prefs-form legend{font-size:13px}
+@container (max-width:295px){.prefs-theme span{flex-direction:column;gap:3px}}
+@media(pointer:coarse){.prefs-options span,.prefs summary{min-height:44px}}
+@media(forced-colors:active){
+  .prefs-options input:checked+span{background:Highlight;color:HighlightText;forced-color-adjust:none}
+  .prefs-options input:focus-visible+span{outline:2px solid CanvasText}
+}
+"#;

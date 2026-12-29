@@ -142,7 +142,7 @@ def ready():
     if RF:
         check(post(path,{"name":"bench","password":PW})[0]==303,"RattleForge login failed")
         check(post("/new",{"name":"example","visibility":"private","initial":"main"})[0]==303,"RattleForge fixture repository failed")
-        st,b=post("/tokens",{});check(st==200,"RattleForge Git token failed")
+        st,b=post("/tokens",{"name":"Benchmark"});check(st==200,"RattleForge Git token failed")
         values=[x["value"] for x in Form(b).inputs if "readonly" in x and x.get("value")]
         check(len(values)==1,"Ambiguous Git token")
         token=values[0]

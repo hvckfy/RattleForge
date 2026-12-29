@@ -132,20 +132,10 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
         let query = req.query_values().map_err(|_| Error::BadRequest)?;
         return views::join(&viewer, &value(&query, "invite")?);
     }
-    if path == "/ssh" {
-        let form = req.form_values().map_err(|_| Error::BadRequest)?;
-        let id = optional(&form, "remove")?;
-        if id.is_empty() {
-            state.access.add_ssh_key(token, &value(&form, "key")?).map_err(access)?;
-        } else {
-            let key_id = id.parse::<i64>().map_err(|_| Error::BadRequest)?;
-            state.access.remove_ssh_key(token, key_id).map_err(access)?;
-        }
-        return go("/settings");
+    if matches!(path,"/ssh"|"/tokens"|"/revoke"|"/settings") {
+        return crate::credentials::account(&viewer,req,path,post);
     }
-    if path == "/users" || path == "/tokens" || path == "/revoke" || path == "/settings" {
-        return views::account(&viewer, path, post);
-    }
+    if path == "/users" {return views::users(&viewer,post);}
     if path == "/notifications" {return crate::inbox::show(&viewer,req,post);}
     if path == "/activity" { return crate::activity::show(&viewer, req, post); }
     if path == "/personal" { return crate::account_ui::personal(&viewer,req,post); }
@@ -211,7 +201,7 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     app.get(b"/editor.js", |_, _| Response::binary(Status::Ok, b"text/javascript; charset=utf-8", crate::editor::JS.as_bytes().to_vec()))?;
     app.get(b"/board.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::board_ui::SCRIPT.as_bytes().to_vec()))?;
     app.get(b"/history.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::history::JS.as_bytes().to_vec()))?;
-    let css = [style::CSS, crate::history::CSS, crate::board_css::CSS, crate::pipeline_ui::CSS, crate::account_ui::CSS].join("\n").into_bytes();
+    let css = [style::CSS, crate::history::CSS, crate::board_css::CSS, crate::pipeline_ui::CSS, crate::account_ui::CSS, crate::credentials::CSS, crate::i18n::APPEARANCE_CSS].join("\n").into_bytes();
     app.get(b"/style.css", move |_, _| Response::binary(Status::Ok, b"text/css; charset=utf-8", css.clone()))?;
     app.get(b"/forge-mark.svg", |_, _| Response::binary(Status::Ok, b"image/svg+xml", crate::icons::FAVICON.as_bytes().to_vec()))?;
     let get = ["/personal","/avatar","/search","/:owner/:project/settings/board","/settings","/appearance","/notifications","/:owner/:project/explore","/:owner/:project/releases","/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/profile", "/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new", "/runners", "/server-runners",

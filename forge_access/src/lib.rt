@@ -2,7 +2,7 @@
 
 //! Closed-server accounts and repository access. Share one Access per server.
 //! SQLite owns the clock. Only keyed digests of bearer tokens enter the DB.
-//! The three list methods collect all rows in memory under BEGIN IMMEDIATE.
+//! The list methods collect all rows in memory under BEGIN IMMEDIATE.
 //! Queries page to stay below Fang's row limit. Budget for the whole list
 //! when sizing a server and keep one Access shared across requests.
 mod accounts;
@@ -47,6 +47,18 @@ pub struct Repo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member { pub name: String, pub write: bool }
+
+/// Display metadata only. The bearer value is returned once at issuance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitToken { pub id: i64, pub name: String }
+
+fn credential_name(name: &str) -> Result<&str, Error> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 64 || name.chars().any(|c| c.is_control()) {
+        return Err(Error::Invalid);
+    }
+    Ok(trimmed)
+}
 
 /// Shared spelling for project URLs and Git transports.
 pub fn valid_project_path(owner: &str, name: &str) -> bool {

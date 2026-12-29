@@ -15,17 +15,18 @@ pub(crate) fn migrate(db: &mut Connection) -> Result<(), Error> {
         PRIMARY KEY(user_id,repo_id,oid)) STRICT", &[])?;
     tx.execute("CREATE INDEX IF NOT EXISTS rf_push_days ON rf_push_commits(user_id,day)", &[])?;
     let versions = tx.query("SELECT version FROM rf_access_schema", &[])?;
-    match versions.as_slice() {
-        [] => {
-            install_accounts(&mut tx)?;
-            install_ssh(&mut tx)?;
+    let version = match versions.as_slice() {
+        [] => 0,
+        [v] => match v.as_slice() {
+            [Value::Integer(n)] if *n >= 1 && *n <= 4 => *n,
+            _ => return Err(Error::Unavailable),
         },
-        [v] if matches!(v.as_slice(), [Value::Integer(1)]) => install_ssh(&mut tx)?,
-        [v] if matches!(v.as_slice(), [Value::Integer(2)]) => (),
-        [v] if matches!(v.as_slice(), [Value::Integer(3)]) => return Ok(tx.commit()?),
         _ => return Err(Error::Unavailable),
-    }
-    install_profiles(&mut tx)?;
+    };
+    if version < 1 { install_accounts(&mut tx)?; }
+    if version < 2 { install_ssh(&mut tx)?; }
+    if version < 3 { install_profiles(&mut tx)?; }
+    if version < 4 { install_credentials(&mut tx)?; }
     tx.commit()?;
     Ok(())
 }
@@ -131,6 +132,33 @@ fn install_profiles(tx: &mut Transaction<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+fn install_credentials(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    // The old primary key was user_id. Keep that ID and digest for each
+    // existing client. AUTOINCREMENT prevents an old form revoking a new token.
+    tx.execute("CREATE TABLE rf_previous_git_tokens AS SELECT user_id,digest FROM rf_git_tokens", &[])?;
+    tx.execute("DROP TABLE rf_git_tokens", &[])?;
+    tx.execute("CREATE TABLE rf_git_tokens(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES rf_users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 64),
+        digest BLOB NOT NULL UNIQUE CHECK(length(digest)=32)
+    ) STRICT", &[])?;
+    tx.execute("INSERT INTO rf_git_tokens(id,user_id,name,digest)
+        SELECT user_id,user_id,'HTTPS #'||user_id,digest FROM rf_previous_git_tokens", &[])?;
+    tx.execute("DROP TABLE rf_previous_git_tokens", &[])?;
+    tx.execute("CREATE INDEX rf_git_owner ON rf_git_tokens(user_id,id)", &[])?;
+
+    // Keep the SSH table and its high-water ID intact, including deleted
+    // bindings. The forced command and existing key importers use it directly.
+    tx.execute("CREATE TABLE rf_ssh_key_names(
+        key_id INTEGER PRIMARY KEY REFERENCES rf_ssh_keys(id) ON DELETE CASCADE,
+        name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 64)
+    ) STRICT", &[])?;
+    tx.execute("INSERT INTO rf_ssh_key_names(key_id,name) SELECT id,'SSH #'||id FROM rf_ssh_keys", &[])?;
+    tx.execute("UPDATE rf_access_schema SET version=4 WHERE version=3", &[])?;
+    Ok(())
+}
+
 #[test]
 fn upgrades_existing_accounts_without_rebuilding_their_tables() {
     let mut db = Connection::memory(0).unwrap();
@@ -142,7 +170,57 @@ fn upgrades_existing_accounts_without_rebuilding_their_tables() {
         tx.commit().unwrap();
     }
     migrate(&mut db).unwrap();
-    assert_eq!(db.query("SELECT version FROM rf_access_schema", &[]).unwrap()[0][0], Value::Integer(3));
+    assert_eq!(db.query("SELECT version FROM rf_access_schema", &[]).unwrap()[0][0], Value::Integer(4));
     assert_eq!(db.query("SELECT name FROM rf_users", &[]).unwrap()[0][0], Value::Text(String::from("sam")));
     assert!(db.query("SELECT id FROM rf_ssh_keys", &[]).unwrap().is_empty());
+}
+
+#[test]
+fn upgrades_v2_and_v3_credentials_without_rotating_or_reusing_ids() {
+    for version in [2, 3] {
+        let mut db = Connection::memory(0).unwrap();
+        let mut tx = db.transaction().unwrap();
+        tx.execute("CREATE TABLE rf_access_schema(version INTEGER PRIMARY KEY) STRICT", &[]).unwrap();
+        install_accounts(&mut tx).unwrap();
+        install_ssh(&mut tx).unwrap();
+        if version == 3 { install_profiles(&mut tx).unwrap(); }
+        tx.execute("INSERT INTO rf_users(id,name,password_hash,admin) VALUES(7,'sam',zeroblob(97),1)", &[]).unwrap();
+        tx.execute("INSERT INTO rf_repos(owner_id,name,private,ready) VALUES(7,'Test',1,1)", &[]).unwrap();
+        let (session, session_tag) = crate::issue(&crate::TokenKey::import(&[1; 32]).unwrap()).unwrap();
+        let (git, git_tag) = crate::issue(&crate::TokenKey::import(&[3; 32]).unwrap()).unwrap();
+        tx.execute("INSERT INTO rf_sessions(digest,user_id,expires) VALUES(?,7,unixepoch()+600)", &[session_tag]).unwrap();
+        tx.execute("INSERT INTO rf_git_tokens(user_id,digest) VALUES(7,?)", &[git_tag]).unwrap();
+        let key = format!("AAAAC3NzaC1lZDI1NTE5AAAAI{}", "C".repeat(43));
+        let other = format!("AAAAC3NzaC1lZDI1NTE5AAAAI{}", "D".repeat(43));
+        tx.execute("INSERT INTO rf_ssh_keys(id,user_id,body) VALUES(11,7,?),(22,7,?)",
+            &[crate::text(&key), crate::text(&other)]).unwrap();
+        tx.execute("DELETE FROM rf_ssh_keys WHERE id=22", &[]).unwrap();
+        tx.commit().unwrap();
+
+        if version == 3 {
+            // A late DDL failure must roll back the token table replacement too.
+            db.execute("CREATE TABLE rf_ssh_key_names(dummy INTEGER)", &[]).unwrap();
+            assert!(migrate(&mut db).is_err());
+            assert_eq!(db.query("SELECT version FROM rf_access_schema", &[]).unwrap()[0][0], Value::Integer(3));
+            assert!(db.query("SELECT id FROM rf_git_tokens", &[]).is_err());
+            db.execute("DROP TABLE rf_ssh_key_names", &[]).unwrap();
+        }
+        let a = crate::Access::open(db, &[1; 32], &[2; 32], &[3; 32]).unwrap();
+        assert!(a.git_repo("sam", &git, "sam", "Test").unwrap().write);
+        assert_eq!(a.git_tokens(&session).unwrap(), vec![crate::GitToken { id: 7, name: String::from("HTTPS #7") }]);
+        a.db.lock().unwrap().execute("INSERT INTO rf_ssh_keys(user_id,body) VALUES(7,?)", &[crate::text(&other)]).unwrap();
+        let keys = a.ssh_keys(&session).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].id, 11);
+        assert_eq!(keys[0].name, "SSH #11");
+        assert_eq!(keys[0].public_key, format!("ssh-ed25519 {}", key));
+        assert_eq!(keys[1].id, 23);
+        assert_eq!(keys[1].name, "SSH #23");
+        a.remove_ssh_key(&session, 11).unwrap();
+        assert_eq!(a.ssh_keys(&session).unwrap(), vec![keys[1].clone()]);
+        let fresh = a.issue_git_token(&session, "Office").unwrap();
+        a.revoke_git_token(&session, 7).unwrap();
+        assert_eq!(a.git_repo("sam", &git, "sam", "Test"), Err(Error::Denied));
+        assert!(a.git_repo("sam", &fresh, "sam", "Test").unwrap().write);
+    }
 }

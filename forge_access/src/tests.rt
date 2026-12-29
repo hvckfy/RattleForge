@@ -80,8 +80,8 @@ fn reservations_visibility_membership_and_git_share_the_same_rules() {
     let (a, admin) = server();
     a.register(&a.invite(&admin).unwrap(), "dev-1", PASSWORD).unwrap();
     let owner = a.login("dev-1", PASSWORD).unwrap();
-    let git = a.issue_git_token(&admin).unwrap();
-    let owner_git = a.issue_git_token(&owner).unwrap();
+    let git = a.issue_git_token(&admin, " Laptop ").unwrap();
+    let owner_git = a.issue_git_token(&owner, "Desktop").unwrap();
     let name = "RattleForge";
     for bad in ["", ".", "..", "repo..name", ".git", "repo.Git", "a/b", "a\\b", "a\0b", "-a", "a b"] {
         assert_eq!(a.create_repo(&owner, bad, true), Err(Error::Invalid));
@@ -127,14 +127,46 @@ fn reservations_visibility_membership_and_git_share_the_same_rules() {
     assert_eq!(a.user(&git), Err(Error::Denied));
     assert_eq!(a.git_repo("admin", &admin, "dev-1", "Shared.v1"), Err(Error::Denied));
     assert_eq!(a.git_repo("dev-1", &git, "dev-1", "Shared.v1"), Err(Error::Denied));
-    let fresh = a.issue_git_token(&admin).unwrap();
-    assert_eq!(a.git_repo("admin", &git, "dev-1", "Shared.v1"), Err(Error::Denied));
+    let fresh = a.issue_git_token(&admin, "Laptop").unwrap();
+    let tokens = a.git_tokens(&admin).unwrap();
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(tokens[0].name, "Laptop");
+    assert_eq!(tokens[1].name, "Laptop");
+    assert_eq!(a.git_tokens(&owner).unwrap().len(), 1);
+    assert_eq!(a.revoke_git_token(&owner, tokens[1].id), Err(Error::Denied));
+    assert_eq!(a.revoke_git_token(&admin, 0), Err(Error::Invalid));
+    assert!(!a.git_repo("admin", &git, "dev-1", "Shared.v1").unwrap().write);
     assert!(!a.git_repo("admin", &fresh, "dev-1", "Shared.v1").unwrap().write);
-    a.revoke_git_token(&admin).unwrap();
+    a.revoke_git_token(&admin, tokens[1].id).unwrap();
     assert_eq!(a.git_repo("admin", &fresh, "dev-1", "Shared.v1"), Err(Error::Denied));
+    assert!(!a.git_repo("admin", &git, "dev-1", "Shared.v1").unwrap().write);
+    let next = a.issue_git_token(&admin, "Laptop").unwrap();
+    assert!(a.git_tokens(&admin).unwrap()[1].id > tokens[1].id);
+    assert_eq!(a.revoke_git_token(&admin, tokens[1].id), Err(Error::Denied));
+    assert!(!a.git_repo("admin", &next, "dev-1", "Shared.v1").unwrap().write);
+    assert!(a.git_repo("dev-1", &owner_git, "dev-1", name).unwrap().write);
     let stale = a.invite_repo(&owner, "dev-1", name, true).unwrap();
     let new_owner = a.user(&admin).unwrap().id;
     a.db.lock().unwrap().execute("UPDATE rf_repos SET owner_id=? WHERE id=?",
         &[Value::Integer(new_owner), Value::Integer(reserved.id)]).unwrap();
     assert_eq!(a.join_repo(&owner, &stale), Err(Error::Denied));
+}
+
+#[test]
+fn credential_names_count_characters_and_reject_controls_before_trimming() {
+    let (a, admin) = server();
+    let public = format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{}", "C".repeat(43));
+    let too_long = "ё".repeat(65);
+    for bad in ["", "  ", "pc\0x", "\tlaptop", "server\n", "a\u{85}b", too_long.as_str()] {
+        assert_eq!(a.issue_git_token(&admin, bad), Err(Error::Invalid));
+        assert_eq!(a.add_ssh_key(&admin, bad, &public), Err(Error::Invalid));
+    }
+    assert!(a.git_tokens(&admin).unwrap().is_empty());
+    assert!(a.ssh_keys(&admin).unwrap().is_empty());
+    let name = "ё".repeat(64);
+    let padded = format!("  {}  ", name);
+    a.issue_git_token(&admin, &padded).unwrap();
+    a.add_ssh_key(&admin, &padded, &public).unwrap();
+    assert_eq!(a.git_tokens(&admin).unwrap()[0].name, name);
+    assert_eq!(a.ssh_keys(&admin).unwrap()[0].name, name);
 }

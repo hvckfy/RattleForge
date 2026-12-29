@@ -108,6 +108,29 @@ pub const NAVIGATION: &str = r#"
      if(search){search.focus();search.select();}else location.assign('/search');
    }
  },true);
+ document.addEventListener('DOMContentLoaded',()=>{
+   const pane=document.querySelector('.issued-token');
+   if(!pane)return;
+   const field=pane.querySelector('input'), copy=pane.querySelector('button');
+   window.addEventListener('pagehide',()=>{
+     field.value='';field.removeAttribute('value');pane.remove();
+   },{once:true});
+   if(!navigator.clipboard)return;
+   copy.hidden=false;
+   copy.addEventListener('click',async()=>{
+     try{await navigator.clipboard.writeText(field.value);}
+     catch{field.focus();field.select();return;}
+     const label=copy.title;
+     copy.title=copy.dataset.success;
+     copy.setAttribute('aria-label',copy.title);
+     copy.dataset.copied='';
+     copy.disabled=true;
+     setTimeout(()=>{
+       copy.title=label;copy.setAttribute('aria-label',label);
+       delete copy.dataset.copied;copy.disabled=false;
+     },1600);
+   });
+ },{once:true});
  const desktop=matchMedia('(min-width:851px) and (hover:hover) and (pointer:fine)');
  let next;
  try {
@@ -198,8 +221,12 @@ pub fn home(v: &Viewer, mine: bool, req: &Request) -> Reply {
     let query = req.query_values().map_err(|_| Error::BadRequest)?;
     let search = optional(&query, "q")?.to_ascii_lowercase();
     let title = if mine { crate::i18n::s(en, "Мои репозитории", "My repositories") } else { crate::i18n::s(en, "Репозитории", "Repositories") };
-    let mut body = format!(r#"<div class="between"><h1>{}</h1><a class="btn primary" href="/new">{ui_0}</a></div>
-<form class="row"><input type="search" aria-label="{ui_1}" name="q" placeholder="{ui_2}" value="{}"><button>{ui_3}</button></form>"#, title, h(&search), ui_0=crate::i18n::s(en,"Создать репозиторий","Create repository"), ui_1=crate::i18n::s(en,"Поиск","Search"), ui_2=crate::i18n::s(en,"Поиск по владельцу или названию","Search by owner or repository"), ui_3=crate::i18n::s(en,"Найти","Search"));
+    let create=crate::i18n::s(en,"Создать репозиторий","Create repository");
+    let label=crate::i18n::s(en,"Поиск","Search");
+    let mut body = format!(r#"<div class="section-add"><h1>{}</h1><a class="square-action primary" href="/new" aria-label="{create}" title="{create}">{}</a></div>
+<form class="row find-inline"><input type="search" aria-label="{label}" name="q" placeholder="{}" value="{}">{}</form>"#,
+        title,crate::icons::icon("plus"),crate::i18n::s(en,"Поиск по владельцу или названию","Search by owner or repository"),
+        h(&search),icon_button("find",label));
     let mut count = 0;
     let items=crate::account_ui::preferences(&v.state.db,v.user.id)?;
     let mut repos=v.state.access.repos(v.token).map_err(access)?;
@@ -222,50 +249,29 @@ pub fn secret(label: &str, text: &str) -> String {
     format!(r#"<label class="notice">{}<input readonly value="{}"></label>"#, h(label), h(text))
 }
 
-pub fn account(v: &Viewer, path: &str, post: bool) -> Reply {
+pub fn icon_button(kind:&str,label:&str)->String{
+    let label=h(label);
+    let class=match kind{"plus"=>"primary","trash"=>"remove-icon",_=>"quiet-icon"};
+    format!(r#"<button type="submit" class="square-action {0}" aria-label="{1}" title="{1}">{2}</button>"#,
+        class,label,crate::icons::icon(kind))
+}
+
+pub fn users(v: &Viewer, post: bool) -> Reply {
     let en = v.en;
     let auth = &v.state.access;
-    if path == "/users" {
-        if !v.user.admin { return Err(Error::Forbidden); }
-        let mut body = String::from(crate::i18n::s(en, r#"<div class="between"><h1>Пользователи</h1>
-<form method="post" action="/users"><button class="primary">Создать приглашение</button></form></div>"#, r#"<div class="between"><h1>Users</h1>
-<form method="post" action="/users"><button class="primary">Create invitation</button></form></div>"#));
-        if post {
-            let code = auth.invite(v.token).map_err(access)?;
-            body.push_str(&secret(crate::i18n::s(en, "Ссылка на одну регистрацию · действует 24 часа", "Single-use registration link · valid for 24 hours"),
-                &format!("{}/register?invite={}", v.state.origin, url(&code))));
-        }
-        for u in auth.users(v.token).map_err(access)? {
-            body.push_str(&format!(r#"<div class="item"><a href="{}"><b>{}</b></a><small>{}</small></div>"#,
-                profile(&u.name), h(&u.name), if u.admin { crate::i18n::s(en, "Администратор", "Administrator") } else { crate::i18n::s(en, "Пользователь", "User") }));
-        }
-        return page(v, None, crate::i18n::s(en, "Пользователи", "Users"), &body);
+    if !v.user.admin { return Err(Error::Forbidden); }
+    let title=crate::i18n::s(en,"Пользователи","Users");
+    let mut body=format!(r#"<div class="section-add"><h1>{}</h1>
+<form method="post" action="/users">{}</form></div>"#,title,
+        icon_button("plus",crate::i18n::s(en,"Создать приглашение","Create invitation")));
+    if post {
+        let code = auth.invite(v.token).map_err(access)?;
+        body.push_str(&secret(crate::i18n::s(en, "Ссылка на одну регистрацию · действует 24 часа", "Single-use registration link · valid for 24 hours"),
+            &format!("{}/register?invite={}", v.state.origin, url(&code))));
     }
-    if path == "/settings" {
-        let mut body = String::from(crate::i18n::s(en, r#"<form action="/ssh" method="post" class="stack">
-<label>Открытый ключ Ed25519<input name="key" placeholder="ssh-ed25519 AAAA…" required autocomplete="off"></label>
-<button class="primary">Добавить ключ</button></form>"#, r#"<form action="/ssh" method="post" class="stack">
-<label>Ed25519 public key<input name="key" placeholder="ssh-ed25519 AAAA…" required autocomplete="off"></label>
-<button class="primary">Add key</button></form>"#));
-        for key in auth.ssh_keys(v.token).map_err(access)? {
-            body.push_str(&format!(r#"<form class="item" method="post" action="/ssh"><code>{}</code>
-<button name="remove" value="{}">{}</button></form>"#, h(&key.public_key), key.id, crate::i18n::s(en,"Удалить","Delete")));
-        }
-        return crate::settings::account_page(v, path, &body);
+    for u in auth.users(v.token).map_err(access)? {
+        body.push_str(&format!(r#"<div class="item"><a href="{}"><b>{}</b></a><small>{}</small></div>"#,
+            profile(&u.name), h(&u.name), if u.admin { crate::i18n::s(en, "Администратор", "Administrator") } else { crate::i18n::s(en, "Пользователь", "User") }));
     }
-    let mut body = String::from(crate::i18n::s(en, r#"
-<p>Введите свой логин и используйте токен вместо пароля. Выпуск нового токена сразу отзывает старый.</p>
-<div class="row"><form method="post" action="/tokens"><button class="primary">Выпустить токен</button></form>
-<form method="post" action="/revoke"><button>Отозвать токен</button></form></div>"#, r#"
-<p>Use your username and a token instead of a password. Issuing a new token immediately revokes the old one.</p>
-<div class="row"><form method="post" action="/tokens"><button class="primary">Issue token</button></form>
-<form method="post" action="/revoke"><button>Revoke token</button></form></div>"#));
-    if path == "/revoke" {
-        auth.revoke_git_token(v.token).map_err(access)?;
-        body.push_str(crate::i18n::s(en, "<p>Токен отозван.</p>", "<p>Token revoked.</p>"));
-    } else if post {
-        let token = auth.issue_git_token(v.token).map_err(access)?;
-        body.push_str(&secret(crate::i18n::s(en, "Скопируйте токен сейчас. Он показывается один раз.", "Copy the token now. It is only shown once."), &token));
-    }
-    crate::settings::account_page(v, "/tokens", &body)
+    page(v, None, title, &body)
 }

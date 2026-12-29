@@ -148,8 +148,8 @@ pub fn search(v:&Viewer,req:&Request)->Reply{
     let q=optional(&req.query_values().map_err(|_|Error::BadRequest)?,"q")?;
     let rows=search_rows(&v.state.db,v.user.id,&q)?;
     let title=s(en,"Поиск","Search");
-    let mut html=format!(r#"<h1>{}</h1><form action="/search" class="quick-find"><input type="search" aria-label="{}" name="q" value="{}" placeholder="{}" maxlength="200" autofocus><button>{}</button></form>"#,
-        title,title,h(&q),s(en,"Репозитории, задачи и запросы на слияние","Repositories, issues and pull requests"),s(en,"Найти","Find"));
+    let mut html=format!(r#"<h1>{}</h1><form action="/search" class="quick-find"><input type="search" aria-label="{}" name="q" value="{}" placeholder="{}" maxlength="200" autofocus>{}</form>"#,
+        title,title,h(&q),s(en,"Репозитории, задачи и запросы на слияние","Repositories, issues and pull requests"),crate::views::icon_button("find",s(en,"Найти","Find")));
     if !q.trim().is_empty(){
         if rows.is_empty(){html.push_str(s(en,"<p>Ничего не найдено</p>","<p>No results</p>"));}
         for r in rows{

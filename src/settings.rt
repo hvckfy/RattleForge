@@ -29,7 +29,7 @@ pub fn account_page(v: &Viewer, active: &str, body: &str) -> Reply {
     for (path, label) in [
         ("/personal",s(v.en,"Профиль","Profile")),
         ("/settings", s(v.en, "SSH-ключи", "SSH keys")),
-        ("/tokens", s(v.en, "HTTPS-токен", "HTTPS token")),
+        ("/tokens", s(v.en, "HTTPS-токены", "HTTPS tokens")),
         ("/mcp-token", s(v.en, "Токен MCP", "MCP token")),
         ("/password", s(v.en, "Пароль", "Password")),
         ("/appearance", s(v.en, "Язык и тема", "Language and theme")),

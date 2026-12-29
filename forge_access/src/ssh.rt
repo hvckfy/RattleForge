@@ -1,12 +1,12 @@
 #![dialect(Rust)]
 
-use crate::{Access, Error, Repo, one, text, valid_project_path};
+use crate::{Access, Error, Repo, credential_name, one, text, valid_project_path};
 use crate::projects::repo_row;
 use fang_sqlite::{Connection, Value};
 use std::fs;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SshKey { pub id: i64, pub public_key: String }
+pub struct SshKey { pub id: i64, pub name: String, pub public_key: String }
 
 /// Check the exact SSH wire framing without accepting authorized_keys options.
 /// 4 + 11 + 4 + 32 bytes encode to 68 symbols. The two remaining bits of
@@ -32,11 +32,13 @@ fn key_body(line: &str) -> Result<&str, Error> {
 }
 
 impl Access {
-    pub fn add_ssh_key(&self, session: &str, public_key: &str) -> Result<(), Error> {
+    pub fn add_ssh_key(&self, session: &str, name: &str, public_key: &str) -> Result<(), Error> {
+        let name = credential_name(name)?;
         let body = key_body(public_key)?;
         self.as_user(session, |tx, user| {
             tx.execute("INSERT INTO rf_ssh_keys(user_id,body) VALUES(?,?)",
                 &[Value::Integer(user.id), text(body)])?;
+            tx.execute("INSERT INTO rf_ssh_key_names(key_id,name) VALUES(last_insert_rowid(),?)", &[text(name)])?;
             Ok(())
         })
     }
@@ -46,13 +48,15 @@ impl Access {
             let mut keys = Vec::new();
             let mut after = 0i64;
             loop {
-                let rows = tx.query("SELECT id,body FROM rf_ssh_keys WHERE user_id=? AND id>? ORDER BY id LIMIT 256",
+                let rows = tx.query("SELECT k.id,k.body,coalesce(n.name,'SSH #'||k.id)
+                    FROM rf_ssh_keys k LEFT JOIN rf_ssh_key_names n ON n.key_id=k.id
+                    WHERE k.user_id=? AND k.id>? ORDER BY k.id LIMIT 256",
                     &[Value::Integer(user.id), Value::Integer(after)])?;
                 for row in &rows {
                     match row.as_slice() {
-                        [Value::Integer(id), Value::Text(body)] if valid_ed25519(body) => {
+                        [Value::Integer(id), Value::Text(body), Value::Text(name)] if valid_ed25519(body) => {
                             after = *id;
-                            keys.push(SshKey { id: *id, public_key: format!("ssh-ed25519 {}", body) });
+                            keys.push(SshKey { id: *id, name: name.clone(), public_key: format!("ssh-ed25519 {}", body) });
                         },
                         _ => return Err(Error::Unavailable),
                     }
@@ -81,9 +85,9 @@ fn existing(path: &str) -> Result<Connection, Error> {
     if !metadata.is_file() || metadata.is_symlink() { return Err(Error::Unavailable); }
     let mut db = Connection::file(path, 1500)?;
     let versions = db.query("SELECT version FROM rf_access_schema", &[])?;
-    // Schema 3 only adds profile tables; SSH still reads the schema 2 tables.
+    // The SSH helper reads the same binding and membership tables in v2–v4.
     let version = one(&versions)?;
-    if !matches!(version, [Value::Integer(2)]) && !matches!(version, [Value::Integer(3)]) {
+    if !matches!(version, [Value::Integer(n)] if *n >= 2 && *n <= 4) {
         return Err(Error::Unavailable);
     }
     Ok(db)
@@ -150,12 +154,13 @@ mod tests {
         let sam = a.login("sam", "reader-passphrase").unwrap();
         let b = body("C");
         let key = format!("ssh-ed25519 {}", b);
-        a.add_ssh_key(&sam, &format!("{} laptop", key)).unwrap();
-        assert_eq!(a.add_ssh_key(&admin, &key), Err(Error::Conflict));
+        a.add_ssh_key(&sam, " Office ", &format!("{} laptop", key)).unwrap();
+        assert_eq!(a.add_ssh_key(&admin, "Office", &key), Err(Error::Conflict));
         assert!(a.ssh_keys(&admin).unwrap().is_empty());
         let keys = a.ssh_keys(&sam).unwrap();
         assert_eq!(keys.len(), 1);
         let id = keys[0].id;
+        assert_eq!(keys[0].name, "Office");
         assert_eq!(keys[0].public_key, key);
         assert_eq!(a.remove_ssh_key(&admin, id), Err(Error::Denied));
         let repo = a.create_repo(&admin, "Private", true).unwrap();
@@ -177,9 +182,10 @@ mod tests {
         assert!(resolve(&mut a.db.lock().unwrap(), id, &b, "admin", "Private").unwrap().write);
         a.remove_ssh_key(&sam, id).unwrap();
         assert_eq!(lookup(&mut a.db.lock().unwrap(), &b).unwrap(), None);
-        a.add_ssh_key(&sam, &key).unwrap();
+        a.add_ssh_key(&sam, "New", &key).unwrap();
         let fresh = a.ssh_keys(&sam).unwrap()[0].id;
         assert_ne!(fresh, id);
+        assert_eq!(a.ssh_keys(&sam).unwrap()[0].name, "New");
         assert_eq!(resolve(&mut a.db.lock().unwrap(), id, &b, "admin", "Private"), Err(Error::Denied));
         a.remove_member(&admin, "admin", "Private", "sam").unwrap();
         assert_eq!(resolve(&mut a.db.lock().unwrap(), fresh, &b, "admin", "Private"), Err(Error::Denied));

@@ -25,6 +25,7 @@ mod icons;
 mod edit_file;
 mod editor;
 mod settings;
+mod credentials;
 mod mcp;
 mod mcp_profile;
 mod mcp_reader;

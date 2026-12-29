@@ -27,8 +27,9 @@ fn main() -> io::Result<()> {
     access.publish_repo(&owner, repo.id).unwrap();
     let invitation = access.invite_repo(&owner, "owner", "demo", false).unwrap();
     access.join_repo(&reader, &invitation).unwrap();
-    let writer_token = access.issue_git_token(&owner).unwrap();
-    let reader_token = access.issue_git_token(&reader).unwrap();
+    let writer_token = access.issue_git_token(&owner,"Writer").unwrap();
+    let reader_token = access.issue_git_token(&reader,"Reader").unwrap();
+    let reader_id=access.git_tokens(&reader).unwrap()[0].id;
 
     let mut app = App::new();
     app.configure(ServerConfig {
@@ -47,7 +48,7 @@ fn main() -> io::Result<()> {
             let mut action = [0u8; 1];
             while let Ok(1) = io::stdin().read(&mut action) {
                 if action[0] != b'r' { break; }
-                access.revoke_git_token(&reader).unwrap();
+                access.revoke_git_token(&reader,reader_id).unwrap();
                 println!("revoked");
                 io::stdout().flush().unwrap();
             }

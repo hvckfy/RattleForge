@@ -15,7 +15,7 @@ import tempfile
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from smoke import PRIVATE, check, readonly_value
+from smoke import PRIVATE, Controls, check, readonly_value
 
 
 HOST = "127.0.0.1"
@@ -154,13 +154,40 @@ def exercise(root, server, origin, port, password):
     request("/new", {"name": "Demo.v1", "visibility": "private"}, redirect=PRIVATE)
     url = origin + PRIVATE + ".git"
     check(url in request(PRIVATE), "Incorrect HTTPS clone URL")
-    owner_token = readonly_value(request("/tokens", {}))
+    def discovery(token, expected):
+        client = HTTPSConnection(HOST, port, timeout=15, context=context)
+        try:
+            auth = base64.b64encode(("alice:" + token).encode("ascii")).decode("ascii")
+            client.request("GET", PRIVATE + ".git/info/refs?service=git-upload-pack",
+                           headers={"Authorization":"Basic " + auth, "Connection":"close"})
+            reply = client.getresponse()
+            reply.read()
+            check(reply.status == expected, "Unexpected HTTPS token state")
+        finally:
+            client.close()
+
+    first = request("/tokens", {"name":"Notebook"})
+    spare_token = readonly_value(first)
+    spare_id = Controls(first).value("remove")
+    second = request("/tokens", {"name":"Workstation"})
+    owner_token = readonly_value(second)
+    check(spare_token not in second and spare_token != owner_token, "Token not independently issued")
+    page = request("/tokens")
+    check(all(label in page for label in ("Notebook","Workstation"))
+          and owner_token not in page and spare_token not in page, "HTTPS token list exposed a value or lost a label")
+    discovery(spare_token, 200)
+    discovery(owner_token, 200)
+    request("/revoke", {"remove":spare_id}, redirect="/tokens")
+    page = request("/tokens")
+    check("Notebook" not in page and "Workstation" in page, "Wrong token removed")
+    discovery(spare_token, 401)
+    discovery(owner_token, 200)
     invitation = urlsplit(readonly_value(request("/users", {})))
     check(invitation.path == "/register", "Missing registration link")
     owner_cookie = headers.pop("Cookie")
     request("/register", {"name": "bob", "password": secrets.token_hex(18),
                           "invite": parse_qs(invitation.query)["invite"][0]}, redirect="/")
-    writer_token = readonly_value(request("/tokens", {}))
+    writer_token = readonly_value(request("/tokens", {"name":"Laptop"}))
     headers["Cookie"] = owner_cookie
     with closing(sqlite3.connect((root / "forge.db").as_uri() + "?mode=ro", uri=True)) as db:
         repo, = db.execute("SELECT id FROM rf_repos WHERE name='Demo.v1'").fetchone()

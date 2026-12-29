@@ -1,6 +1,7 @@
 """Linux HTTP smoke test. Run with python3 tests/smoke.py bazel-bin/rattleforge."""
 
 import argparse
+import base64
 from contextlib import contextmanager
 from html.parser import HTMLParser
 from html import unescape
@@ -311,6 +312,43 @@ def projects(owner, member, root):
     member.request(PRIVATE + "/issues", status=404)
     check(PRIVATE in owner.request("/?q=dEmO"), "Repository search lost a case-insensitive match")
     check(PRIVATE not in owner.request("/?q=shared"), "Search returned an unrelated project")
+
+
+def git_settings(owner, member):
+    page = owner.request("/appearance")
+    check(page.count('type="radio" name="language"') == 2 and
+          page.count('type="radio" name="theme"') == 3, "Missing language or theme switches")
+    check('select name="language"' not in page and 'select name="theme"' not in page, "Old preference selects")
+    def fixture():
+        raw = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + secrets.token_bytes(32)
+        return "ssh-ed25519 " + base64.b64encode(raw).decode("ascii")
+
+    one, two = fixture(), fixture()
+    owner.request("/ssh", {"name":" ", "key":one}, status=422)
+    owner.request("/ssh", {"name":"A <one>", "key":one}, redirect="/settings")
+    key_id = Controls(owner.request("/settings")).value("remove")
+    owner.request("/ssh", {"name":"Station B", "key":two}, redirect="/settings")
+    listing = owner.request("/settings")
+    check("A &lt;one&gt;" in listing and "Station B" in listing and one in listing and two in listing,
+          "Named SSH keys missing")
+    check(listing.count('class="rf-icon rf-trash"') == 2 and 'class="rf-icon rf-plus"' in listing,
+          "Key controls must be per row")
+    member.request("/ssh", {"remove":key_id}, status=403)
+    owner.request("/ssh", {"remove":key_id}, redirect="/settings")
+    remaining = owner.request("/settings")
+    check(one not in remaining and two in remaining, "Removal affected another SSH key")
+    owner.request("/tokens", {"name":" "}, status=422)
+    owner.request("/tokens", {"name":"x"*65}, status=422)
+    page = owner.request("/tokens", {"name":"Build <team>"})
+    secret = readonly_value(page)
+    ident = Controls(page).value("remove")
+    member.request("/revoke", {"remove":ident}, status=403)
+    owner.request("/revoke", {}, status=400)
+    owner.request("/revoke", {"remove":ident}, origin=None, status=403)
+    listing = owner.request("/tokens")
+    check("Build &lt;team&gt;" in listing and secret not in listing, "Expected named, single-display HTTPS token")
+    owner.request("/revoke", {"remove":ident}, redirect="/tokens")
+    check("Build &lt;team&gt;" not in owner.request("/tokens"), "Named token was not revoked")
 
 
 def project_generation(owner):
@@ -857,6 +895,7 @@ def main():
         password = secrets.token_hex(18)
         with running(binary, root, password):
             owner, member = accounts(password)
+            git_settings(owner, member)
             projects(owner, member, root)
             check('name="email"' in owner.request("/activity"), "Activity form missing")
             profile = owner.request("/profile")
