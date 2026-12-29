@@ -253,6 +253,14 @@ jobs:
     create_id = json.loads(request(api, key, create))["id"]
     request(api, key, {"op": "update", "release": create_id, "notes": "CI draft"})
     asset = f"{files}?release={create_id}&name=build.bin"
+    # A Git client can remove the tag while its pipeline remains live.
+    # Neither a metadata write nor a streamed upload may commit at that point.
+    git(root, "push", "origin", f":refs/tags/{tag}")
+    request(api, key, {"op": "update", "release": create_id, "notes": "stale"}, status=409)
+    request(asset, key, text, digest=digest, status=409)
+    git(root, "push", "origin", f"{tip}:refs/tags/{tag}")
+    current = json.loads(request(f"{api}?release={create_id}", release))
+    check(current["notes"] == "CI draft" and not current["files"], "Stale publisher committed data")
     request(asset, key, text, digest=digest, status=204)
     check(request(asset, key) == text, "Publisher upload differs")
     action = {"op": "attach", "release": create_id, "name": "out.zip", "run": package["id"]}
