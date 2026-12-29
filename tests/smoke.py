@@ -323,6 +323,9 @@ def git_settings(owner, member):
         raw = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + secrets.token_bytes(32)
         return "ssh-ed25519 " + base64.b64encode(raw).decode("ascii")
 
+    form = owner.request("/settings").split('action="/ssh"', 1)[1].split('</form>', 1)[0]
+    check(form.index('name="key"') < form.index('class="credential-input"') <
+          form.index('name="name"') < form.index('rf-plus'), "SSH key must be above the name and add button")
     one, two = fixture(), fixture()
     owner.request("/ssh", {"name":" ", "key":one}, status=422)
     owner.request("/ssh", {"name":"A <one>", "key":one}, redirect="/settings")

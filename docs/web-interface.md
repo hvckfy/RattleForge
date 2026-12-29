@@ -40,8 +40,8 @@ run explanations and API or webhook tokens. See [Actions and benchmarks](actions
 Use **+** beside the input to submit. Hover over an icon for its label.
 Keyboard users can press Tab to focus a control, then Enter to activate it.
 
-- In **Settings → SSH keys**, enter a device name, paste the complete
-  `ssh-ed25519` public key on the next line and press **+**. The table shows
+- In **Settings → SSH keys**, paste the complete `ssh-ed25519` public key
+  in the top field, enter a device name below it and press **+**. The table shows
   the saved name and public key. An optional trailing SSH comment is discarded.
   Never paste a private key.
 - In **Settings → HTTPS tokens**, type a name and press **+**. Copy the
