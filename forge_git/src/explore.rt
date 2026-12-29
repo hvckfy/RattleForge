@@ -85,6 +85,17 @@ pub fn delete_branch(repo: &str, branch: &str, expected: &str) -> Result<(), Err
     Ok(())
 }
 
+/// Delete only the observed ref. An annotated tag must match the tag
+/// object's ID, not the commit that the object points to.
+pub fn delete_tag(repo: &str, tag: &str, expected: &str) -> Result<(), Error> {
+    if !valid_branch(tag) || !valid_oid(expected) { return Err(Error::InvalidInput); }
+    let input = format!("start\0delete refs/tags/{}\0{}\0prepare\0commit\0", tag, expected);
+    let mut cmd = repository(repo)?;
+    cmd.arg(b"update-ref").arg(b"--stdin").arg(b"-z").arg(b"--no-deref").stdin(rattle_process::Stdio::Pipe);
+    crate::process::run_input(&cmd, input.as_bytes(), 128)?;
+    Ok(())
+}
+
 pub fn create_ref(repo:&str,tag:&str,branch:&str,oid:&str,is_tag:bool) -> Result<(),Error> {
     let kind=if is_tag {"tags"}else{"heads"};
     if !valid_branch(tag) || !valid_branch(branch) || !valid_oid(oid) {return Err(Error::InvalidInput);}

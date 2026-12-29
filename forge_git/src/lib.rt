@@ -7,7 +7,7 @@
 mod activity;
 mod edit;
 mod explore;
-pub use explore::{explore, protect, protected, protected_refs, create_ref, create_tag, delete_branch};
+pub use explore::{explore, protect, protected, protected_refs, create_ref, create_tag, delete_branch, delete_tag};
 mod history;
 pub use history::{visible_commit, revision_diff, revision_info, archive, create_at, comparison_base};
 mod parse;
@@ -163,9 +163,31 @@ fn list_refs(repo: &str, prefix: &[u8]) -> Result<Vec<Branch>, Error> {
 }
 
 pub fn resolve(repo: &str, branch: &str) -> Result<String, Error> {
-    if !validate::branch(branch.as_bytes()) { return Err(Error::InvalidInput); }
-    let mut name = String::from("refs/heads/");
-    name.push_str(branch);
+    literal_ref(repo, "refs/heads/", branch)
+}
+
+/// Read the tag ref once and peel that immutable object, even if a concurrent
+/// push later moves the ref. A tag on a tree or blob has no release commit.
+pub fn tag_revision(repo: &str, tag: &str) -> Result<(String, Option<String>), Error> {
+    let oid = literal_ref(repo, "refs/tags/", tag)?;
+    let mut cmd = repository(repo)?;
+    cmd.arg(b"rev-parse").arg(b"--verify").arg(format!("{}^{{commit}}",oid).as_bytes());
+    let commit = match run(&cmd, 65) {
+        Ok(raw) => {
+            let hash = parse::line(&raw)?;
+            if !valid_oid(hash) { return Err(Error::InvalidData); }
+            Some(hash.to_string())
+        }
+        Err(Error::Git) => None,
+        Err(e) => return Err(e),
+    };
+    Ok((oid, commit))
+}
+
+fn literal_ref(repo: &str, prefix: &str, value: &str) -> Result<String, Error> {
+    if !validate::branch(value.as_bytes()) { return Err(Error::InvalidInput); }
+    let mut name = String::from(prefix);
+    name.push_str(value);
     let mut cmd = repository(repo)?;
     cmd.arg(b"show-ref").arg(b"--verify").arg(b"--hash").arg(name.as_bytes());
     let raw = run(&cmd, 65)?;

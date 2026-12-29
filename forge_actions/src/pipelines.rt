@@ -17,6 +17,9 @@ pub fn install(db:&mut Connection)->Result<(),Error>{
         "CREATE TRIGGER IF NOT EXISTS rf_drop_release_token AFTER UPDATE OF state,attempt ON rf_runs
          WHEN NEW.state!='running' OR OLD.attempt!=NEW.attempt BEGIN
          DELETE FROM rf_release_tokens WHERE run=NEW.id; END",
+        "CREATE TABLE IF NOT EXISTS rf_runner_capacity(
+         runner INTEGER PRIMARY KEY REFERENCES rf_runners(id) ON DELETE CASCADE,
+         ceiling INTEGER NOT NULL CHECK(ceiling BETWEEN 1 AND 16)) STRICT",
         "CREATE TABLE IF NOT EXISTS rf_runner_power(
          runner INTEGER PRIMARY KEY REFERENCES rf_runners(id) ON DELETE CASCADE,
          revision INTEGER NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),

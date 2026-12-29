@@ -180,6 +180,100 @@ jobs:
     runner_post("finish" + next_lease + "&success=1", 204, worker)
     tick(db, root)
     request(api, release, {"op": "attach", "release": rid, "run": build["id"], "name": "build.zip"})
+    # A tag pipeline grants its approved publisher one release and one input
+    # artifact. The unrelated manual build has the same SHA, deliberately.
+    post_runners = project_target(PRIVATE + "/runners", str(repo))
+    code = readonly_value(owner.request(post_runners, {"action": "invite", "label": "publisher", "slots": "1"}))
+    pair = runner_post("register", 200, body={"name": "publish-test", "code": code})
+    target, = db.execute("SELECT id FROM rf_runners WHERE repo_id=? AND name='publish-test'", (repo,)).fetchone()
+    owner.request(post_runners, {"action": "approve", "id": target, "confirmation": pair["confirmation"]},
+                  redirect=PRIVATE + "/runners")
+    publisher = pair["token"]
+    config = """triggers: {tag: {pattern: 'v*'}}
+environments: [prod]
+protected_tags: ['v*']
+jobs:
+  package: {runner: linux, run: build, artifacts: [out]}
+  publish:
+    needs: [package]
+    runner: publisher
+    on: [tag]
+    environment: prod
+    approval: required
+    api_scope: release
+    import_artifacts: true
+    target: %d
+    run: "sh publish.sh"
+""" % target
+    owner.request(post_runs, {"op": "apply", "arg": config}, redirect=actions)
+    tick(db, root)
+    check("Saved" in owner.request(actions), "Tag pipeline rejected")
+    tag = "v1.0.0-test"
+    git(root, "push", "origin", f"{tip}:refs/tags/{tag}")
+    tick(db, root)
+    pipe, state = db.execute("SELECT id,status FROM rf_ci_pipes WHERE repo=? AND event='tag' AND ref=?",
+                             (repo, tag)).fetchone()
+    if state == "approval":
+        owner.request(post_runs, {"op": "approve", "arg": pipe}, redirect=actions)
+        tick(db, root)
+    package = runner_post("claim?pipeline=1", 200, worker)
+    pkg_lease = f"?id={package['id']}&attempt={package['attempt']}"
+    runner_post("api-token" + pkg_lease + "&scope=release", 403, worker)
+    pkg_token = runner_post("job-token" + pkg_lease, 200, worker)["token"]
+    request("/_runner/blob" + pkg_lease + "&kind=artifact", pkg_token, bundle, digest=checksum, status=204)
+    runner_post("finish" + pkg_lease + "&success=1", 204, worker)
+    tick(db, root)
+    runner_post("claim?pipeline=1&api=1", 204, publisher)
+    owner.request(post_runs, {"op": "approve", "arg": pipe}, redirect=actions)
+    tick(db, root)
+    runner_post("claim?pipeline=1", 204, publisher)
+    pub = runner_post("claim?pipeline=1&api=1", 200, publisher)
+    pub_lease = f"?id={pub['id']}&attempt={pub['attempt']}"
+    runner_post("job-token" + pub_lease, 403, publisher)
+    read = runner_post("job-token" + pub_lease + "&readonly=1", 200, publisher)["token"]
+    dl = "/_runner/blob" + pub_lease + "&kind=artifact"
+    request(dl, read, bundle, status=403)
+    request(dl + f"&source={build['id']}", read, status=403)
+    check(request(dl + f"&source={package['id']}", read) == bundle, "Protected input missing")
+    issue = "api-token" + pub_lease + "&scope=release"
+    previous = runner_post(issue, 200, publisher)["token"]
+    key = runner_post(issue, 200, publisher)["token"]
+    request(api, previous, status=403)
+    request(api, read, status=403)
+    check(json.loads(request(api, key)) == [], "Unrelated releases visible to publisher")
+    request(f"{api}?release={rid}", key, status=404)
+    request(first_url, key, status=403)
+    request(f"{files}?release={rid}&name=extra.bin", key, text, status=403)
+    request(api, key, {"op": "publish", "release": rid, "state": "draft"}, status=403)
+    request(api, key, {"op": "update", "release": rid, "notes": "other"}, status=403)
+    request(api, key, first, status=403)
+    create = {"op": "create", "tag": tag, "sha": tip}
+    request(api, key, dict(create, sha="a" * 40), status=403)
+    request(api, key, dict(create, branch="main"), status=403)
+    create_id = json.loads(request(api, key, create))["id"]
+    request(api, key, {"op": "update", "release": create_id, "notes": "CI draft"})
+    asset = f"{files}?release={create_id}&name=build.bin"
+    request(asset, key, text, digest=digest, status=204)
+    check(request(asset, key) == text, "Publisher upload differs")
+    action = {"op": "attach", "release": create_id, "name": "out.zip", "run": package["id"]}
+    request(api, key, dict(action, run=build["id"]), status=403)
+    request(api, key, dict(action, release=rid), status=403)
+    request(api, key, action)
+    request(api, key, {"op": "publish", "release": create_id, "state": "latest"})
+    index = json.loads(request(api, key))
+    check(index == [{"id": create_id, "tag": tag, "sha": tip, "state": "latest"}], "Publisher index scope")
+    check(json.loads(request(api + f"?before={create_id}&limit=1", release))[0]["id"] == browser_draft["id"],
+          "Release cursor ignored")
+    request(api + "?limit=51", release, status=400)
+    runner_post("finish" + pub_lease + "&success=1", 204, publisher)
+    request(api, key, status=403)
+    request(asset, key, status=403)
+    runner_post(issue, 403, publisher)
+    tick(db, root)
+    owner.request(post_runners, {"action": "revoke", "id": target}, redirect=PRIVATE + "/runners")
+    refs = readonly_value(owner.request(post_runs, {"op": "key", "event": "refs"}))
+    request("/api/v1/tags/delete", refs, {"name": tag, "sha": tip}, status=409)
+    owner.request(post_runs, {"op": "revoke", "event": "refs"}, redirect=actions + "?tab=settings")
     with db:
         db.execute("UPDATE rf_files SET expires=0 WHERE repo=?", (repo,))
     collect(db, root)
