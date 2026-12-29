@@ -11,8 +11,9 @@ pub fn install(db: &mut Connection) -> Result<(), Error> {
     if let Some(row) = versions.first() {
         if versions.len() != 1 { return Err(Error::Database); }
         match row.as_slice() {
-            [Value::Integer(1)] => install_board(&mut tx)?,
-            [Value::Integer(2)] => (),
+            [Value::Integer(1)] => { install_board(&mut tx)?; workflows(&mut tx)?; }
+            [Value::Integer(2)] => workflows(&mut tx)?,
+            [Value::Integer(3)] => (),
             _ => return Err(Error::Database),
         }
         tx.commit()?;
@@ -39,7 +40,49 @@ pub fn install(db: &mut Connection) -> Result<(), Error> {
     tx.execute("CREATE INDEX rf_issue_thread ON rf_issue_comments(repo_id,number,id)", &[])?;
     tx.execute("INSERT INTO rf_work_schema(version) VALUES(1)", &[])?;
     install_board(&mut tx)?;
+    workflows(&mut tx)?;
     tx.commit()?;
+    Ok(())
+}
+
+// Do not rebuild rf_issues: its dependents include comments and inbox
+// triggers. The checked v2 stage stays inert. Assignments and arbitrary stage
+// IDs live in a one-to-one extension, independent of the legacy constraint.
+fn workflows(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    for sql in [
+        "CREATE TABLE rf_issue_state(
+            repo_id INTEGER NOT NULL, number INTEGER NOT NULL, stage TEXT NOT NULL,
+            assignee_id INTEGER REFERENCES rf_users(id) ON DELETE SET NULL, labels TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(repo_id,number),
+            FOREIGN KEY(repo_id,number) REFERENCES rf_issues(repo_id,number) ON UPDATE CASCADE ON DELETE CASCADE) STRICT",
+        "INSERT INTO rf_issue_state(repo_id,number,stage) SELECT repo_id,number,stage FROM rf_issues",
+        "CREATE INDEX rf_issue_stages ON rf_issue_state(repo_id,stage)",
+        "CREATE TABLE rf_board_config(
+            repo INTEGER PRIMARY KEY REFERENCES rf_repos(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL CHECK(revision>0), initial TEXT NOT NULL DEFAULT 'todo') STRICT",
+        "CREATE TABLE rf_board_stages(
+            repo INTEGER NOT NULL REFERENCES rf_board_config(repo) ON DELETE CASCADE,
+            position INTEGER NOT NULL, key TEXT NOT NULL, name TEXT NOT NULL, closed INTEGER NOT NULL CHECK(closed IN (0,1)),
+            PRIMARY KEY(repo,key), UNIQUE(repo,position)) STRICT",
+        "CREATE TABLE rf_board_rules(
+            repo INTEGER NOT NULL REFERENCES rf_board_config(repo) ON DELETE CASCADE,
+            position INTEGER NOT NULL, event TEXT NOT NULL, source TEXT NOT NULL, destination TEXT NOT NULL,
+            PRIMARY KEY(repo,event,source), UNIQUE(repo,position),
+            FOREIGN KEY(repo,destination) REFERENCES rf_board_stages(repo,key)) STRICT",
+        "CREATE TABLE rf_board_links(
+            repo INTEGER NOT NULL, issue INTEGER NOT NULL, branch TEXT NOT NULL, pr INTEGER NOT NULL CHECK(pr>=0),
+            oid TEXT NOT NULL, linked INTEGER NOT NULL DEFAULT 1, finished INTEGER NOT NULL DEFAULT 0,
+            run_floor INTEGER NOT NULL, pipe_floor INTEGER NOT NULL, marker TEXT NOT NULL DEFAULT '',
+            last_event TEXT NOT NULL DEFAULT '', PRIMARY KEY(repo,issue),
+            FOREIGN KEY(repo,issue) REFERENCES rf_issues(repo_id,number) ON DELETE CASCADE) STRICT",
+        "INSERT INTO rf_board_config(repo,revision) SELECT repo_id,revision FROM rf_work_board",
+        "INSERT INTO rf_board_stages(repo,position,key,name,closed)
+            SELECT repo_id,instr(ordering,'0')-1,'todo',todo,0 FROM rf_work_board UNION ALL
+            SELECT repo_id,instr(ordering,'1')-1,'doing',doing,0 FROM rf_work_board UNION ALL
+            SELECT repo_id,instr(ordering,'2')-1,'done',done,1 FROM rf_work_board",
+        "DROP TABLE rf_work_board",
+        "UPDATE rf_work_schema SET version=3 WHERE version=2",
+    ] { tx.execute(sql, &[])?; }
     Ok(())
 }
 

@@ -1,0 +1,73 @@
+use crate::i18n::s;
+use crate::views::{self,base,h};
+use crate::web::{Viewer,Reply,go};
+use fang::{ApplicationError as Error, MultipartError, MultipartLimits, Request, Status};
+use forge_access::Repo;
+use forge_work as work;
+
+fn submitted(req:&Request)->Result<(i64,String),Error>{
+    let limits=MultipartLimits{fields:2,files:0,field_bytes:18432,file_bytes:0,total_bytes:24576};
+    let fields=match req.multipart(&limits){
+        Ok(parts)=>parts.into_iter().map(|p|(p.name,p.data)).collect::<Vec<_>>(),
+        Err(MultipartError::MediaType)=>req.form_pairs().map_err(|_|Error::BadRequest)?,
+        Err(_)=>return Err(Error::BadRequest),
+    };
+    let (mut revision,mut source)=(None,None);
+    for (name,data) in fields{
+        let value=String::from_utf8(data).map_err(|_|Error::BadRequest)?;
+        match name.as_slice(){
+            b"revision" if revision.is_none() && value.bytes().all(|b|b.is_ascii_digit())=>
+                revision=Some(value.parse::<i64>().map_err(|_|Error::BadRequest)?),
+            b"yaml" if source.is_none()=>source=Some(value.replace("\r\n","\n")),
+            _=>return Err(Error::BadRequest),
+        }
+    }
+    Ok((revision.ok_or(Error::BadRequest)?,source.ok_or(Error::BadRequest)?))
+}
+
+pub fn page(v:&Viewer,repo:&Repo,req:&Request,post:bool)->Reply{
+    if repo.owner!=v.user.name || !repo.write{return Err(Error::Forbidden);}
+    let path=format!("{}/settings/board",base(repo));
+    let en=v.en;
+    let mut db=work::open(&v.state.db).map_err(|_|Error::ServiceUnavailable)?;
+    if post{
+        if req.query_u64(b"repo_id").map_err(|_|Error::BadRequest)?!=Some(repo.id as u64){
+            return Err(Error::Conflict);
+        }
+        let (revision,source)=submitted(req)?;
+        let result=work::parse_board(&source).and_then(|cfg|
+            work::configure_board(&mut db,v.user.id,repo.id,revision,&cfg));
+        let (status,hint)=match result {
+            Ok(())=>return go(&path),
+            Err(work::Error::Conflict)=>(Status::Conflict,s(en,
+                "Настройки изменились. Скопируйте свой YAML и обновите доску.",
+                "Settings changed. Copy your YAML and reload the board.")),
+            Err(work::Error::Invalid)=>(Status::UnprocessableContent,s(en,
+                "Проверьте YAML, этапы и переходы. Перед удалением этапа перенесите из него все задачи.",
+                "Check the YAML, stages and transitions. Move all issues out before removing a stage.")),
+            Err(work::Error::Database)=>return Err(Error::ServiceUnavailable),
+            _=>return Err(Error::NotFound),
+        };
+        let title=s(en,"Доска не сохранена","Board not saved");
+        let body=format!(r#"<main class="auth"><h1>{}</h1><p>{}</p><textarea readonly rows="16">{}</textarea>
+<a href="{}">{}</a></main>"#,title,hint,h(&source),h(&path),s(en,"К настройкам","Back to settings"));
+        return views::document(v.display,status,title,&body);
+    }
+    let cfg=work::board(&mut db,v.user.id,repo.id).map_err(|_|Error::ServiceUnavailable)?;
+    let mut html=crate::settings::repo_tabs(en,repo,"board");
+    html.push_str(&format!(r#"<form id="board-config" method="post" enctype="multipart/form-data" action="{}?repo_id={}">
+<input name="revision" type="hidden" value="{}">
+<div class="between"><h2>{}</h2><div class="issue-view" id="board-mode" hidden>
+<button type="button" aria-pressed="false">{}</button><button type="button" aria-pressed="true">YAML</button></div></div>
+<div id="board-builder" hidden></div>
+<textarea name="yaml" aria-label="YAML" rows="20" spellcheck="false" wrap="off">{}</textarea>
+<p role="alert" hidden></p>
+<div class="row"><button class="primary">{}</button>
+<div class="row" id="board-transfer" hidden>
+<button type="button">{}</button><input type="file" accept=".yml,.yaml" hidden>
+<button type="button">{}</button></div></div></form><script src="/board.js" defer></script>"#,
+        h(&path),repo.id,cfg.revision,s(en,"Задачи и доска","Issues and board"),
+        s(en,"Конструктор","Builder"),h(&work::yaml(&cfg)),s(en,"Сохранить","Save"),
+        s(en,"Импорт YAML","Import YAML"),s(en,"Скачать YAML","Download YAML")));
+    views::page(v,Some(repo),s(en,"Настройки репозитория","Repository settings"),&html)
+}

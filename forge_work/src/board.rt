@@ -1,0 +1,202 @@
+#![dialect(Rust)]
+
+//! A board is a projection of issue state. Portable settings never contain
+//! issue numbers, assignments, credentials or scheduler cursors.
+use crate::{Error,require_owner,require_write,version,text};
+use fang_sqlite::{Connection,Value};
+
+#[derive(Debug,PartialEq,Eq)]
+pub struct Board {
+    pub initial: String,
+    pub stages: Vec<Stage>,
+    pub rules: Vec<Rule>,
+    pub revision: i64,
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub struct Stage {
+    pub key: String,
+    pub name: String,
+    pub closed: bool,
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub struct Rule {
+    pub event: String,
+    pub source: String,
+    pub destination: String,
+}
+
+pub(crate) fn valid_key(key: &str) -> bool {
+    !key.is_empty() && key.len()<=32 && key!="any" && key.as_bytes()[0].is_ascii_lowercase() &&
+    key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b==b'_' || b==b'-')
+}
+
+fn valid(cfg: &Board) -> bool {
+    if cfg.stages.len()<2 || cfg.stages.len()>12 || !cfg.stages.iter().any(|c|c.key==cfg.initial && !c.closed) ||
+        !cfg.stages.iter().any(|c|c.closed) || cfg.rules.len()>48 {return false;}
+    for (i,c) in cfg.stages.iter().enumerate() {
+        if !valid_key(&c.key) || c.name.len()>128 || c.name.trim()!=c.name ||
+            c.name.chars().any(|ch|ch.is_control()) ||
+            (c.name.is_empty() && !matches!(c.key.as_str(),"todo"|"doing"|"done")) ||
+            cfg.stages[..i].iter().any(|prev|prev.key==c.key) {return false;}
+    }
+    for (i,r) in cfg.rules.iter().enumerate(){
+        if !matches!(r.event.as_str(),"push"|"pr_opened"|"pr_merged"|"pr_closed"|"ci_started"|"ci_success"|"ci_failed") ||
+            !cfg.stages.iter().any(|c|c.key==r.destination) ||
+            (r.source!="any" && !cfg.stages.iter().any(|c|c.key==r.source)) ||
+            r.source==r.destination ||
+            cfg.rules[..i].iter().any(|prev|prev.event==r.event && prev.source==r.source) {return false;}
+    }
+    true
+}
+
+// Deliberately bounded block YAML. Strings with punctuation use YAML single
+// quotes, where a literal apostrophe is doubled. Never evaluate tags/aliases.
+fn scalar(line:&str, prefix:&str)->Result<String,Error>{
+    let value=line.strip_prefix(prefix).ok_or(Error::Invalid)?;
+    if value.starts_with('\'') && value.ends_with('\'') && value.len()>=2 {
+        let v=&value[1..value.len()-1];
+        if v.replace("''","").contains('\''){return Err(Error::Invalid);}
+        return Ok(v.replace("''","'"));
+    }
+    if value.is_empty() || value.trim()!=value ||
+        value.bytes().any(|b| b<128 && !b.is_ascii_alphanumeric() && !matches!(b,b'-'|b'_'|b' ')) {
+        return Err(Error::Invalid);
+    }
+    Ok(String::from(value))
+}
+
+pub fn parse_board(source:&str)->Result<Board,Error>{
+    if source.len()>16384 {return Err(Error::Invalid);}
+    let lines:Vec<&str>=source.lines().filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#')).collect();
+    if lines.len()<3 || lines[0]!="version: 1" || lines[2]!="stages:" {return Err(Error::Invalid);}
+    let mut cfg=Board{initial:scalar(lines[1],"initial: ")?,revision:0,stages:Vec::new(),rules:Vec::new()};
+    let mut i=3;
+    while i+2<lines.len() && lines[i].starts_with("  - id: ") {
+        let key=scalar(lines[i],"  - id: ")?;
+        let name=scalar(lines[i+1],"    name: ")?;
+        let closed=match lines[i+2] {
+            "    closed: true"=>true,
+            "    closed: false"=>false,
+            _=>return Err(Error::Invalid),
+        };
+        cfg.stages.push(Stage{key,name,closed});
+        i+=3;
+    }
+    if i<lines.len() {
+        if lines[i]=="rules: []" && i+1==lines.len() {i+=1;}
+        else if lines[i]=="rules:" && i+1<lines.len() {i+=1;}
+        else {return Err(Error::Invalid);}
+    }
+    while i+2<lines.len() {
+        cfg.rules.push(Rule{event:scalar(lines[i],"  - event: ")?,source:scalar(lines[i+1],"    from: ")?,
+            destination:scalar(lines[i+2],"    to: ")?});
+        i+=3;
+    }
+    if i!=lines.len() || !valid(&cfg){return Err(Error::Invalid);}
+    Ok(cfg)
+}
+
+pub fn yaml(cfg:&Board)->String{
+    let mut out=format!("version: 1\ninitial: '{}'\nstages:\n",cfg.initial);
+    for c in &cfg.stages {
+        out.push_str(&format!("  - id: '{}'\n    name: '{}'\n    closed: {}\n",c.key,c.name.replace("'","''"),c.closed));
+    }
+    out.push_str(if cfg.rules.is_empty() {"rules: []\n"} else {"rules:\n"});
+    for r in &cfg.rules {
+        out.push_str(&format!("  - event: {}\n    from: '{}'\n    to: '{}'\n",r.event,r.source,r.destination));
+    }
+    out
+}
+
+pub fn configure_board(db:&mut Connection, viewer:i64, repo:i64, expected:i64, cfg:&Board)->Result<(),Error>{
+    if expected<0 || !valid(cfg) {return Err(Error::Invalid);}
+    let mut tx=db.transaction()?;
+    require_owner(&mut tx,viewer,repo)?;
+    let id=Value::Integer(repo);
+    let rows=tx.query("SELECT revision FROM rf_board_config WHERE repo=?", &[id.clone()])?;
+    let actual=match rows.first(){
+        Some(row)=>match row.as_slice(){[Value::Integer(n)]=>*n,_=>return Err(Error::Database)},
+        None=>0,
+    };
+    if actual!=expected {return Err(Error::Conflict);}
+    let next=expected.checked_add(1).ok_or(Error::Conflict)?;
+    tx.execute("INSERT INTO rf_board_config(repo,revision,initial) VALUES(?,?,?)
+        ON CONFLICT(repo) DO UPDATE SET revision=excluded.revision,initial=excluded.initial",&[id.clone(),Value::Integer(next),text(&cfg.initial)])?;
+    // When automation is enabled for the first time (or after being off),
+    // use the first poll as a baseline for existing links, never as an event.
+    if !cfg.rules.is_empty() && tx.query("SELECT 1 FROM rf_board_rules WHERE repo=? LIMIT 1",&[id.clone()])?.is_empty(){
+        tx.execute("UPDATE rf_board_links SET linked=2 WHERE repo=? AND finished=0",&[id.clone()])?;
+    }
+    tx.execute("DELETE FROM rf_board_rules WHERE repo=?",&[id.clone()])?;
+    tx.execute("DELETE FROM rf_board_stages WHERE repo=?",&[id.clone()])?;
+    for (i,c) in cfg.stages.iter().enumerate(){
+        tx.execute("INSERT INTO rf_board_stages(repo,position,key,name,closed) VALUES(?,?,?,?,?)",
+            &[id.clone(),Value::Integer(i as i64),text(&c.key),text(&c.name),Value::Integer(if c.closed{1}else{0})])?;
+    }
+    // Never hide cards if a stage was removed, including a concurrent move.
+    if !tx.query("SELECT 1 FROM rf_issue_state i WHERE i.repo_id=? AND NOT EXISTS
+        (SELECT 1 FROM rf_board_stages s WHERE s.repo=i.repo_id AND s.key=i.stage) LIMIT 1",&[id.clone()])?.is_empty(){
+        return Err(Error::Invalid);
+    }
+    for (i,r) in cfg.rules.iter().enumerate(){
+        tx.execute("INSERT INTO rf_board_rules(repo,position,event,source,destination) VALUES(?,?,?,?,?)",
+            &[id.clone(),Value::Integer(i as i64),text(&r.event),text(&r.source),text(&r.destination)])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+// The web handler resolves the requested ref through the local Git store.
+// PR ownership and the new assignee are rechecked under the same write lock.
+pub fn set_metadata(db:&mut Connection,viewer:i64,repo:i64,number:i64,expected:i64,
+    assignee:&str,labels:&str,branch:&str,oid:&str,pr:i64)->Result<(),Error>{
+    if number<=0 || expected<=0 || pr<0 || assignee.len()>128 || labels.len()>256 ||
+        labels.chars().any(|c|c.is_control()) || branch.len()>1024 || branch.chars().any(|c|c.is_control()) {
+        return Err(Error::Invalid);
+    }
+    let mut tags=Vec::new();
+    for label in labels.split(',') {
+        let label=label.trim();
+        if label.is_empty() || tags.contains(&label){continue;}
+        if label.len()>64 || tags.len()>=8{return Err(Error::Invalid);}
+        tags.push(label);
+    }
+    let normalized=tags.join(", ");
+    if normalized.len()>256{return Err(Error::Invalid);}
+    let mut tx=db.transaction()?;
+    require_write(&mut tx,viewer,repo)?;
+    if version(&mut tx,repo,number)?!=expected {return Err(Error::Conflict);}
+    let next=expected.checked_add(1).ok_or(Error::Conflict)?;
+    let id=Value::Integer(repo);
+    let n=Value::Integer(number);
+    let assigned=if assignee.is_empty(){Value::Null}else{
+        let users=tx.query("SELECT u.id FROM rf_users u JOIN rf_repos r ON r.id=?
+            WHERE u.name=? AND (u.id=r.owner_id OR EXISTS(
+                SELECT 1 FROM rf_members m WHERE m.repo_id=r.id AND m.user_id=u.id))",
+                &[id.clone(),text(assignee)])?;
+        match users.first().ok_or(Error::Invalid)?.as_slice(){
+            [Value::Integer(user)]=>Value::Integer(*user), _=>return Err(Error::Database),
+        }
+    };
+    if branch.is_empty(){
+        if pr!=0{return Err(Error::Invalid);}
+        tx.execute("DELETE FROM rf_board_links WHERE repo=? AND issue=?",&[id.clone(),n.clone()])?;
+    }else if tx.query("SELECT 1 FROM rf_board_links WHERE repo=? AND issue=? AND branch=? AND pr=?",
+        &[id.clone(),n.clone(),text(branch),Value::Integer(pr)])?.is_empty(){
+        if !matches!(oid.len(),40|64) || !oid.bytes().all(|b|b.is_ascii_hexdigit()) {return Err(Error::Invalid);}
+        if pr>0 && tx.query("SELECT 1 FROM rf_pulls WHERE repo_id=? AND number=? AND head_ref=? AND merged=0 AND closed=0",
+            &[id.clone(),Value::Integer(pr),text(branch)])?.is_empty(){return Err(Error::Invalid);}
+        // Snapshot high water marks, so a past job cannot move a newly linked issue.
+        tx.execute("INSERT OR REPLACE INTO rf_board_links(repo,issue,branch,pr,oid,run_floor,pipe_floor)
+            VALUES(?,?,?,?,?,(SELECT coalesce(max(id),0) FROM rf_runs),(SELECT coalesce(max(id),0) FROM rf_ci_pipes))",
+            &[id.clone(),n.clone(),text(branch),Value::Integer(pr),text(oid)])?;
+    }
+    tx.execute("UPDATE rf_issue_state SET assignee_id=?,labels=? WHERE repo_id=? AND number=?",
+        &[assigned,text(&normalized),id.clone(),n.clone()])?;
+    tx.execute("UPDATE rf_issues SET version=? WHERE repo_id=? AND number=?",
+        &[Value::Integer(next),id,n])?;
+    tx.commit()?;
+    Ok(())
+}

@@ -1,0 +1,251 @@
+pub const SCRIPT:&str=r###"
+(()=>{
+"use strict";
+// Dragging submits the same versioned form as keyboard and touch controls.
+let moving=null;
+function reset(){
+  if(moving) moving.classList.remove("dragging");
+  moving=null;
+  document.querySelectorAll(".board-column.dropping").forEach(c=>c.classList.remove("dropping"));
+}
+for(const card of document.querySelectorAll(".board-card")){
+  if(!card.querySelector("form.stage-switch")) continue;
+  card.draggable=true;
+  card.ondragstart=e=>{
+    if(e.target!==card) return;
+    moving=card;
+    e.dataTransfer.effectAllowed="move";
+    e.dataTransfer.setData("text/plain",card.querySelector("a").href);
+    card.classList.add("dragging");
+  };
+  card.ondragend=reset;
+}
+for(const column of document.querySelectorAll(".board-column")){
+  column.ondragover=e=>{
+    if(!moving || column.contains(moving)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect="move";
+    column.classList.add("dropping");
+  };
+  column.ondragleave=e=>{if(!column.contains(e.relatedTarget)) column.classList.remove("dropping")};
+  column.ondrop=e=>{
+    if(!moving || column.contains(moving)) return;
+    e.preventDefault();
+    const form=moving.querySelector("form.stage-switch");
+    const stage=column.dataset.stage;
+    reset();
+    const select=form.querySelector("select");
+    if(select){
+      select.value=stage;
+      if(select.value===stage) form.requestSubmit();
+    }else{
+      const button=[...form.querySelectorAll("button")].find(b=>b.value===stage);
+      if(button) form.requestSubmit(button);
+    }
+  };
+}
+
+const form=document.getElementById("board-config");
+if(!form) return;
+const en=document.documentElement.lang==="en",t=(ru,eng)=>en?eng:ru;
+const source=form.elements.yaml, builder=document.getElementById("board-builder");
+const alert=form.querySelector("[role=alert]"),mode=document.getElementById("board-mode");
+const transfer=document.getElementById("board-transfer");
+const defaults=new Map([["todo",t("К работе","To do")],["doing",t("В работе","In progress")],["done",t("Готово","Done")]]);
+const events=[
+  ["push",t("Обновилась ветка","Branch updated")],
+  ["pr_opened",t("Привязан открытый PR","Open PR linked")],
+  ["pr_merged",t("PR влит","PR merged")],
+  ["pr_closed",t("PR закрыт без слияния","PR closed without merge")],
+  ["ci_started",t("CI запущен","CI started")],
+  ["ci_success",t("CI прошёл","CI passed")],
+  ["ci_failed",t("CI завершился ошибкой","CI failed")]];
+const bytes=s=>new TextEncoder().encode(s).length;
+const size=t("Размер файла до 16 КиБ.","File limit is 16 KiB.");
+function check(ok,msg){if(!ok) throw Error(msg)}
+function report(msg=""){alert.textContent=msg;alert.hidden=!msg}
+function validate(c){
+  check(c.stages.length>=2 && c.stages.length<=12 && c.rules.length<=48,
+    t("Допустимо от 2 до 12 этапов и до 48 правил.","Use 2–12 stages and up to 48 rules."));
+  const keys=new Set();
+  for(const s of c.stages){
+    check(/^[a-z][a-z0-9_-]{0,31}$/.test(s.id) && s.id!=="any" && !keys.has(s.id),
+      t("Нужен уникальный ID латиницей. Например, review.","Use a unique lowercase ID such as review."));
+    check((s.name || defaults.has(s.id)) && s.name.trim()===s.name && bytes(s.name)<=128 &&
+          !/[\x00-\x1f\x7f-\x9f]/.test(s.name),
+      t("Проверьте название этапа (до 128 байт).","Check the stage name (up to 128 bytes)."));
+    keys.add(s.id);
+  }
+  check(c.stages.some(s=>s.id===c.initial && !s.closed) && c.stages.some(s=>s.closed),
+    t("Нужны открытый начальный этап и хотя бы один закрывающий.","Choose an open initial stage and at least one closing stage."));
+  const seen=new Set();
+  for(const r of c.rules){
+    const k=r.event+":"+r.from;
+    check(events.some(e=>e[0]===r.event) && (r.from==="any" || keys.has(r.from)) && keys.has(r.to) &&
+      r.from!==r.to && !seen.has(k),t("Проверьте этапы и события. Уберите повторы правил.","Check the stages and events. Remove duplicate rules."));
+    seen.add(k);
+  }
+  return c;
+}
+// Match forge_work::parse_board. The server independently verifies all fields.
+function parse(text){
+  check(bytes(text)<=16384,size);
+  const a=text.split(/\r?\n/).filter(l=>l.trim() && !l.trimStart().startsWith("#"));
+  let i=0;
+  function expect(ok){check(ok,t("Проверьте YAML в записи ","Check YAML at entry ")+i)}
+  function value(prefix){
+    const line=a[i++]||"";
+    expect(line.startsWith(prefix));
+    const v=line.slice(prefix.length);
+    if(/^'(?:[^']|'')*'$/.test(v))return v.slice(1,-1).replaceAll("''","'");
+    expect(/^[a-zA-Z0-9_ \u0080-\u{10ffff}-]+$/u.test(v) && v.trim()===v);
+    return v;
+  }
+  expect(a[i++]==="version: 1");
+  const initial=value("initial: "), stages=[],rules=[];
+  expect(a[i++]==="stages:");
+  while(i<a.length && a[i].startsWith("  - id: ")){
+    const id=value("  - id: "),name=value("    name: "),l=a[i++];
+    expect(l==="    closed: true"||l==="    closed: false");
+    stages.push({id,name,closed:l==="    closed: true"});
+  }
+  if(i<a.length){
+    const line=a[i++];
+    expect(line==="rules: []" ? i===a.length : line==="rules:" && i<a.length);
+  }
+  while(i<a.length)rules.push({event:value("  - event: "),from:value("    from: "),to:value("    to: ")});
+  return validate({initial,stages,rules});
+}
+function yaml(c){
+  const q=s=>"'"+s.replaceAll("'","''")+"'";
+  const lines=["version: 1","initial: "+q(c.initial),"stages:"];
+  for(const s of c.stages) lines.push("  - id: "+q(s.id),"    name: "+q(s.name),"    closed: "+s.closed);
+  lines.push(c.rules.length?"rules:":"rules: []");
+  for(const r of c.rules)lines.push("  - event: "+r.event,"    from: "+q(r.from),"    to: "+q(r.to));
+  return lines.join("\n")+"\n";
+}
+let cfg;
+function el(parent,tag,text="",cls=""){
+  const n=document.createElement(tag); n.textContent=text; n.className=cls;parent.append(n);return n;
+}
+function button(parent,text,title,cb,disabled=false){
+  const b=el(parent,"button",text);
+  b.type="button";b.title=title;b.setAttribute("aria-label",title);b.disabled=disabled;b.onclick=cb;
+}
+function pick(parent,label,options,selected,change){
+  const s=el(el(parent,"label",label),"select");
+  if(options!==events)s.className="cfg-target";
+  for(const [key,text] of options)s.add(new Option(text,key,false,key===selected));
+  s.onchange=()=>{change(s.value);sync()};
+}
+function sync(){source.value=yaml(cfg);report()}
+function redraw(){sync();render()}
+function render(){
+  builder.replaceChildren();
+  const list=cfg.stages.map(s=>[s.id,s.name||defaults.get(s.id)||s.id]);
+  const stages=el(builder,"section"),head=el(stages,"div","","between");
+  el(head,"h3",t("Этапы","Stages"));
+  pick(head,t("Новые задачи","New issues"),list,cfg.initial,id=>cfg.initial=id);
+  cfg.stages.forEach((s,i)=>{
+    const row=el(stages,"div","","cfg-stage");
+    const id=el(el(row,"label","ID"),"input");id.value=s.id;id.maxLength=32;id.spellcheck=false;
+    const name=el(el(row,"label",t("Название","Name")),"input");name.value=s.name;
+    name.placeholder=defaults.get(s.id)||t("Название этапа","Stage name");
+    name.maxLength=128;
+    name.oninput=()=>{s.name=name.value;sync()};
+    // Keep focus while typing and update every reference to this ID.
+    id.oninput=()=>{
+      const next=id.value,prev=s.id;
+      if(!/^[a-z][a-z0-9_-]{0,31}$/.test(next)||next==="any"||cfg.stages.some(x=>x!==s&&x.id===next)){
+        id.setCustomValidity(t("Проверьте ID этапа.","Check the stage ID."));return;
+      }
+      id.setCustomValidity("");
+      if(cfg.initial===prev)cfg.initial=next;
+      for(const r of cfg.rules){if(r.from===prev)r.from=next;if(r.to===prev)r.to=next}
+      s.id=next;sync();
+    };
+    function refresh(){
+      if(!id.validity.valid)return;
+      for(const select of builder.querySelectorAll("select.cfg-target")){
+        const option=select.options[i+(select.options[0]?.value==="any"?1:0)];
+        if(option){
+          option.value=s.id;option.textContent=s.name||defaults.get(s.id)||s.id;
+        }
+      }
+    }
+    id.onchange=refresh;name.onchange=refresh;
+    const box=el(el(row,"label",t("Закрывает","Closes"),"cfg-check"),"input");
+    box.type="checkbox";box.checked=s.closed;box.onchange=()=>{s.closed=box.checked;sync()};
+    const tools=el(row,"div","","cfg-tools");
+    function move(delta){cfg.stages.splice(i+delta,0,cfg.stages.splice(i,1)[0]);redraw()}
+    button(tools,"↑",t("Выше","Up"),()=>move(-1),i===0);
+    button(tools,"↓",t("Ниже","Down"),()=>move(1),i===list.length-1);
+    button(tools,"×",t("Удалить этап","Remove stage"),()=>{
+      if(s.id===cfg.initial||cfg.rules.some(r=>r.to===s.id||r.from===s.id)){
+        report(t("Этап используется в правилах или выбран начальным.","This stage is initial or used by a rule."));return;
+      }
+      cfg.stages.splice(i,1);redraw();
+    },list.length<=2);
+  });
+  const add=t("Добавить этап","Add stage");
+  button(stages,"+ "+add,add,()=>{
+    let n=1;while(cfg.stages.some(s=>s.id==="stage"+n))n++;
+    cfg.stages.push({id:"stage"+n,name:t("Этап ","Stage ")+n,closed:false});redraw();
+    stagesFocus();
+  },list.length>=12);
+  const rules=el(builder,"section");
+  el(rules,"h3",t("Автоматические переходы","Automatic moves"));
+  el(rules,"p",t("Привяжите к задаче ветку или PR. Правило для конкретного этапа важнее общего.",
+    "Link an issue to a branch or PR. A stage-specific rule wins over a general one."));
+  cfg.rules.forEach((r,i)=>{
+    const row=el(rules,"div","","cfg-rule");
+    pick(row,t("Событие","Event"),events,r.event,x=>r.event=x);
+    pick(row,t("Из","From"),[["any",t("Любой открытый","Any open stage")],...list],r.from,x=>r.from=x);
+    pick(row,t("В","To"),list,r.to,x=>r.to=x);
+    const tools=el(row,"div","","cfg-tools");
+    button(tools,"×",t("Удалить правило","Remove rule"),()=>{cfg.rules.splice(i,1);redraw()});
+  });
+  const addRule=t("Добавить правило","Add rule");
+  button(rules,"+ "+addRule,addRule,()=>{
+    const event=["pr_merged",...events.map(e=>e[0])].find(e=>!cfg.rules.some(r=>r.event===e&&r.from==="any"))||"push";
+    const dest=cfg.stages.find(s=>event==="pr_merged"?s.closed:!s.closed&&s.id!==cfg.initial);
+    cfg.rules.push({event,from:"any",to:dest?.id||cfg.initial});redraw();
+    builder.querySelector(".cfg-rule:last-of-type select").focus();
+  },cfg.rules.length>=48);
+}
+function stagesFocus(){builder.querySelector(".cfg-stage:last-of-type input").select()}
+function show(useBuilder){
+  if(useBuilder){
+    try{cfg=parse(source.value);render()}catch(e){report(e.message);return}
+  }
+  report();source.hidden=useBuilder;builder.hidden=!useBuilder;
+  mode.firstElementChild.setAttribute("aria-pressed",String(useBuilder));
+  mode.lastElementChild.setAttribute("aria-pressed",String(!useBuilder));
+}
+mode.hidden=false;
+mode.firstElementChild.onclick=()=>{if(builder.hidden)show(true)};
+mode.lastElementChild.onclick=()=>{if(source.hidden && form.reportValidity())show(false)};
+form.onsubmit=e=>{
+  try{parse(source.value)}catch(error){e.preventDefault();report(error.message)}
+};
+transfer.hidden=false;
+const file=transfer.querySelector("input");
+transfer.firstElementChild.onclick=()=>file.click();
+file.onchange=async()=>{
+  const selected=file.files[0];file.value="";
+  if(!selected)return;
+  try{
+    check(selected.size<=16384,size);
+    const text=await selected.text();
+    parse(text);source.value=text;show(!builder.hidden);
+  }catch(e){report(e.message)}
+};
+transfer.lastElementChild.onclick=()=>{
+  try{parse(source.value)}catch(e){report(e.message);return}
+  const link=document.createElement("a");
+  link.href=URL.createObjectURL(new Blob([source.value],{type:"text/yaml"}));link.download="board.yml";
+  link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+};
+show(true);
+})();
+"###;

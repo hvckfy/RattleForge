@@ -7,11 +7,11 @@ use super::*;
 fn fixture() -> Connection {
     let mut db = Connection::memory(0).unwrap();
     db.execute("CREATE TABLE rf_users(id INTEGER PRIMARY KEY,name TEXT)", &[]).unwrap();
-    db.execute("CREATE TABLE rf_repos(id INTEGER PRIMARY KEY)", &[]).unwrap();
+    db.execute("CREATE TABLE rf_repos(id INTEGER PRIMARY KEY,owner_id INTEGER DEFAULT 1)", &[]).unwrap();
     db.execute("CREATE TABLE rf_visible(viewer_id INTEGER,id INTEGER,can_write INTEGER,
         PRIMARY KEY(viewer_id,id))", &[]).unwrap();
     db.execute("INSERT INTO rf_users VALUES(1,'alex'),(2,'sam'),(3,'lee')", &[]).unwrap();
-    db.execute("INSERT INTO rf_repos VALUES(11),(12)", &[]).unwrap();
+    db.execute("INSERT INTO rf_repos(id) VALUES(11),(12)", &[]).unwrap();
     db.execute("INSERT INTO rf_visible VALUES(1,11,1),(1,12,1),(2,11,1),(3,11,0)", &[]).unwrap();
     install(&mut db).unwrap();
     db
@@ -140,4 +140,134 @@ fn counter_exhaustion_and_unknown_schema_fail_closed() {
     assert_eq!(get(&mut db, 1, 11, i64::MAX).unwrap().stage, "todo");
     db.execute("UPDATE rf_work_schema SET version=99", &[]).unwrap();
     assert_eq!(install(&mut db), Err(Error::Database));
+}
+
+const WORKFLOW:&str="version: 1
+initial: 'review'
+stages:
+  - id: 'todo'
+    name: ''
+    closed: false
+  - id: 'review'
+    name: 'Проверка: team''s turn'
+    closed: false
+  - id: 'done'
+    name: 'Closed'
+    closed: true
+rules:
+  - event: push
+    from: 'any'
+    to: 'review'
+  - event: pr_merged
+    from: 'review'
+    to: 'done'
+";
+
+#[test]
+fn workflow_round_trip_and_concurrent_writes(){
+    let mut db=fixture();
+    let sample=parse_board(WORKFLOW).unwrap();
+    assert_eq!(yaml(&sample),WORKFLOW);
+    let default=board(&mut db,1,11).unwrap();
+    assert_eq!(parse_board(&yaml(&default)),Ok(default));
+    assert_eq!(configure_board(&mut db,2,11,0,&sample),Err(Error::Denied));
+    configure_board(&mut db,1,11,0,&sample).unwrap();
+    assert_eq!(configure_board(&mut db,1,11,0,&sample),Err(Error::Conflict));
+    let live=board(&mut db,3,11).unwrap();
+    assert_eq!(live.revision,1);
+    assert_eq!(yaml(&live),WORKFLOW);
+    create(&mut db,1,11,"New work","").unwrap();
+    assert_eq!(get(&mut db,1,11,1).unwrap().stage,"review");
+    assert_eq!(move_issue(&mut db,1,11,1,1,"doing"),Err(Error::Invalid));
+    let empty=board(&mut db,1,12).unwrap();
+    assert_eq!(configure_board(&mut db,1,11,1,&empty),Err(Error::Invalid));
+    assert_eq!(board(&mut db,1,11).unwrap(),live);
+    move_issue(&mut db,1,11,1,1,"done").unwrap();
+    configure_board(&mut db,1,11,1,&empty).unwrap();
+    assert_eq!(board(&mut db,1,11).unwrap().revision,2);
+    assert_eq!(get(&mut db,1,11,1).unwrap().stage,"done");
+}
+
+#[test]
+fn workflow_invalid_documents_are_not_silently_truncated(){
+    for (a,b) in [("version: 1","version: 2"),("initial: 'review'","initial: 'done'"),
+        ("id: 'review'","id: 'todo'"),("id: 'done'","id: 'any'"),
+        ("closed: true","closed: false"),("to: 'review'","to: 'nowhere'"),
+        ("event: push","event: run"),("from: 'any'","from: 'review'"),
+        ("name: ''","name: !!foo"),("name: ''","name: *foo"),("team''s","team's")] {
+        assert_eq!(parse_board(&WORKFLOW.replace(a,b)),Err(Error::Invalid));
+    }
+    assert_eq!(parse_board(&format!("{}  - event: push\n    from: any\n    to: done\n",WORKFLOW)),Err(Error::Invalid));
+    assert_eq!(parse_board(&format!("{}  - event: ci_started\n",WORKFLOW)),Err(Error::Invalid));
+    assert_eq!(parse_board(&"x".repeat(16385)),Err(Error::Invalid));
+}
+
+#[test]
+fn assignment_and_link_are_one_versioned_write(){
+    let mut db=fixture();
+    for sql in [
+        "CREATE TABLE rf_members(repo_id INTEGER,user_id INTEGER)",
+        "INSERT INTO rf_members VALUES(11,2)",
+        "CREATE TABLE rf_pulls(repo_id INTEGER,number INTEGER,head_ref TEXT,merged INTEGER,closed INTEGER)",
+        "INSERT INTO rf_pulls VALUES(11,1,'test',0,0),(11,2,'test',0,1),(12,3,'test',0,0)",
+        "CREATE TABLE rf_runs(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE rf_ci_pipes(id INTEGER PRIMARY KEY)",
+        "INSERT INTO rf_runs VALUES(12)",
+        "INSERT INTO rf_ci_pipes VALUES(9)",
+    ]{db.execute(sql,&[]).unwrap();}
+    create(&mut db,1,11,"Linked","").unwrap();
+    let head="a".repeat(40);
+    for pr in [2,3]{
+        assert_eq!(set_metadata(&mut db,1,11,1,1,"sam","tag","test",&head,pr),Err(Error::Invalid));
+    }
+    assert_eq!(set_metadata(&mut db,3,11,1,1,"sam","tag","test",&head,1),Err(Error::Denied));
+    assert_eq!(set_metadata(&mut db,1,11,1,1,"lee","tag","test",&head,1),Err(Error::Invalid));
+    set_metadata(&mut db,1,11,1,1,"sam","tag, tag,ui","test",&head,1).unwrap();
+    let issue=get(&mut db,2,11,1).unwrap();
+    assert_eq!(issue.assignee,"sam");
+    assert_eq!(issue.labels,"tag, ui");
+    assert_eq!(issue.pr,1);
+    assert_eq!(issue.branch,"test");
+    assert_eq!(issue.version,2);
+    assert_eq!(set_metadata(&mut db,1,11,1,1,"","","","",0),Err(Error::Conflict));
+    assert_eq!(db.query("SELECT run_floor,pipe_floor FROM rf_board_links",&[]).unwrap(),
+        vec![vec![Value::Integer(12),Value::Integer(9)]]);
+    delete_issue(&mut db,1,11,1,2).unwrap();
+    assert!(db.query("SELECT * FROM rf_board_links",&[]).unwrap().is_empty());
+    assert!(db.query("SELECT * FROM rf_issue_state",&[]).unwrap().is_empty());
+}
+
+#[test]
+fn upgrade_preserves_custom_board_and_discussion(){
+    let mut db=Connection::memory(0).unwrap();
+    for sql in [
+        "CREATE TABLE rf_work_schema(version INTEGER PRIMARY KEY) STRICT",
+        "INSERT INTO rf_work_schema VALUES(2)",
+        "CREATE TABLE rf_users(id INTEGER PRIMARY KEY,name TEXT)",
+        "CREATE TABLE rf_repos(id INTEGER PRIMARY KEY,owner_id INTEGER)",
+        "CREATE TABLE rf_visible(viewer_id INTEGER,id INTEGER,can_write INTEGER)",
+        "CREATE TABLE rf_issues(repo_id INTEGER,number INTEGER,title TEXT,body TEXT,author_id INTEGER,
+            stage TEXT DEFAULT 'todo' CHECK(stage IN ('todo','doing','done')),version INTEGER DEFAULT 1,
+            PRIMARY KEY(repo_id,number)) STRICT",
+        "CREATE TABLE rf_issue_comments(id INTEGER PRIMARY KEY,repo_id INTEGER,number INTEGER,author_id INTEGER,
+            body TEXT, FOREIGN KEY(repo_id,number) REFERENCES rf_issues(repo_id,number) ON DELETE CASCADE)",
+        "CREATE TABLE rf_work_board(repo_id INTEGER,todo TEXT,doing TEXT,done TEXT,ordering TEXT,revision INTEGER)",
+        "INSERT INTO rf_users VALUES(1,'alex')",
+        "INSERT INTO rf_repos VALUES(11,1)",
+        "INSERT INTO rf_visible VALUES(1,11,1)",
+        "INSERT INTO rf_issues VALUES(11,4,'Old','',1,'doing',18)",
+        "INSERT INTO rf_issue_comments VALUES(2,11,4,1,'legacy text')",
+        "INSERT INTO rf_work_board VALUES(11,'Ideas','Working','Ready','210',9)",
+    ]{db.execute(sql,&[]).unwrap();}
+    install(&mut db).unwrap();
+    install(&mut db).unwrap();
+    let issue=get(&mut db,1,11,4).unwrap();
+    assert_eq!(issue.stage,"doing");
+    assert_eq!(issue.version,18);
+    let cfg=board(&mut db,1,11).unwrap();
+    assert_eq!(cfg.revision,9);
+    assert_eq!(cfg.stages[0].name,"Ready");
+    assert!(cfg.stages[0].closed);
+    assert_eq!(cfg.stages[2].key,"todo");
+    assert_eq!(comments(&mut db,1,11,4,0).unwrap()[0].body,"legacy text");
 }

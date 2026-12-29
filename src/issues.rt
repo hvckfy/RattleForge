@@ -5,9 +5,6 @@ use fang::{ApplicationError as Error, MultipartError, MultipartLimits, Request, 
 use forge_access::Repo;
 use forge_work::{self as work, Board, Comment, Issue};
 
-const STAGES: [&str; 3] = ["todo", "doing", "done"];
-const ORDERS: [&str; 6] = ["012","021","102","120","201","210"];
-
 fn default_label(en: bool, stage: &str) -> &'static str {
     match stage {
         "todo" => s(en,"К работе","To do"),
@@ -18,8 +15,8 @@ fn default_label(en: bool, stage: &str) -> &'static str {
 }
 
 fn label<'a>(en: bool, cfg: &'a Board, stage: &str) -> &'a str {
-    for (i,key) in STAGES.iter().enumerate() {
-        if stage == *key && !cfg.names[i].is_empty() { return &cfg.names[i]; }
+    for column in &cfg.stages {
+        if stage==column.key && !column.name.is_empty() {return &column.name;}
     }
     default_label(en,stage)
 }
@@ -63,6 +60,7 @@ enum Action {
     Write(Option<String>, String, Option<i64>),
     RemoveComment(i64),
     Move(i64, String),
+    Metadata(i64, String, String, String),
     Delete(i64, i64), // version, number typed by owner
 }
 
@@ -81,6 +79,8 @@ fn action(req: &Request, create: bool) -> Result<Action, Error> {
     let (mut title, mut body, mut stage, mut version) = (None,None,None,None);
     let (mut edit, mut delete, mut confirm) = (None,None,None);
     let mut remove = None;
+    let (mut meta,mut assignee,mut labels,mut link)=(None,None,None,None);
+    if pairs.len()>4 {return Err(Error::BadRequest);}
     for (name, bytes) in pairs {
         let v = String::from_utf8(bytes).map_err(|_| Error::BadRequest)?;
         match name.as_slice() {
@@ -91,9 +91,18 @@ fn action(req: &Request, create: bool) -> Result<Action, Error> {
             b"edit_version" if edit.is_none() => edit = Some(positive(&v)?),
             b"delete_version" if delete.is_none() => delete = Some(positive(&v)?),
             b"confirm_number" if confirm.is_none() => confirm = Some(positive(&v)?),
+            b"meta_version" if meta.is_none() => meta=Some(positive(&v)?),
+            b"assignee" if assignee.is_none() => assignee=Some(v),
+            b"labels" if labels.is_none() => labels=Some(v),
+            b"link" if link.is_none() => link=Some(v),
             b"remove_comment" if remove.is_none() => remove = Some(positive(&v)?),
             _ => return Err(Error::BadRequest),
         }
+    }
+    match (meta,assignee,labels,link) {
+        (None,None,None,None)=>(),
+        (Some(n),Some(who),Some(tags),Some(target)) if !create=>return Ok(Action::Metadata(n,who,tags,target)),
+        _=>return Err(Error::BadRequest),
     }
     match (create,title,body,stage,version,edit,delete,confirm,remove) {
         (true,Some(t),b,None,None,None,None,None,None) => Ok(Action::Write(Some(t),b.unwrap_or_default(),None)),
@@ -168,56 +177,88 @@ fn editor(en: bool, path: &str, repo_id: i64, title: Option<&str>, body: &str, e
 fn moves(en: bool, cfg: &Board, path: &str, repo_id: i64, issue: &Issue) -> String {
     let mut form = format!(r#"<form class="row stage-switch" method="post" action="{}">
 <input type="hidden" name="version" value="{}">"#, h(&mutation_path(path,repo_id)), issue.version);
-    for b in cfg.order.bytes() {
-        let stage = STAGES[(b-b'0') as usize];
-        let current=stage==issue.stage.as_str();
-        form.push_str(&format!(r#"<button name="stage" value="{0}" title="{1}" aria-label="{1}" aria-pressed="{2}" {3}>{4}</button>"#,stage,
-            h(label(en,cfg,stage)),current,if current{"disabled"}else{""},crate::icons::icon(stage)));
+    if cfg.stages.iter().all(|c|matches!(c.key.as_str(),"todo"|"doing"|"done")){
+        for column in &cfg.stages {
+            let stage=column.key.as_str();
+            let current=stage==issue.stage.as_str();
+            form.push_str(&format!(r#"<button name="stage" value="{0}" title="{1}" aria-label="{1}" aria-pressed="{2}" {3}>{4}</button>"#,stage,
+                h(label(en,cfg,stage)),current,if current{"disabled"}else{""},crate::icons::icon(stage)));
+        }
+    } else {
+        let move_to=s(en,"Переместить","Move");
+        form.push_str(&format!(r#"<select name="stage" aria-label="{}">"#,move_to));
+        for column in &cfg.stages {
+            form.push_str(&format!(r#"<option value="{}"{}>{}</option>"#,h(&column.key),
+                if column.key==issue.stage {" selected"}else{""}, h(label(en,cfg,&column.key))));
+        }
+        form.push_str(&format!(r#"</select><button title="{0}" aria-label="{0}">{1}</button>"#,move_to,crate::icons::icon("done")));
     }
     form.push_str("</form>");
     form
 }
 
-fn board_settings(en: bool, cfg: &Board, root: &str, repo_id: i64) -> String {
-    let mut html = format!(r#"<details class="board-settings"><summary>{}</summary>
-<form method="post" class="stack" action="{}"><input type="hidden" name="revision" value="{}">
-<p>{}</p>"#,s(en,"Настроить доску","Customize board"),h(&mutation_path(&format!("{}/board",root),repo_id)),cfg.revision,
-        s(en,"Оставьте название пустым для автоматического перевода. Только последняя по статусу колонка «Готово» закрывает задачи, независимо от её позиции.","Leave names blank to use your language. Only the Done stage closes issues, regardless of its position."));
-    for (i,key) in STAGES.iter().enumerate() {
-        html.push_str(&format!(r#"<label>{}<input name="{}" maxlength="64" value="{}" placeholder="{}"></label>"#,
-            default_label(en,key),key,h(&cfg.names[i]),default_label(en,key)));
+fn badges(issue:&Issue)->String{
+    let mut out=String::new();
+    if !issue.assignee.is_empty(){out.push_str(&format!(r#"<small class="assignment">@{}</small>"#,h(&issue.assignee)));}
+    for tag in issue.labels.split(','){
+        if !tag.is_empty(){out.push_str(&format!(r#"<small class="issue-label">{}</small>"#,h(tag.trim())));}
     }
-    html.push_str(&format!(r#"<label>{}<select name="ordering">"#,s(en,"Порядок колонок","Column order")));
-    for order in ORDERS {
-        let names: Vec<String> = order.bytes().map(|b| h(label(en,cfg,STAGES[(b-b'0') as usize]))).collect();
-        html.push_str(&format!(r#"<option value="{}"{}>{}</option>"#,order,
-            if cfg.order==order { " selected" } else { "" },names.join(" → ")));
+    out
+}
+
+fn attributes(en:bool,root:&str,issue:&Issue)->String{
+    let mut out=badges(issue);
+    if issue.pr>0 {
+        out.push_str(&format!(r#"<a href="{}/pulls/{}">PR #{}</a>"#,root,issue.pr,issue.pr));
     }
-    html.push_str(&format!("</select></label><button class=\"primary\">{}</button></form></details>",
-        s(en,"Сохранить доску","Save board")));
-    html
+    if !issue.branch.is_empty(){
+        out.push_str(&format!(r#"<a href="{}?ref={}"><code>{}</code></a>"#,root,url(&issue.branch),h(&issue.branch)));
+    }
+    if !issue.last_event.is_empty(){
+        out.push_str(&format!("<small>{} · {}</small>",s(en,"Автопереход","Automatic move"),h(&issue.last_event)));
+    }
+    if out.is_empty(){return out;}
+    format!(r#"<div class="row issue-tags">{}</div>"#,out)
+}
+
+fn metadata(en:bool, path:&str, repo_id:i64, issue:&Issue)->String{
+    let link=if issue.pr>0 {format!("#{}",issue.pr)}
+        else if issue.branch.starts_with('#'){format!("branch:{}",issue.branch)}
+        else {issue.branch.clone()};
+    format!(r##"<details><summary class="btn">{}</summary>
+<form method="post" class="row meta-form" action="{}">
+<input type="hidden" name="meta_version" value="{}">
+<label>{}<input name="assignee" value="{}" maxlength="128" placeholder="{}"></label>
+<label>{}<input name="labels" value="{}" maxlength="256" placeholder="bug, ui"></label>
+<label>{}<input name="link" value="{}" maxlength="1024" placeholder="#42 / feature/task"></label>
+<button class="primary">{}</button></form></details>"##,
+        s(en,"Связи и метки","Links & labels"),h(&mutation_path(path,repo_id)),issue.version,
+        s(en,"Исполнитель","Assignee"),h(&issue.assignee),s(en,"Логин","Username"),
+        s(en,"Метки через запятую","Comma-separated labels"),h(&issue.labels),
+        s(en,"Номер PR с # или ветка","PR # or branch"),h(&link),s(en,"Сохранить","Save"))
 }
 
 fn index(v: &Viewer, repo: &Repo, items: &[Issue], cfg: &Board, board: bool, before: i64) -> Reply {
     let en = v.en;
     let root = base(repo);
-    let title = if board { s(en,"Доска","Board") } else { s(en,"Задачи","Issues") };
-    let alt = if board { s(en,"Список задач","Issue list") } else { s(en,"Доска","Board") };
-    let mut html = format!(r#"<div class="between"><h1>{}</h1><a class="btn" href="{}">{}</a></div>"#,
-        title, collection(&root,!board,before),alt);
+    let title=s(en,"Задачи","Issues");
+    let mut html=format!(r#"<div class="between issues-head"><h1>{}</h1>
+<div class="issue-view" role="group" aria-label="{}">{}{}</div></div>"#,title,
+        s(en,"Вид задач","View issues"),
+        crate::icons::tool(&collection(&root,false,before),"todo",s(en,"Список","List"),!board),
+        crate::icons::tool(&collection(&root,true,before),"board",s(en,"Доска","Board"),board));
     if repo.write {
         let path = if board { format!("{}/issues?board=1",root) } else { format!("{}/issues",root) };
         html.push_str(&format!(r#"<details><summary class="btn primary">{}</summary>{}</details>"#,
             s(en,"Новая задача","New issue"),editor(en,&path,repo.id,Some(""),"",None)));
     }
-    if board && repo.owner == v.user.name { html.push_str(&board_settings(en,cfg,&root,repo.id)); }
     if before > 0 {
         html.push_str(&format!(r#"<p><a href="{}">{}</a></p>"#,collection(&root,board,0),s(en,"К новым задачам","Newest issues")));
     }
     if board {
-        html.push_str(r#"<div class="board">"#);
-        for b in cfg.order.bytes() {
-            let stage=STAGES[(b-b'0') as usize];
+        html.push_str(r#"<script src="/board.js" defer></script><div class="board">"#);
+        for column in &cfg.stages {
+            let stage=column.key.as_str();
             let mut cards=String::new();
             let mut count=0;
             for item in items {
@@ -225,6 +266,7 @@ fn index(v: &Viewer, repo: &Repo, items: &[Issue], cfg: &Board, board: bool, bef
                 let path=detail(&root,item.number,true,before,0);
                 cards.push_str(&format!(r#"<div class="card board-card"><small>#{} · {}</small>
 <div><a href="{}"><b>{}</b></a></div>{}"#,item.number,h(&item.author),h(&path),h(&item.title),rich(&root,&item.body,true)));
+                cards.push_str(&attributes(en,&root,item));
                 if repo.write { cards.push_str(&moves(en,cfg,&path,repo.id,item)); }
                 cards.push_str("</div>");
                 count+=1;
@@ -240,7 +282,7 @@ fn index(v: &Viewer, repo: &Repo, items: &[Issue], cfg: &Board, board: bool, bef
     } else {
         for item in items {
             html.push_str(&format!(r#"<a class="item" href="{}"><span>#{}</span><b>{}</b>
-<small>{}</small><small>{}</small></a>"#,h(&detail(&root,item.number,false,before,0)),item.number,h(&item.title),h(&item.author),h(label(en,cfg,&item.stage))));
+{}<small>{}</small><small>{}</small></a>"#,h(&detail(&root,item.number,false,before,0)),item.number,h(&item.title),badges(item),h(&item.author),h(label(en,cfg,&item.stage))));
         }
     }
     if let Some(last)=items.last() {
@@ -280,11 +322,13 @@ fn issue_page(v: &Viewer, repo: &Repo, issue: &Issue, cfg: &Board, thread: &[Com
         html.push_str(&delete_control(en,&path,repo.id,issue));
     }
     html.push_str(&format!("</div><p>{} · {} &nbsp; {}</p>",s(en,"Автор","Author"),h(&issue.author),h(label(en,cfg,&issue.stage))));
+    html.push_str(&attributes(en,&root,issue));
     if !issue.body.is_empty() { html.push_str(&format!(r#"<div class="issue-text">{}</div>"#,rich(&root,&issue.body,false))); }
     if repo.write {
-        html.push_str(&format!(r#"<div class="row issue-actions">{}<details><summary class="btn">{}</summary>{}</details></div>"#,
+        html.push_str(&format!(r#"<div class="row issue-actions">{}<details><summary class="btn">{}</summary>{}</details>{}</div>"#,
             moves(en,cfg,&path,repo.id,issue),
-            s(en,"Редактировать задачу","Edit issue"),editor(en,&path,repo.id,Some(&issue.title),&issue.body,Some(issue.version))));
+            s(en,"Редактировать задачу","Edit issue"),editor(en,&path,repo.id,Some(&issue.title),&issue.body,Some(issue.version)),
+            metadata(en,&path,repo.id,issue)));
     }
     html.push_str(&format!("<h2>{}</h2>",s(en,"Обсуждение","Discussion")));
     if after>0 {
@@ -343,19 +387,23 @@ fn retry(v: &Viewer, e: work::Error, path: &str, repo_id: i64, title: Option<&st
     feedback(v,status,message,path,&editor(en,path,repo_id,title,body,expected))
 }
 
-fn save_board(v: &Viewer,repo: &Repo,req: &Request,db: &mut fang_sqlite::Connection,root: &str) -> Reply {
-    if repo.owner!=v.user.name { return Err(Error::Forbidden); }
-    let form=req.form_values().map_err(|_| Error::BadRequest)?;
-    let get=|key| crate::web::value(&form,key);
-    let raw=get("revision")?;
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) { return Err(Error::BadRequest); }
-    let revision=raw.parse::<i64>().map_err(|_| Error::BadRequest)?;
-    let a=get("todo")?;
-    let b=get("doing")?;
-    let c=get("done")?;
-    let order=get("ordering")?;
-    work::configure_board(db,v.user.id,repo.id,revision,[&a,&b,&c],&order).map_err(failure)?;
-    go(&collection(root,true,0))
+fn save_metadata(v:&Viewer,repo:&Repo,db:&mut fang_sqlite::Connection,number:i64,
+    expected:i64,who:&str,tags:&str,target:&str,path:&str)->Reply{
+    let invalid=Error::UnprocessableContent;
+    let issue=work::get(db,v.user.id,repo.id,number).map_err(failure)?;
+    let target=target.trim();
+    let pr=match target.strip_prefix('#') {Some(raw)=>positive(raw)?,None=>0};
+    let target=target.strip_prefix("branch:").unwrap_or(target);
+    let unchanged=pr==issue.pr && (pr>0 || target==issue.branch);
+    let branch=if unchanged {issue.branch} else if pr>0 {
+        forge_pull::get(db,v.user.id,repo.id,pr).map_err(|_|Error::UnprocessableContent)?.head_ref
+    } else {String::from(target)};
+    let oid=if unchanged || branch.is_empty(){String::new()}else{
+        let store=forge_git::repo_path(&v.state.root,repo.id).map_err(|_|Error::ServiceUnavailable)?;
+        forge_git::resolve(&store,&branch).map_err(|_|invalid)?
+    };
+    work::set_metadata(db,v.user.id,repo.id,number,expected,who.trim(),tags,&branch,&oid,pr).map_err(failure)?;
+    go(path)
 }
 
 pub fn page(v: &Viewer,repo: &Repo,req: &Request,path: &str,post: bool) -> Reply {
@@ -368,7 +416,7 @@ pub fn page(v: &Viewer,repo: &Repo,req: &Request,path: &str,post: bool) -> Reply
     let before=cursor(req,b"before")?;
     let board=path.ends_with("/board") || cursor(req,b"board")?==1;
     let mut db=work::open(&v.state.db).map_err(failure)?;
-    if path.ends_with("/board") && post { return save_board(v,repo,req,&mut db,&root); }
+    if path.ends_with("/board") && post { return Err(Error::BadRequest); }
     let cfg=work::board(&mut db,viewer,repo.id).map_err(failure)?;
     if path.ends_with("/issues") || path.ends_with("/board") {
         if post {
@@ -388,6 +436,7 @@ pub fn page(v: &Viewer,repo: &Repo,req: &Request,path: &str,post: bool) -> Reply
     if post {
         let item=detail(&root,number,board,before,after);
         return match action(req,false)? {
+            Action::Metadata(expected,who,tags,target)=>save_metadata(v,repo,&mut db,number,expected,&who,&tags,&target,&item),
             Action::RemoveComment(id)=>{
                 work::delete_comment(&mut db,viewer,repo.id,number,id).map_err(failure)?;
                 go(&item)
