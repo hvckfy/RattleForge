@@ -212,3 +212,25 @@ Prefer a persistent `CARGO_HOME` volume for Cargo Git checkouts containing
 `.git` metadata and an npm download cache for packages using directory links.
 A cache miss or expired object permits a clean build. A malformed archive
 fails the job before the build script starts.
+
+## Publishing from a tag
+
+A dedicated, project-scoped Docker worker can accept tag jobs with
+`api_scope: release`. Require an approved exact tag in `refs`, set
+`"api_scopes": ["release"]` and `"network": true` in its private profile,
+and run with `--pipelines`. Use a trusted, digest-pinned image with a CA
+bundle that trusts the forge. The release container receives only the
+short-lived release grant in `RF_JOB_TOKEN`, plus `RF_API_URL` (ending
+in `/api/v1`), `RF_JOB_ID` and `RF_COMMIT`. Send the token as a Bearer
+authorization header. It is bound to the active attempt. The worker does
+not supply its registration, Git, registry or file service credentials
+to the container. Release jobs suppress all build output, use no additional
+secrets, and cannot export artifacts, use caches or mount persistent volumes.
+
+For an approved tag job to import successful dependencies, both
+`import_artifacts: true` on the workflow job and
+`"allow_protected_downloads": true` in its worker profile are required.
+The runner requests a separate read-only file grant. Only the declared
+dependencies are extracted under `.rf-artifacts/<run-id>/`. This is also
+available for a trusted Shell tag job with secrets and `--allow-secrets`.
+Review every dependency before enabling imports into a privileged build.

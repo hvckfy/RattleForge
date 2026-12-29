@@ -100,6 +100,70 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(native.Rejected):
                 native.policy(profile, dict(job, pipeline=json.dumps(dict(SCRIPT, **diff))), 7200)
 
+    def test_release_capability_requires_docker_approved_tag_and_import_opt_in(self):
+        profile = dict(self.config, executor="docker", images=["registry.lan/builder:1"],
+                       refs=["refs/tags/main", "refs/heads/main"], api_scopes=["release"])
+        script = dict(SCRIPT, api_scope="release", tag=True)
+        job = dict(JOB, pipeline=json.dumps(script))
+        self.assertEqual(native.policy(profile, job, 7200)[1], "refs/tags/main")
+        for diff in (dict(api_scopes=[]), dict(executor="shell"), dict(network=False)):
+            with self.assertRaises(native.Rejected):
+                native.policy(dict(profile, **diff), job, 7200)
+        for diff in (dict(tag=False), dict(api_scope="other"), dict(downloads=[1]), dict(cache={}),
+                     dict(artifacts=["dist"])):
+            with self.assertRaises(native.Rejected):
+                native.policy(profile, dict(job, pipeline=json.dumps(dict(script, **diff))), 7200)
+        with self.assertRaises(native.Rejected):
+            native.policy(profile, dict(job, secrets={"DEPLOY": "fixture"}), 7200)
+        secret_job = dict(JOB, secrets={"DEPLOY": "fixture"}, pipeline=json.dumps(dict(SCRIPT, tag=True, downloads=[2])))
+        shell = dict(self.config, refs=["refs/tags/main"])
+        with self.assertRaises(native.Rejected):
+            native.policy(shell, secret_job, 7200)
+        self.assertEqual(native.policy(dict(shell, allow_protected_downloads=True),
+                                       secret_job, 7200)[0]["downloads"], [2])
+
+    def test_docker_release_only_exposes_short_lived_grant(self):
+        profile = dict(self.config, executor="docker", images=["registry.lan/builder:1"],
+                       refs=["refs/tags/main"], api_scopes=["release"], allow_protected_downloads=True,
+                       volumes=["CARGO"])
+        job = dict(JOB, pipeline=json.dumps(dict(SCRIPT, api_scope="release", tag=True, downloads=[3])))
+        api_token = "fat1_" + "r" * 32
+        file_token = "fat1_" + "s" * 32
+
+        class Approved(Client):
+            def post(self, operation, params=None, body=b""):
+                result = super().post(operation, params, body)
+                if operation in ("api-token", "job-token"):
+                    return {"token": api_token if operation == "api-token" else file_token}
+                return result
+
+        def restore(lease, job, work, spec):
+            self.assertTrue(lease.download_only)
+            self.assertEqual(lease.file_token(), file_token)
+            self.assertFalse(lease.logs_enabled)
+
+        client = Approved(job)
+        with patch.object(native, "checkout"), patch.object(native, "run") as call, \
+                patch.object(native.os, "geteuid", return_value=101, create=True), \
+                patch.object(native.os, "getegid", return_value=202, create=True), \
+                patch.object(native.shutil, "which", return_value=str(self.root / "docker")), \
+                patch.object(native.subprocess, "run"), patch("transfers.restore", side_effect=restore):
+            self.assertTrue(runner.once(client, profile, 7200, pipelines=True))
+        self.assertFalse(client.log)
+        self.assertEqual(client.calls[0], ("claim", {"pipeline": 1, "api": 1}))
+        self.assertIn(("job-token", {"id": 19, "attempt": 1, "readonly": 1}), client.calls)
+        self.assertIn(("api-token", {"id": 19, "attempt": 1, "scope": "release"}), client.calls)
+        pull, launch = call.call_args_list
+        self.assertNotIn(api_token, str(pull.args))
+        self.assertNotIn(api_token, str(launch.args[0]))
+        self.assertNotIn(file_token, str(launch.args))
+        env = launch.args[2]
+        self.assertEqual(env["RF_JOB_TOKEN"], api_token)
+        self.assertEqual(env["RF_COMMIT"], JOB["oid"])
+        self.assertEqual(env["RF_API_URL"], BASE["origin"] + "/api/v1")
+        self.assertNotIn("RF_VOLUME_CARGO", env)
+        self.assertNotIn(TOKEN, str(env))
+
     def test_volumes_and_workspace_budget(self):
         config = dict(self.config, volumes=["CARGO"])
         a = native.persistent(config, "refs/heads/main")["CARGO"]

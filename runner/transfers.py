@@ -297,8 +297,9 @@ def _platform():
 
 
 def restore(lease, job, work, spec):
-    if job["secrets"]:
-        raise ValueError("Protected jobs cannot import files")
+    if job["secrets"] or "api_scope" in spec:
+        if not getattr(lease, "download_only", False) or "cache" in spec:
+            raise ValueError("Protected jobs cannot import files")
     if config := spec.get("cache"):
         # Resolve before running the build. A rewritten lockfile must not change the save key.
         lease.cache_key = cache_key(work, config, lease.heartbeat)
@@ -322,7 +323,7 @@ def restore(lease, job, work, spec):
 
 
 def save(lease, job, work, spec):
-    if job["secrets"]:
+    if job["secrets"] or "api_scope" in spec:
         raise ValueError("Protected jobs cannot export files")
     if names := spec.get("artifacts"):
         with tempfile.TemporaryFile() as tmp:

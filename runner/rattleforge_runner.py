@@ -143,7 +143,7 @@ class Client:
         self.token = None
 
     def post(self, operation, params=None, body=b""):
-        if operation not in {"register", "claim", "heartbeat", "log", "finish", "job-token"}:
+        if operation not in {"register", "claim", "heartbeat", "log", "finish", "job-token", "api-token"}:
             raise Failure("Unknown runner operation")
         path = "/_runner/" + operation
         if params:
@@ -168,7 +168,7 @@ class Client:
             res = conn.getresponse()
             if res.status == 204 and operation != "register":
                 return None
-            if res.status == 200 and operation in ("register", "claim", "job-token"):
+            if res.status == 200 and operation in ("register", "claim", "job-token", "api-token"):
                 if res.headers.get_content_type() != "application/json":
                     raise Failure("Expected a JSON response")
                 raw = res.read(MAX_REPLY + 1)
@@ -319,17 +319,27 @@ class Lease:
         self.truncated = False
         self.masker = None
         self._file_token = None
+        self.download_only = False
+        self.api_claim = False
+
+    def _credential(self, operation, **options):
+        result = self.client.post(operation, dict(self.params, **options))
+        if (type(result) is not dict or set(result) != {"token"}
+                or not isinstance(result["token"], str) or not TOKEN.fullmatch(result["token"])):
+            raise Failure("Invalid job credential")
+        return result["token"]
 
     def file_token(self):
-        if self.protected:
+        if self.protected and not self.download_only:
             raise Failure("Protected jobs cannot use file transfers")
         if self._file_token is None:
-            result = self.client.post("job-token", self.params)
-            if (type(result) is not dict or set(result) != {"token"}
-                    or not isinstance(result["token"], str) or not TOKEN.fullmatch(result["token"])):
-                raise Failure("Invalid job credential")
-            self._file_token = result["token"]
+            self._file_token = self._credential("job-token", **({"readonly": 1} if self.protected else {}))
         return self._file_token
+
+    def release_token(self):
+        if not self.api_claim or not self.protected:
+            raise Failure("Release credential not authorized")
+        return self._credential("api-token", scope="release")
 
     @property
     def logs_enabled(self):
@@ -523,11 +533,14 @@ def once(client, path, timeout, *, allow_secrets=False, pipelines=False):
     flags = {"protected": 1, "multi": 1} if protected_claim else {}
     if pipelines and path is not None:
         flags["pipeline"] = 1
+        if isinstance(path, dict) and path["executor"] == "docker" and path.get("api_scopes") == ["release"]:
+            flags["api"] = 1
     job = client.post("claim", flags or None)
     if job is None:
         return None
     validate_job(job)
     lease = Lease(client, job)
+    lease.api_claim = bool(flags.get("api"))
     if lease.protected and not protected_claim:
         # A server violating the opt-in must not cause repeated failed claims.
         try:

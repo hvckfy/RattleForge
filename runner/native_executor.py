@@ -31,9 +31,9 @@ INPUT = re.compile(r"[A-Z][A-Z0-9_]{0,47}")
 IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9./_:@-]{0,511}")
 REQUIRED = {"origin", "project", "label", "refs", "login", "token", "inputs", "executor",
             "network", *LIMITS}
-OPTIONAL = {"images", "docker_config", "volumes", "work_root", "path", "masked_logs"}
+OPTIONAL = {"images", "docker_config", "volumes", "work_root", "path", "masked_logs", "api_scopes", "allow_protected_downloads"}
 FIELDS = {"run", "historical", "tag", "cpu", "memory", "timeout", "inputs"}
-EXTRA = {"image", "network", "cpus", "disk", "downloads", "cache", "artifacts"}
+EXTRA = {"image", "network", "cpus", "disk", "downloads", "cache", "artifacts", "api_scope"}
 WINDOWS = sys.platform == "win32"
 
 
@@ -104,6 +104,9 @@ def read_profile(path, origin, windows_acl):
         private(Path(config["work_root"]), windows_acl, True)
     require(not config.get("volumes") or "work_root" in config)
     require(WINDOWS or os.geteuid() != 0, "Use a dedicated non-root worker")
+    if "api_scopes" in config:
+        require(kind == "docker" and config["api_scopes"] == ["release"], "Invalid API scope")
+    require(type(config.get("allow_protected_downloads", False)) is bool)
     if "masked_logs" in config:
         require(kind == "shell" and type(config["masked_logs"]) is bool,
                 "Masked logs require a trusted Shell worker")
@@ -150,8 +153,16 @@ def policy(config, job, timeout):
         require("image" not in spec and network == config["network"], "Shell requires matching host network policy")
         if sys.platform != "linux" and not WINDOWS:
             require(spec["cpus"] == config["cpus"], "Set CPU count on the macOS worker host")
-    if job["secrets"]:
-        require(not {"cache", "artifacts", "downloads"} & spec.keys(), "Protected jobs cannot transfer files")
+    if "api_scope" in spec:
+        require(spec["api_scope"] == "release" and config["executor"] == "docker"
+                and config.get("api_scopes") == ["release"] and spec["tag"] and network
+                and not job["secrets"], "Release API requires an approved Docker tag job")
+    if job["secrets"] or "api_scope" in spec:
+        require(not {"cache", "artifacts"} & spec.keys(), "Protected jobs cannot export files or use caches")
+        if "downloads" in spec:
+            require(spec["tag"] and config.get("allow_protected_downloads") is True
+                    and not (config["executor"] == "docker" and job["secrets"]),
+                    "Protected downloads not authorized")
     if "downloads" in spec:
         require(type(spec["downloads"]) is list and all(type(i) is int and i > 0 for i in spec["downloads"]))
     return spec, ref
@@ -396,7 +407,11 @@ def shell_command(spec):
 def execute(config, job, lease, timeout):
     spec, ref = policy(config, job, timeout)
     deadline = time.monotonic() + spec["timeout"]
-    volumes = {} if job["secrets"] else persistent(config, ref)
+    if "api_scope" in spec:
+        require(lease.api_claim, "Release API requires explicit pipeline opt-in")
+        lease.protected = True
+    lease.download_only = lease.protected and "downloads" in spec
+    volumes = {} if lease.protected else persistent(config, ref)
     docker = config["executor"] == "docker"
     with tempfile.TemporaryDirectory(prefix="rf-slot-", dir=config.get("work_root")) as tmp:
         root = Path(tmp).resolve()
@@ -417,6 +432,11 @@ def execute(config, job, lease, timeout):
             if "docker_config" in config:
                 env["DOCKER_CONFIG"] = config["docker_config"]
             run([binary, "pull", spec["image"]], root, env, lease, deadline)
+            if "api_scope" in spec:
+                # The runner and read-only download credentials never enter the
+                # container. Request only the live attempt's tagged release grant.
+                inputs.update(RF_JOB_TOKEN=lease.release_token(), RF_API_URL=config["origin"] + "/api/v1",
+                              RF_JOB_ID=str(job["id"]), RF_COMMIT=job["oid"])
             name = "rf-" + uuid.uuid4().hex
             command = docker_command(binary, name, spec, work, inputs, volumes)
             try:
