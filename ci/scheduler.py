@@ -11,8 +11,9 @@ import sys
 import re
 import time
 from zoneinfo import ZoneInfo
-from planner import check, cron, parse, plan
+from planner import check, cron, expand, parse, plan
 import board
+import housekeeping
 
 
 def git(path,*args):
@@ -38,6 +39,7 @@ def stop(db,pid):
     db.execute("""UPDATE rf_runs SET state='cancelled',lease_until=0 WHERE (state IN ('running','queued')
         OR (state='success' AND id IN (SELECT run FROM rf_bench_pending)))
         AND id IN (SELECT run FROM rf_ci_jobs WHERE pipe=?)""",(pid,))
+    db.execute("UPDATE rf_ci_jobs SET status='cancelled' WHERE pipe=? AND run IS NULL AND status IN ('waiting','approval')", (pid,))
     db.execute("UPDATE rf_ci_pipes SET status='cancelled' WHERE id=?",(pid,))
     db.execute("DELETE FROM rf_bench_pending WHERE run IN (SELECT run FROM rf_ci_jobs WHERE pipe=?)",(pid,))
 
@@ -55,7 +57,7 @@ def record_skip(db,cfg,event,ref,oid,why):
 def create(db,cfg,doc,event,ref,oid,changes=(),pr=0,target="",action="",params=None,covered=False,tag=False,historical=False):
     selected,why=plan(doc,event,ref,changes,target,action,params,covered)
     repo=cfg["repo"]
-    if doc.get("cancel_stale",True) and event in ("push","pull_request") and action!="merged":
+    if "concurrency" not in doc and doc.get("cancel_stale",True) and event in ("push","pull_request") and action!="merged":
         for pid, in db.execute("""SELECT id FROM rf_ci_pipes WHERE repo=? AND ref=? AND
              ((event='push' AND (?=0 OR ?=1)) OR (event='pull_request' AND pr=?)) AND status IN ('active','approval')""",(repo,ref,pr,int(doc.get("prefer_pr",True)),pr)).fetchall():
             stop(db,pid)
@@ -63,42 +65,51 @@ def create(db,cfg,doc,event,ref,oid,changes=(),pr=0,target="",action="",params=N
         if event in ("push","pull_request","tag","schedule"):
             record_skip(db,cfg,event,ref,oid,why)
         return False
-    payload=json.dumps(dict(jobs=selected,inputs=params or {},historical=historical,tag=event=="tag" or tag))
+    concurrency = doc.get("concurrency")
+    group = None
+    if concurrency:
+        group = concurrency["group"]
+        if concurrency.get("scope") == "ref":
+            group += (":tag:" if event == "tag" or tag else ":branch:") + ref
+        if concurrency.get("mode") == "cancel":
+            for pid, payload in db.execute("""SELECT id,plan FROM rf_ci_pipes
+                    WHERE repo=? AND status IN ('active','approval')""", (repo,)).fetchall():
+                if json.loads(payload).get("group") == group:
+                    stop(db, pid)
+    data = dict(jobs=selected, inputs=params or {}, historical=historical, tag=event=="tag" or tag,
+                group=group)
     pid=db.execute("""INSERT INTO rf_ci_pipes(repo,revision,event,ref,oid,pr,plan,status)
-        VALUES(?,?,?,?,?,?,?,'active')""",(repo,cfg["revision"],event,ref,oid,pr,payload)).lastrowid
+        VALUES(?,?,?,?,?,?,?,'active')""",(repo,cfg["revision"],event,ref,oid,pr,json.dumps(data))).lastrowid
     for name,j in selected.items():
-        task=dict(run=j["run"],historical=historical,tag=event=="tag" or tag,inputs=params or {},
-                  cpu=j.get("cpu",180),memory=j.get("memory",512),timeout=j.get("timeout",300))
-        bench=doc.get("benchmarks",{})
-        if bench.get("job")==name:
-            task["benchmark"]={"results":bench["results"],"repeats":bench.get("repeats",1)}
-        spec=json.dumps(task,ensure_ascii=False)
-        check(len(json.dumps(spec))<3000,"job payload too large")
+        # Bind output values and grants only on dispatch, after successful dependencies.
         db.execute("INSERT INTO rf_ci_jobs(pipe,name,spec,status) VALUES(?,?,?,?)",
-                   (pid,name,spec,"approval" if j["approval"] else "waiting"))
+                   (pid,name,"","approval" if j["approval"] else "waiting"))
     return True
 
 
 def read_samples(log,bench,runner):
-    lines=log.rstrip().split("\n")
-    check(lines[-1].startswith("RF_CONTEXT ") and len(lines[-1])<=1024,"missing context")
-    ctx=json.loads(lines.pop()[11:])
+    ctx = None
+    samples = []
+    for line in log:
+        if not line.strip():
+            continue
+        check(ctx is None, "context must be last")
+        if line.startswith("RF_CONTEXT "):
+            check(len(line) <= 1024, "context too large")
+            ctx = json.loads(line[11:])
+        elif line.startswith("RF_SAMPLE "):
+            check(len(line) <= 4096 and len(samples) < bench.get("repeats", 1), "sample limit")
+            sample = json.loads(line[10:])
+            check(type(sample) is dict and sample.keys() == bench["metrics"].keys(), "metrics")
+            for value in sample.values():
+                check(type(value) in (float, int) and (value == 0 or 1e-30 <= value <= 1e30), "bad measurement")
+            samples.append(sample)
     check(type(ctx) is dict and set(ctx)=={"model","arch","kernel","match","cpus","cpu","memory"},"context")
     for key in ("model","arch","kernel","match"):
         check(type(ctx[key]) is str and 0<len(ctx[key])<=96 and ctx[key].isprintable(),"metadata")
-    for key in ("cpus","cpu","memory"):
-        check(type(ctx[key]) is int and 1<=ctx[key]<=65536,"capacity")
+    for key, cap in (("cpus", 65536), ("cpu", 604800), ("memory", 1048576)):
+        check(type(ctx[key]) is int and 1 <= ctx[key] <= cap, "capacity")
     check(re.fullmatch("[a-f0-9]{64}",ctx["match"]),"parameters")
-    samples=[]
-    for line in lines:
-        check(not line.startswith("RF_CONTEXT "),"duplicate context")
-        if line.startswith("RF_SAMPLE "):
-            check(len(line)<=4096,"sample too large")
-            sample=json.loads(line[10:])
-            check(type(sample) is dict and sample.keys()==bench["metrics"].keys(),"metrics")
-            for value in sample.values():
-                check(type(value) in (float,int) and (value==0 or 1e-30<=value<=1e30),"bad measurement")
-            samples.append(sample)
     check(len(samples)==bench.get("repeats",1),"missing sample")
     machine=f'#{runner} · {ctx["model"]} · {ctx["arch"]} · {ctx["cpus"]} CPU · {ctx["memory"]} MiB · {ctx["kernel"]}'
     return samples,machine,json.dumps([runner,ctx],sort_keys=True)
@@ -116,13 +127,12 @@ def evaluate(db,p,data,bench,states):
     job=bench["job"]
     if states.get(job) not in ("success","failed","cancelled"):
         return
-    row=db.execute("""SELECT q.id,q.runner_id,a.log FROM rf_ci_jobs j JOIN rf_runs q ON q.id=j.run
-        JOIN rf_bench_pending b ON b.run=q.id LEFT JOIN rf_run_attempts a
-        ON a.run_id=q.id AND a.attempt=q.attempt AND a.runner_id=q.runner_id
+    row=db.execute("""SELECT q.id,q.runner_id FROM rf_ci_jobs j JOIN rf_runs q ON q.id=j.run
+        JOIN rf_bench_pending b ON b.run=q.id
         WHERE j.pipe=? AND j.name=? AND q.secret_id IS NULL""",(p["id"],job)).fetchone()
     if row is None:
         return
-    rid,runner,log=row
+    rid,runner=row
     db.execute("DELETE FROM rf_bench_pending WHERE run=?",(rid,))
     if states[job]!="success":
         return
@@ -130,7 +140,7 @@ def evaluate(db,p,data,bench,states):
     previous=None
     values=[]
     try:
-        samples,machine,context=read_samples(log or "",bench,runner)
+        samples,machine,context=read_samples(run_lines(db, rid),bench,runner)
     except (ValueError,TypeError,KeyError,RecursionError,OverflowError):
         samples,machine,context,verdict=[],"","","invalid"
     else:
@@ -173,39 +183,170 @@ def evaluate(db,p,data,bench,states):
         states[job]="failed"
 
 
-def advance(db,cfg,doc):
-    repo=cfg["repo"]
-    for p in db.execute("SELECT * FROM rf_ci_pipes WHERE repo=? AND status IN ('active','approval') ORDER BY id",(repo,)).fetchall():
-        pid=p["id"]
-        data=json.loads(p["plan"])
-        states=dict(db.execute("""SELECT j.name,coalesce(r.status,j.status) FROM rf_ci_jobs j
-            LEFT JOIN rf_run_state r ON j.run=r.id WHERE j.pipe=?""",(pid,)))
-        if "benchmarks" in doc:
-            evaluate(db,p,data,doc["benchmarks"],states)
-        active=sum(v in ("queued","running") for v in states.values())
-        for name,j in data["jobs"].items():
-            if states[name]!="waiting" or active>=doc.get("parallel",4):
-                continue
-            if any(states[n]!="success" for n in j.get("needs",[])):
-                continue
-            if "secret" in j and not db.execute("""SELECT 1 FROM rf_targets t JOIN rf_action_inputs s ON t.project=s.repo_id
+def run_lines(db, rid):
+    """Read one attempt incrementally, including markers split across chunks."""
+    attempt = db.execute("SELECT attempt FROM rf_runs WHERE id=?", (rid,)).fetchone()[0]
+    source = ()
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rf_log_chunks'").fetchone():
+        source = db.execute("""SELECT data FROM rf_log_chunks
+            WHERE run_id=? AND attempt=? ORDER BY offset""", (rid, attempt))
+    line, found = "", False
+    for chunk, in source:
+        found = True
+        parts = chunk.split("\n")
+        for piece in parts[:-1]:
+            yield (line + piece)[:4097]
+            line = ""
+        line = (line + parts[-1])[:4097]
+    if found:
+        if line:
+            yield line
+    else:
+        row = db.execute("""SELECT log FROM rf_run_attempts
+            WHERE run_id=? AND attempt=?""", (rid, attempt)).fetchone()
+        if row:
+            yield from row[0].split("\n")
+
+
+def output_values(db, rid, declared):
+    values = {}
+    for line in run_lines(db, rid):
+        if line.startswith("RF_OUTPUT "):
+            name, sep, value = line[10:].removesuffix("\r").partition("=")
+            check(sep and name in declared and name not in values and len(value.encode()) <= 128
+                  and value.isprintable(), "invalid output")
+            values[name] = value
+    check(values.keys() == set(declared), "missing output")
+    return values
+
+
+def job_task(data, name, bench):
+    j = data["jobs"][name]
+    task = dict(run=j["run"], historical=data["historical"], tag=data["tag"],
+                inputs={**data["inputs"], **j.get("params", {})},
+                cpu=j.get("cpu", 180), memory=j.get("memory", 512), timeout=j.get("timeout", 300))
+    if bench.get("job") == name:
+        task["benchmark"] = {"results": bench["results"], "repeats": bench.get("repeats", 1)}
+    for key in ("cpus", "disk", "network", "image", "cache", "artifacts"):
+        if key in j:
+            task[key] = j[key]
+    return task
+
+
+def job_spec(task):
+    spec = json.dumps(task, ensure_ascii=False, separators=(",", ":"))
+    check(len(json.dumps(spec, ensure_ascii=False).encode()) <= 8192, "job payload too large")
+    return spec
+
+
+def dispatch(db, cfg, p, data, name, bench, states, runs, outputs):
+    j = data["jobs"][name]
+    repo = cfg["repo"]
+    task = job_task(data, name, bench)
+    if "secret" in j:
+        for key in j.get("secrets", [j["secret"]]):
+            check(db.execute("""SELECT 1 FROM rf_targets t JOIN rf_action_inputs s ON t.project=s.repo_id
                 WHERE s.repo_id=? AND s.plain IS NULL AND s.id=? AND t.id=? AND t.label=? AND t.paused=0""",
-                (repo,j["secret"],j["target"],j["runner"])).fetchone():
-                db.execute("UPDATE rf_ci_jobs SET status='failed' WHERE pipe=? AND name=?",(pid,name))
-                states[name]="failed"
+                (repo, key, j["target"], j["runner"])).fetchone(), "secret unavailable")
+    else:
+        for param, ref in j.get("from", {}).items():
+            producer, _, key = ref.rpartition(".")
+            check(states[producer] == "success", "producer failed")
+            if producer not in outputs:
+                outputs[producer] = output_values(db, runs[producer], data["jobs"][producer]["outputs"])
+            task["inputs"][param] = outputs[producer][key]
+        downloads = [runs[n] for n in j.get("needs", [])
+                     if states[n] == "success" and "artifacts" in data["jobs"][n]]
+        if downloads:
+            task["downloads"] = downloads
+    spec = job_spec(task)
+    rid = db.execute("""INSERT INTO rf_runs(repo_id,author_id,branch,oid,label,secret_id,target)
+         VALUES(?,?,?,?,?,?,?)""", (repo, cfg["owner"], p["ref"], p["oid"], j["runner"],
+                                    j.get("secret"), j.get("target"))).lastrowid
+    db.execute("UPDATE rf_ci_jobs SET run=?,spec=? WHERE pipe=? AND name=?", (rid, spec, p["id"], name))
+    if len(j.get("secrets", [])) > 1:
+        db.executemany("INSERT INTO rf_extra_secrets(run,input) VALUES(?,?)",
+                       ((rid, key) for key in j["secrets"][1:]))
+    if "downloads" in task:
+        db.executemany("INSERT INTO rf_ci_downloads(run,source) VALUES(?,?)",
+                       ((rid, source) for source in task["downloads"]))
+    if bench.get("job") == name:
+        db.execute("INSERT INTO rf_bench_pending(run) VALUES(?)", (rid,))
+
+
+def dependency_state(job, states):
+    """A skipped prerequisite cannot accidentally release a success-only job."""
+    deps = [states[n] for n in job.get("needs", [])]
+    if any(v not in ("success", "failed", "cancelled", "skipped") for v in deps):
+        return "waiting"
+    if job.get("when") == "always":
+        return "ready"
+    if job.get("when") == "failure":
+        return "ready" if any(v in ("failed", "cancelled") for v in deps) else "skipped"
+    return "ready" if all(v == "success" for v in deps) else "skipped"
+
+
+def job_order(jobs):
+    remaining = set(jobs)
+    while remaining:
+        ready = [n for n in jobs if n in remaining and not remaining.intersection(jobs[n].get("needs", []))]
+        check(ready, "dependency cycle")
+        remaining.difference_update(ready)
+        yield from ready
+
+
+def pipeline_states(db, pid):
+    rows = db.execute("""SELECT j.name,coalesce(r.status,j.status),j.run FROM rf_ci_jobs j
+            LEFT JOIN rf_run_state r ON j.run=r.id WHERE j.pipe=?""", (pid,)).fetchall()
+    return {n: state for n, state, _ in rows}, {n: rid for n, _, rid in rows}
+
+
+def advance(db,cfg,doc):
+    repo = cfg["repo"]
+    busy = set()
+    pending = db.execute("SELECT id FROM rf_ci_pipes WHERE repo=? AND status IN ('active','approval') ORDER BY id",
+                         (repo,)).fetchall()
+    for pid, in pending:
+        # A follow-up created earlier in this pass can supersede other queued runs.
+        p = db.execute("SELECT * FROM rf_ci_pipes WHERE id=? AND status IN ('active','approval')", (pid,)).fetchone()
+        if p is None:
+            continue
+        data = json.loads(p["plan"])
+        group = data.get("group")
+        if group and group in busy:
+            continue
+        states, runs = pipeline_states(db, pid)
+        bench = doc.get("benchmarks", {})
+        if bench:
+            evaluate(db, p, data, bench, states)
+        active = sum(v in ("queued", "running") for v in states.values())
+        outputs = {}
+        for name in job_order(data["jobs"]):
+            if states[name] not in ("waiting", "approval"):
                 continue
-            rid=db.execute("""INSERT INTO rf_runs(repo_id,author_id,branch,oid,label,secret_id,target)
-                 VALUES(?,?,?,?,?,?,?)""",(repo,cfg["owner"],p["ref"],p["oid"],j["runner"],j.get("secret"),j.get("target"))).lastrowid
-            db.execute("UPDATE rf_ci_jobs SET run=? WHERE pipe=? AND name=?",(rid,pid,name))
-            if doc.get("benchmarks",{}).get("job")==name:
-                db.execute("INSERT INTO rf_bench_pending(run) VALUES(?)",(rid,))
-            states[name]="queued"
-            active+=1
-        status=("active" if active else "failed" if {"failed","cancelled"}&set(states.values())
-                else "approval" if "approval" in states.values() else "success")
-        db.execute("UPDATE rf_ci_pipes SET status=? WHERE id=?",(status,pid))
-        downstream=doc["triggers"].get("pipeline",{})
-        if downstream.get("after")==p["event"] and downstream.get("status","success")==status:
+            decision = dependency_state(data["jobs"][name], states)
+            if decision == "waiting":
+                continue
+            if decision == "ready":
+                if states[name] == "approval" or active >= doc.get("parallel", 4):
+                    continue
+                try:
+                    dispatch(db, cfg, p, data, name, bench, states, runs, outputs)
+                except ValueError:
+                    decision = "failed"
+                else:
+                    states[name] = "queued"
+                    active += 1
+                    continue
+            db.execute("UPDATE rf_ci_jobs SET status=? WHERE pipe=? AND name=?", (decision, pid, name))
+            states[name] = decision
+        status = ("active" if active else "approval" if "approval" in states.values()
+                  else "failed" if {"failed", "cancelled"} & set(states.values()) else "success")
+        db.execute("UPDATE rf_ci_pipes SET status=? WHERE id=?", (status, pid))
+        if group and status in ("active", "approval"):
+            busy.add(group)
+        downstream = doc["triggers"].get("pipeline", {})
+        if downstream.get("after") == p["event"] and downstream.get("status", "success") == status:
             create(db,cfg,doc,"pipeline",p["ref"],p["oid"],tag=data["tag"],historical=data["historical"])
 
 
@@ -214,6 +355,15 @@ def events(db,cfg,doc,path,now,current):
     refs=current["refs"]
     old=previous["refs"]
     covered=set()
+    # Enumerating every file after the first push of a large repository can
+    # dominate the entire scheduler pass. Only path filters need this list.
+    jobs = expand(doc)[0]
+    def changed_paths(event, previous, tip):
+        rule = doc["triggers"].get(event)
+        if rule is not None and rule.get("enabled", True) and ("paths" in rule or any(
+                "paths" in j and event in j.get("on", [event]) for j in jobs.values())):
+            return files(path, previous, tip)
+        return ()
     for n,(head,base,merged,original) in current["prs"].items():
         before=previous["prs"].get(n)
         key="heads/"+head
@@ -225,7 +375,7 @@ def events(db,cfg,doc,path,now,current):
         if key not in refs or "heads/"+base not in refs:
             continue
         if not before or oid!=old.get(key) or before[:2]!=[head,base]:
-            changed=files(path,refs["heads/"+base],oid)
+            changed=changed_paths("pull_request", refs["heads/"+base], oid)
             if create(db,cfg,doc,"pull_request",head,oid,changed,int(n),base,"updated" if before else "opened"):
                 covered.add(head)
     for key in old.keys()-refs.keys():
@@ -239,7 +389,8 @@ def events(db,cfg,doc,path,now,current):
         if ref in covered and kind=="heads" and doc.get("prefer_pr",True):
             record_skip(db,cfg,"push",ref,oid,["covered by PR"])
             continue
-        create(db,cfg,doc,"tag" if kind=="tags" else "push",ref,oid,files(path,old.get(key),oid))
+        event = "tag" if kind == "tags" else "push"
+        create(db,cfg,doc,event,ref,oid,changed_paths(event, old.get(key), oid))
     rule=doc["triggers"].get("schedule")
     minute=int(now.timestamp())//60
     current["minute"]=minute
@@ -282,8 +433,20 @@ def control(db,cfg,doc,op,arg,current,path):
         stop(db,pid)
     elif op=="retry":
         check(p["status"]=="failed","not failed")
-        db.execute("""UPDATE rf_ci_jobs SET run=NULL,status='waiting' WHERE pipe=? AND
-            (status='failed' OR run IN (SELECT id FROM rf_run_state WHERE status IN ('failed','cancelled')))""",(pid,))
+        data = json.loads(p["plan"])
+        if data.get("group"):
+            for payload, in db.execute("""SELECT plan FROM rf_ci_pipes
+                WHERE repo=? AND status IN ('active','approval')""", (repo,)):
+                check(json.loads(payload).get("group") != data["group"], "group busy")
+        states, _ = pipeline_states(db, pid)
+        reset = set()
+        for name in job_order(data["jobs"]):
+            job = data["jobs"][name]
+            if states[name] in ("failed", "cancelled") or reset.intersection(job.get("needs", [])):
+                reset.add(name)
+                status = "approval" if job["approval"] else "waiting"
+                db.execute("UPDATE rf_ci_jobs SET run=NULL,status=? WHERE pipe=? AND name=?",
+                           (status, pid, name))
         db.execute("UPDATE rf_ci_pipes SET status='active' WHERE id=?",(pid,))
     elif op=="approve":
         check(p["status"]=="approval","not awaiting approval")
@@ -292,9 +455,9 @@ def control(db,cfg,doc,op,arg,current,path):
             git(path,"merge-base","--is-ancestor",p["oid"],current["refs"][key])
         else:
             check(current["refs"].get(key)==p["oid"],"ref moved")
-        success={row[0] for row in db.execute("SELECT j.name FROM rf_ci_jobs j JOIN rf_run_state r ON r.id=j.run WHERE j.pipe=? AND r.status='success'",(pid,))}
+        states, _ = pipeline_states(db, pid)
         for name,j in json.loads(p["plan"])["jobs"].items():
-            if set(j.get("needs",[]))<=success:
+            if dependency_state(j, states) == "ready":
                 db.execute("UPDATE rf_ci_jobs SET status='waiting' WHERE pipe=? AND name=? AND status='approval'",(pid,name))
         db.execute("UPDATE rf_ci_pipes SET status='active' WHERE id=?",(pid,))
     else:
@@ -322,8 +485,10 @@ def request(db,data,r):
                     templates[scope+"/"+file.stem]=parse(file.read_text())
             doc=parse(arg,templates)
             arg=json.dumps(doc,ensure_ascii=False,indent=2)
+            if len(arg.encode()) > 16384:
+                arg=json.dumps(doc,ensure_ascii=False,separators=(",", ":"))
             parse(arg)
-            required=",".join(doc.get("required",[]))
+            required=",".join(expand(doc)[1])
         for pid, in db.execute("SELECT id FROM rf_ci_pipes WHERE repo=? AND status IN ('active','approval')",(repo,)).fetchall():
             stop(db,pid)
         db.execute("""INSERT INTO rf_ci(repo,owner,config,revision,required,snapshot) VALUES(?,?,?,1,?,?)
@@ -364,6 +529,10 @@ def tick(db,data):
         except Exception as exc:
             print("Pipeline tick failed",repo,type(exc).__name__,file=sys.stderr,flush=True)
     board.tick(db,data,git)
+    try:
+        housekeeping.collect(db, data)
+    except (OSError, sqlite3.Error) as exc:
+        print("Storage cleanup deferred", type(exc).__name__, file=sys.stderr, flush=True)
 
 
 def main():

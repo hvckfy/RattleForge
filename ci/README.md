@@ -26,19 +26,18 @@ See [installation commands](../deploy/server/README.md#actions-and-board-automat
 for both deployments and [Actions and benchmarks](../docs/actions.md)
 for enrollment, explanations, templates and report examples.
 
-## Upgrade from alpha.11
+## Upgrade from earlier alphas
 
 1. Drain running jobs. Stop the scheduler, workers, server and Git writers.
    Back up the entire data directory, matching server keys and worker configuration.
-2. Replace the server and SSH helper. Install all three scheduler modules
-   together, including the new `board.py` alongside `planner.py` and
-   `scheduler.py`. Use a root-owned 0755 directory and 0644 files. Even
-   installations without board rules import this module. With Docker, replace
+2. Replace the server and SSH helper. Install `board.py`,
+   `planner.py`, `housekeeping.py` and `scheduler.py` together in a root-owned
+   0755 directory with 0644 files. The scheduler imports all four modules.
+   The optional `vm_controller.py` runs separately. With Docker, replace
    both server and scheduler containers using the same new image.
-3. Update both `rattleforge_runner.py` and `linux_executor.py` on workers
-   that accept benchmarks. Preserve the runner token, tool tree and allowlist.
-   The executor must be executable. An alpha.11 executor rejects the new
-   benchmark job description.
+3. Upgrade workers before enabling new job settings. Preserve the runner token,
+   tool tree and allowlist. Keep the isolated executor executable. For native
+   workers follow the [operator profile guide](../runner/NATIVE.md).
 4. Start the server first so it can migrate the existing database. Existing
    Actions policies stay in place. Start the scheduler and workers, verify
    the simulator and queue a test job. Existing runs have no benchmark data.
@@ -117,8 +116,9 @@ jobs keep their own lifetimes.
 Use job-level `on` and `paths` to narrow execution. Omitting `on` includes the
 job on every matching event, including follow-ups. For example, the policy
 above repeats test, lint and build after a successful push. `needs` lists
-prerequisites. All must succeed before the dependent job runs. A filtered
-prerequisite also filters its dependants. Unknown names and cycles are rejected.
+prerequisites. Their default condition is success. A prerequisite excluded
+during planning also filters its dependants, including finalizers. Unknown
+names and cycles are rejected.
 
 ## External requests and templates
 
@@ -145,17 +145,186 @@ run on PRs. A missing or skipped required job blocks merging. A pending
 benchmark must finish evaluation too. A protected tag pattern gates Actions
 execution by owner approval. It does not prevent Git clients from writing tags.
 Review the exact commit before approval. An environment requires approval too.
-For a secret add `secret` (repository secret ID) and `target` (confirmed runner ID)
-to an environment job restricted to `on: [tag]`. The worker must opt in with
+Use either `secret: 4` or `secrets: [4, 8]` for up to eight distinct repository
+secret IDs. Supply `target` (confirmed runner ID) on an environment job restricted
+to `on: [tag]`. Approval is still mandatory. The worker must opt in with
 `--allow-secrets` and explicitly allow the input and `refs/tags/TAG` in `input_branches`.
-Secret jobs suppress output. The stock sandbox has no network and a minimal
+Secret jobs suppress output and cannot declare a matrix, outputs, artifact or cache transfers. The stock sandbox has no network and a minimal
 BusyBox tree. Jobs use independent snapshots with no shared workspace.
 Publishing externally requires a separately provisioned compatible executor.
 
-Each policy supports 1–32 jobs. Job names and runner labels match
-`[A-Za-z0-9._-]{1,64}`. Commands are limited to 512 UTF-8 bytes. The
-per-pipeline `parallel` limit is 1–16, default 4, subject to runner slots.
-Maxima and defaults are 180 CPU seconds per process, 512 MiB of address space
-per process and 300 wall seconds. Retain cgroup limits for the whole worker.
-Each attempt has a 64 KiB log budget. Cancellation invalidates leases.
-Running commands stop on lease loss.
+Policies support 1–32 jobs **after** matrix expansion. Job names and runner
+labels match `[A-Za-z0-9._-]{1,64}`. Commands are limited to 512 UTF-8 bytes.
+The per-pipeline `parallel` limit is 1–16, default 4, subject to runner slots.
+The isolated adapter keeps its previous ceilings of 180 CPU seconds per process,
+512 MiB of address space per process and 300 seconds wall time. These remain
+the defaults for named jobs. The native worker allows larger values within
+its operator profile. A job may request up to 604800 CPU seconds per process
+(`cpu`), 1024 cores (`cpus`), 1048576 MiB (`memory`), 16777216 MiB (`disk`) and
+86400 seconds wall time (`timeout`). `network` and an exact Docker `image`
+are optional. The worker controls permission, quotas and available tools.
+Keep benchmark jobs on the isolated Linux adapter.
+
+## Conditions, matrices and finalizers
+
+Keep custom settings in the YAML editor. Templates at the top level can
+supply reusable job fields. A job's `extends` selects one entry and its own
+fields override the template. The same template map may come from the
+shared policy snapshot described above.
+
+```yaml
+triggers:
+  manual: {inputs: [CHANNEL]}
+  push: {branches: [main]}
+concurrency: {group: builds, scope: ref, mode: queue}
+templates:
+  compile:
+    runner: "${OS}"
+    run: "cargo build --release"
+    timeout: 14400
+    cpu: 36000
+    memory: 8192
+    artifacts: [target/release]
+jobs:
+  build:
+    extends: compile
+    matrix:
+      OS: [linux, windows, macos]
+  package:
+    runner: linux
+    needs: [build]
+    run: "sh ci/package.sh"
+    artifacts: [dist]
+    outputs: [VERSION]
+  report:
+    runner: linux
+    needs: [package]
+    if: {ref: main, inputs: {CHANNEL: preview}}
+    from: {RELEASE: package.VERSION}
+    run: 'printf "%s" "$RF_PARAM_RELEASE"'
+  diagnose:
+    runner: linux
+    needs: [build, package]
+    when: failure
+    run: "sh ci/diagnose.sh"
+  cleanup:
+    runner: linux
+    needs: [build, package, diagnose]
+    when: always
+    run: "sh ci/cleanup.sh"
+```
+
+- A matrix forms the Cartesian product of up to eight named axes. Values
+  are unique strings matching the label syntax. The expanded names here
+  are `build.linux`, `build.windows` and `build.macos`. The expanded name
+  must be unique and fit 64 characters. `needs: [build]` and `required: [build]`
+  select every variant. Only the runner label interprets `${OS}`. Commands
+  receive matrix values via `RF_PARAM_OS`.
+- `if` matches all specified `ref`, `target`, `action` and `inputs` patterns,
+  using the same wildcards as triggers. Input filters see trigger inputs
+  and matrix values. Missing input means no match. The simulator evaluates
+  these predicates before any command runs.
+- `when: success` requires all direct dependencies to succeed. `failure` runs
+  after all direct dependencies finish when at least one failed or was
+  cancelled. `always` also accepts skipped dependencies. A finalizer cannot
+  turn a failed pipeline into a success. Retry re-evaluates downstream
+  jobs and requires fresh approvals. Cancelling an entire pipeline,
+  replacing its policy or superseding it invalidates leases and suppresses
+  pending commands, including finalizers. Use independent infrastructure
+  cleanup for VM power management.
+- A concurrency group covers one repository by default. `scope: ref`
+  separates branches and tags. `mode: queue` processes matching pipelines
+  in order, including approval waits. `mode: cancel` supersedes older runs.
+  An explicit group replaces `cancel_stale` for newly selected pipelines.
+- The example expects the package script to print `RF_OUTPUT VERSION=1.2.3`
+  on a separate line. A consumer maps that value to `RF_PARAM_RELEASE`.
+  Only declared outputs from successful direct prerequisites can be read.
+  Each must appear once with 1–128 printable UTF-8 bytes. Missing, duplicate
+  or invalid outputs fail the consuming job before dispatch. Job inputs
+  have a combined budget of eight unique names across parameters, matrix
+  axes and imported outputs. Outputs are public log text. Never put secrets
+  into them or evaluate them as shell commands.
+
+## File transfers and caching
+
+A native job can publish files and directories via `artifacts` after success.
+Each ordinary dependent job receives its successful direct producers' bundles
+in `.rf-artifacts/<source-run-id>/`. The scheduler records the permitted run
+IDs alongside each consumer. A failed dependency cannot publish an input to a
+cleanup job. Keep output paths distinct from the project checkout.
+
+```yaml
+triggers: {manual: {}}
+jobs:
+  build:
+    runner: linux-builder
+    run: "cargo build --release"
+    timeout: 7200
+    cpu: 7200
+    memory: 4096
+    cache:
+      key: cargo-release
+      files: [Cargo.lock]
+      paths: [target]
+      restore_keys: [cargo-release-, cargo-]
+    artifacts: [target/release/app]
+```
+
+The cache key includes the selected lockfile names and contents, computed
+before execution. On an exact miss the runner tries the listed prefixes in
+order. Use paths relative to the workspace with no wildcards, absolute names
+or parent components. Each list has a maximum of 16 paths. Avoid symlinks,
+hardlinks and platform-reserved names. Keep the serialized job within 8192
+bytes, including inputs and transfer metadata. Pre-existing files are never
+overwritten on extraction. The scheduler periodically collects expired files.
+Release attachments stay pinned while a release references them.
+
+## Optional Proxmox power controller
+
+The independent Linux controller watches queued pipeline jobs through a
+read-only connection to the forge database. Run **one instance per dedicated
+VM**, outside the guest, under a separate service account. Give the guest
+runner its own project registration and label. Only a queued job eligible for
+that registration can request startup. All live leases for the runner block
+shutdown, even for direct runs. No pipeline chooses a VM ID, URL or token.
+
+Use a separate Proxmox API token scoped to the guest with `VM.Audit` and
+`VM.PowerMgmt`. Store the token as `USER@REALM!TOKENID=UUID` in a private
+file. Both configuration and token files must use absolute paths, be owned
+by root or the controller account and have no group or world permissions.
+Use a certificate trusted by the host or specify a CA file. See the
+[Proxmox status and power API](https://github.com/proxmox/qemu-server/blob/master/src/PVE/API2/Qemu.pm)
+and [token documentation](https://pve.proxmox.com/pve-docs/pveum-plain.html).
+
+```json
+{
+  "host": "pve.example",
+  "port": 8006,
+  "node": "pve2",
+  "vmid": 120,
+  "project": 14,
+  "runner": 9,
+  "label": "windows",
+  "token_file": "/etc/rf-vm/windows.token",
+  "ca_file": "/etc/rf-vm/cluster-ca.pem",
+  "startup_seconds": 600,
+  "idle_seconds": 120
+}
+```
+
+```sh
+python3 -EsB /opt/rattleforge-ci/vm_controller.py \
+  --config /etc/rf-vm/windows.json --data /var/lib/rattleforge \
+  --state /var/lib/rf-vm/windows
+```
+
+Keep the state directory private and durable. The controller checks every
+ten seconds, records accepted starts and waits for the task to finish.
+Once idle after success, failure or cancellation, it requests a graceful
+guest shutdown. It retries a pending shutdown after 90 seconds. A VM that
+fails to claim its queue is shut down after `startup_seconds`. A new run
+ID can wake it again. Existing external sessions are never adopted. A change
+of QEMU PID releases ownership. Do not mix manual starts with this automation.
+Ensure the guest supports ACPI shutdown. The controller never forces power off.
+An unavailable management API, an unresponsive guest or interruption between
+a start request and recording its response can require operator intervention.

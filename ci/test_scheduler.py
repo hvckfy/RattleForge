@@ -40,7 +40,8 @@ class Cases(unittest.TestCase):
         INSERT INTO rf_repos VALUES(1,1,1);
         CREATE TABLE rf_pulls(repo_id,number,head_ref,base_ref,merged,head_oid,closed DEFAULT 0);
         CREATE TABLE rf_runs(id INTEGER PRIMARY KEY,repo_id,author_id,branch,oid,label,state DEFAULT 'queued',lease_until,secret_id,target,attempt DEFAULT 1,runner_id);
-        CREATE TABLE rf_run_attempts(run_id,attempt,runner_id,log);
+        CREATE TABLE rf_run_attempts(run_id,attempt,runner_id,log,PRIMARY KEY(run_id,attempt));
+        CREATE TABLE rf_action_inputs(id INTEGER PRIMARY KEY,repo_id,plain);
         CREATE VIEW rf_run_state AS SELECT *,state AS status FROM rf_runs;
         """)
         src=(Path(__file__).parent.parent/"forge_actions/src/pipelines.rt").read_text()
@@ -195,3 +196,249 @@ class Cases(unittest.TestCase):
         self.assertTrue(plan(doc,"tag","v1")[0]["deploy"]["approval"])
         doc["triggers"]["tag"]["pattern"]="**"
         self.assertNotIn("deploy",plan(doc,"tag","dev")[0])
+
+    def statuses(self, pid=1):
+        return dict(self.db.execute("""SELECT j.name,coalesce(q.status, j.status) FROM rf_ci_jobs j
+            LEFT JOIN rf_run_state q ON j.run=q.id WHERE j.pipe=?""", (pid,)))
+
+    def start(self, policy, ref="main"):
+        self.send("apply", policy)
+        self.assertEqual(self.msg(), "Saved")
+        self.send("manual", json.dumps({"ref": ref}))
+        self.assertEqual(self.msg(), "Queued")
+
+    def test_conditions_approval_and_retry(self):
+        self.start("""
+        triggers: {manual: {}}
+        jobs:
+          clean: {runner: linux, needs: [build, report], when: always, run: tidy}
+          report: {runner: linux, needs: [compile], when: failure, run: explain}
+          build: {runner: linux, needs: [compile], approval: true, run: build}
+          compile: {runner: linux, run: test}
+        """)
+        db = self.db
+        db.execute("UPDATE rf_runs SET state='failed'")
+        self.step()
+        self.assertEqual(self.statuses(), dict(compile="failed", report="queued", build="skipped", clean="waiting"))
+        db.execute("UPDATE rf_runs SET state='success' WHERE state='queued'")
+        self.step()
+        self.assertEqual(self.statuses()["clean"], "queued")
+        db.execute("UPDATE rf_runs SET state='success' WHERE state='queued'")
+        self.step()
+        self.assertEqual(db.execute("SELECT status FROM rf_ci_pipes").fetchone()[0], "failed")
+        self.send("retry", 1)
+        self.assertEqual(self.statuses(), dict(compile="queued", report="waiting", build="approval", clean="waiting"))
+        db.execute("UPDATE rf_runs SET state='success' WHERE state='queued'")
+        self.step()
+        self.assertEqual(self.statuses()["report"], "skipped")
+        self.send("approve", 1)
+        self.assertEqual(self.statuses()["build"], "queued")
+        self.send("cancel", 1)
+        self.assertEqual(self.statuses()["clean"], "cancelled")
+        self.step()
+        self.assertEqual(db.execute("SELECT count(*) FROM rf_runs WHERE state='queued'").fetchone()[0], 0)
+
+    def test_condition_filter_and_matrix(self):
+        policy = """
+        required: [build]
+        triggers: {manual: {}, pull_request: {}}
+        templates:
+          common: {runner: "${OS}", run: "echo $RF_PARAM_OS", timeout: 7200, memory: 8192}
+        jobs:
+          build:
+            extends: common
+            matrix: {OS: [linux, windows, macos], ARCH: [x64, arm64]}
+          pack: {runner: linux, needs: [build], run: package}
+          skipped: {runner: linux, if: {ref: "dev/**"}, run: noop}
+        """
+        self.start(policy)
+        db = self.db
+        required = db.execute("SELECT required FROM rf_ci").fetchone()[0].split(",")
+        self.assertEqual(len(required), 6)
+        self.assertEqual(set(self.statuses()) - {"pack"}, set(required))
+        self.assertEqual(list(self.statuses().values()).count("queued"), 4)
+        build = db.execute("""SELECT r.label, j.spec FROM rf_ci_jobs j JOIN rf_runs r ON r.id=j.run
+                                WHERE name='build.windows.arm64'""").fetchone()
+        self.assertEqual(build[0], "windows")
+        spec = json.loads(build[1])
+        self.assertEqual(spec["inputs"], {"OS":"windows", "ARCH":"arm64"})
+        self.assertEqual(spec["timeout"], 7200)
+        self.assertEqual(spec["memory"], 8192)
+        self.assertEqual(spec["run"], "echo $RF_PARAM_OS")
+        db.execute("UPDATE rf_runs SET state='success'")
+        self.step()
+        self.assertEqual(self.statuses()["pack"], "waiting")
+        db.execute("UPDATE rf_runs SET state='success'")
+        self.step()
+        self.assertEqual(self.statuses()["pack"], "queued")
+        for bad in (policy.replace("OS: [linux", "OS: [linux, linux"),
+                    policy.replace("OS: [linux", "OS: [x, y, z, a, b, c, d, e, f, g, h, i, j, k, linux"),
+                    policy.replace("${OS}", "${BAD}"), policy.replace("7200", "86401"),
+                    policy.replace("needs: [build]", "needs: [pack]")):
+            with self.assertRaises(ValueError):
+                parse(bad)
+
+    def test_input_filter(self):
+        doc = parse("""
+        triggers: {manual: {inputs: [REGION]}}
+        jobs:
+          sync: {runner: linux, run: go, if: {inputs: {REGION: "eu-*"}}}
+        """)
+        self.assertEqual(set(plan(doc, "manual", "main", params={"REGION":"eu-2"})[0]), {"sync"})
+        self.assertFalse(plan(doc, "manual", "main")[0])
+        self.assertFalse(plan(doc, "manual", "main", params={"REGION":"us-1"})[0])
+
+    def test_concurrency_queue(self):
+        self.start("""
+        concurrency: {group: build, mode: queue, scope: ref}
+        triggers: {manual: {}}
+        jobs:
+          build: {runner: linux, run: make}
+        """)
+        self.git("branch", "feature")
+        self.send("manual", '{"ref":"main"}')
+        self.send("manual", '{"ref":"feature"}')
+        self.assertEqual(self.statuses(1), {"build":"queued"})
+        self.assertEqual(self.statuses(2), {"build":"waiting"})
+        self.assertEqual(self.statuses(3), {"build":"queued"})
+        self.db.execute("UPDATE rf_runs SET state='failed' WHERE id=1")
+        self.step()
+        self.assertEqual(self.statuses(2), {"build":"queued"})
+        self.send("retry", 1)
+        self.assertIn("group busy", self.msg())
+
+    def test_concurrency_cancel(self):
+        self.start("""
+        concurrency: {group: release, mode: cancel}
+        triggers: {manual: {}}
+        jobs:
+          build: {runner: linux, run: make}
+        """)
+        self.git("branch", "feature")
+        self.send("manual", '{"ref":"feature"}')
+        self.assertEqual(self.statuses(1), {"build":"cancelled"})
+        self.assertEqual(self.statuses(2), {"build":"queued"})
+
+    def test_outputs_and_artifacts(self):
+        db = self.db
+        self.start("""
+        triggers: {manual: {}}
+        jobs:
+          build:
+            runner: docker
+            image: "registry.local/tool:stable"
+            cpus: 4
+            disk: 8192
+            network: true
+            run: "build"
+            outputs: [VERSION]
+            artifacts: [dist]
+            cache: {key: cargo, paths: [target], files: [Cargo.lock], restore_keys: [earlier]}
+          pack:
+            runner: linux
+            needs: [build]
+            from: {RELEASE: build.VERSION}
+            run: "package"
+        """)
+        spec = json.loads(db.execute("SELECT spec FROM rf_ci_jobs WHERE run=1").fetchone()[0])
+        self.assertEqual(spec["cache"]["files"], ["Cargo.lock"])
+        self.assertEqual(spec["artifacts"], ["dist"])
+        self.assertEqual(spec["image"], "registry.local/tool:stable")
+        self.assertEqual(spec["disk"], 8192)
+        self.assertEqual(spec["cpus"], 4)
+        self.assertIs(spec["network"], True)
+        db.execute("UPDATE rf_runs SET state='success',runner_id=2")
+        db.execute("INSERT INTO rf_run_attempts VALUES(1,1,2,'RF_OUTPUT VERSION=stale')")
+        chunks = ["a"*8192]*10 + ["\nRF_OUT","PUT VERSION=1.2.3\n"]
+        offset = 0
+        for line in chunks:
+            db.execute("INSERT INTO rf_log_chunks(run_id,attempt,offset,data) VALUES(1,1,?,?)", (offset,line))
+            offset += len(line)
+        self.step()
+        spec = json.loads(db.execute("SELECT spec FROM rf_ci_jobs WHERE run=2").fetchone()[0])
+        self.assertEqual(spec["inputs"], {"RELEASE":"1.2.3"})
+        self.assertEqual(spec["downloads"], [1])
+        self.assertEqual([tuple(r) for r in db.execute("SELECT run,source FROM rf_ci_downloads")], [(2,1)])
+
+    def test_missing_outputs_fail_consumer_without_starting_it(self):
+        self.start("""
+        triggers: {manual: {}}
+        jobs:
+          a: {runner: linux, run: demo, outputs: [RESULT]}
+          b: {runner: linux, run: demo, from: {RESULT: a.RESULT}, needs: [a]}
+          c: {runner: linux, run: tidy, needs: [b], when: always}
+        """)
+        self.db.execute("UPDATE rf_runs SET state='success'")
+        self.step()
+        self.assertEqual(self.statuses(), {"a":"success","b":"failed","c":"queued"})
+
+    def test_invalid_transfers(self):
+        for option in ("cache: {key: x, paths: [../x]}", "artifacts: [/etc]", "network: 1",
+                       "image: '-x'", "when: wrong", "from: {A: other.A}"):
+            with self.assertRaises(ValueError):
+                parse(RULES.replace("run: echo", "run: echo, " + option))
+
+    def test_multiple_secret_generations(self):
+        db = self.db
+        db.executescript("""
+        INSERT INTO rf_action_inputs VALUES(4,1,NULL),(8,1,NULL),(9,2,NULL);
+        CREATE TABLE rf_targets(id INTEGER PRIMARY KEY,project,label,paused);
+        INSERT INTO rf_targets VALUES(3,1,'linux',0);
+        """)
+        source = """
+        triggers: {tag: {pattern: '**'}}
+        environments: [prod]
+        protected_tags: ['v*']
+        jobs:
+          deploy:
+            runner: linux
+            on: [tag]
+            environment: prod
+            secrets: [4,8]
+            target: 3
+            run: deploy
+        """
+        for bad in ("[4,4]", "[0]", "[]", "true", "[5,6,7,8,9,10,11,12,13]"):
+            with self.assertRaises(ValueError):
+                parse(source.replace("[4,8]", bad))
+        for bad in ("secret: 2", "cache: {key: cargo, paths: [target]}", "artifacts: [bin]", "outputs: [NAME]"):
+            with self.assertRaises(ValueError):
+                parse(source.replace("run: deploy", bad + "\n            run: deploy"))
+        self.send("apply", source)
+        self.git("tag", "unsafe")
+        self.step()
+        self.assertEqual(self.statuses(), {})
+        self.git("tag", "v1")
+        self.step()
+        self.assertEqual(self.statuses(), {"deploy": "approval"})
+        self.send("approve", 1)
+        self.assertEqual(tuple(db.execute("SELECT secret_id,target FROM rf_runs").fetchone()), (4,3))
+        self.assertEqual(tuple(db.execute("SELECT run,input FROM rf_extra_secrets").fetchone()), (1,8))
+        db.execute("DELETE FROM rf_action_inputs WHERE id=8")
+        self.assertEqual(self.statuses()["deploy"], "cancelled")
+        self.send("apply", source.replace("[4,8]", "[4,9]"))
+        self.git("tag", "v2")
+        self.step()
+        self.send("approve", 2)
+        self.assertEqual(self.statuses(2), {"deploy": "failed"})
+
+    def test_large_benchmark_log_final_record_across_chunks(self):
+        self.start("""
+        triggers: {manual: {}}
+        jobs:
+          speed: {runner: linux, run: bench}
+        benchmarks:
+          baseline: main
+          results: test.json
+          metrics: {rss: {better: lower}}
+        """)
+        db = self.db
+        db.execute("INSERT INTO rf_run_attempts VALUES(1,1,1,'truncated')")
+        db.execute("UPDATE rf_runs SET state='success',runner_id=1")
+        ctx = dict(model="Test", arch="x86_64", kernel="test", match="d"*64, cpu=180, memory=512, cpus=4)
+        chunks = ["x"*8192]*10 + ['\nRF_SAMPLE {"rss":3}\nRF_CON', 'TEXT ' + json.dumps(ctx)]
+        db.executemany("INSERT INTO rf_log_chunks VALUES(1,1,?,?)",
+                       [(8192*i, chunk) for i,chunk in enumerate(chunks)])
+        self.step()
+        self.assertEqual(self.statuses(), {"speed":"success"})
+        self.assertEqual(db.execute("SELECT verdict FROM rf_bench_reports").fetchone()[0], "first")

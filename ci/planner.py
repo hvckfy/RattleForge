@@ -1,5 +1,5 @@
 """Pure rules shared by the scheduler and the Actions simulator."""
-import json
+import itertools
 import math
 import re
 from zoneinfo import ZoneInfo
@@ -100,6 +100,125 @@ def benchmark_config(bench, jobs):
         rule["tolerance"] = tolerance
 
 
+# A matrix is expanded after loading a reviewed policy. Never interpolate
+# event inputs or matrix values into shell commands.
+AXIS = re.compile(r"\$\{([A-Z][A-Z0-9_]{0,47})\}")
+JOB_KEYS = {
+    "run", "runner", "needs", "on", "approval", "environment", "secret", "secrets", "target", "paths",
+    "cpu", "memory", "timeout", "cpus", "disk", "network", "image", "if", "when",
+    "matrix", "outputs", "from", "artifacts", "cache",
+}
+MAXIMUM = {"cpu": 604800, "memory": 1048576, "timeout": 86400, "cpus": 1024, "disk": 16777216}
+
+
+def file_list(items):
+    return isinstance(items, list) and 1 <= len(items) <= 16 and all(
+        isinstance(path, str) and 1 <= len(path) <= 256
+        and all(not part.endswith(".") and part.lower() not in (".git", ".rf-artifacts") and re.fullmatch(r"[a-zA-Z0-9._-]+", part)
+                for part in path.split("/")) for path in items)
+
+
+def validate_job(job, name):
+    check(set(job) <= JOB_KEYS, name)
+    check(job.get("when", "success") in ("success", "failure", "always"), "when")
+    check(job.get("when") != "failure" or job.get("needs"), "failure requires needs")
+    condition = job.get("if", {})
+    check(isinstance(condition, dict) and set(condition) <= {"ref", "target", "action", "inputs"}, "if")
+    for field in ("ref", "target", "action"):
+        if field in condition:
+            check(isinstance(condition[field], str) and 0 < len(condition[field]) <= 200, "if." + field)
+    check(isinstance(condition.get("inputs", {}), dict) and all(
+        isinstance(key, str) and PARAM.fullmatch(key) and isinstance(value, str) and len(value) <= 128
+        for key, value in condition.get("inputs", {}).items()), "if.inputs")
+    for key, cap in MAXIMUM.items():
+        check(type(job.get(key, cap)) is int and 1 <= job.get(key, cap) <= cap, key)
+    check(type(job.get("network", False)) is bool, "network")
+    if "image" in job:
+        image = job["image"]
+        check(isinstance(image, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./_:@-]{0,511}", image), "image")
+    if "artifacts" in job:
+        check(file_list(job["artifacts"]), "artifacts")
+    if "cache" in job:
+        cache = job["cache"]
+        check(isinstance(cache, dict) and set(cache) <= {"key", "paths", "files", "restore_keys"}
+              and names([cache.get("key")]) and file_list(cache.get("paths"))
+              and ("files" not in cache or file_list(cache["files"]))
+              and names(cache.get("restore_keys", [])) and len(cache.get("restore_keys", [])) <= 8, "cache")
+    outputs = job.get("outputs", [])
+    check(names(outputs) and len(outputs) <= 8 and len(set(outputs)) == len(outputs)
+          and all(PARAM.fullmatch(k) for k in outputs), "outputs")
+    sources = job.get("from", {})
+    check(isinstance(sources, dict) and len(sources) <= 8 and all(
+        isinstance(k, str) and PARAM.fullmatch(k) and isinstance(v, str) for k, v in sources.items()), "from")
+    if "secrets" in job:
+        ids = job["secrets"]
+        check("secret" not in job and isinstance(ids, list) and 1 <= len(ids) <= 8
+              and all(type(v) is int and 0 < v < 2**63 for v in ids)
+              and len(ids) == len(set(ids)), "secrets")
+        job["secret"] = ids[0]
+    if "secret" in job:
+        check(not {"matrix", "outputs", "from", "artifacts", "cache"} & job.keys(),
+              "secret jobs cannot use a matrix, outputs or transfers")
+
+
+def expand(doc):
+    """Expand explicit axes and fan-in edges without persisting an enlarged policy."""
+    templates = doc.get("templates", {})
+    check(isinstance(templates, dict) and names(list(templates)) and len(templates) <= 32
+          and all(isinstance(t, dict) and set(t) <= JOB_KEYS for t in templates.values()), "templates")
+    jobs, groups = {}, {}
+    for name, raw in doc["jobs"].items():
+        check(isinstance(raw, dict), name)
+        job = dict(raw)
+        if "extends" in job:
+            key = job.pop("extends")
+            check(isinstance(key, str) and key in templates, "unknown job template")
+            job = {**templates[key], **job}
+        validate_job(job, name)
+        matrix = job.pop("matrix", {})
+        check(isinstance(matrix, dict) and len(matrix) <= 8, "matrix")
+        for key, values in matrix.items():
+            check(isinstance(key, str) and PARAM.fullmatch(key) and names(values)
+                  and values and len(set(values)) == len(values), "matrix axis")
+        check(math.prod(map(len, matrix.values())) + len(jobs) <= 32, "more than 32 expanded jobs")
+        check(isinstance(job.get("runner"), str), "runner")
+        groups[name] = []
+        for row in itertools.product(*matrix.values()):
+            params = dict(zip(matrix, row))
+            label = AXIS.sub(lambda m: params.get(m[1], ""), job["runner"])
+            check(all(k in params for k in AXIS.findall(job["runner"])) and NAME.fullmatch(label), "runner")
+            identifier = ".".join((name,) + row)
+            check(NAME.fullmatch(identifier) and identifier not in jobs, "duplicate or invalid expanded name")
+            groups[name].append(identifier)
+            jobs[identifier] = {**job, "runner": label, "params": params}
+    for job in jobs.values():
+        check(names(job.get("on", [])), "on")
+        needs = job.get("needs", [])
+        check(names(needs) and set(needs) <= groups.keys(), "needs")
+        job["needs"] = [part for key in dict.fromkeys(needs) for part in groups[key]]
+        for ref in job.get("from", {}).values():
+            producer, _, key = ref.rpartition(".")
+            check(producer in job["needs"] and key in jobs[producer].get("outputs", []), "unknown output")
+        params = set(job["params"])
+        sources = set(job.get("from", {}))
+        check(not params & sources, "parameter collision")
+        for event, rule in doc["triggers"].items():
+            if event in job.get("on", [event]):
+                declared = set(rule.get("inputs", []))
+                check(not declared & (params | sources), "parameter collision")
+                check(len(params | sources) + min(8, len(declared)) <= 8, "too many job inputs")
+    required = [part for key in doc.get("required", []) for part in groups[key]]
+    return jobs, required
+
+
+def condition_matches(condition, ref, target, action, params):
+    for field, value in (("ref", ref), ("target", target), ("action", action)):
+        if field in condition and not matches(condition[field], value):
+            return False
+    return all(key in params and matches(pattern, params[key])
+               for key, pattern in condition.get("inputs", {}).items())
+
+
 def parse(source, templates=None):
     check(len(source.encode()) <= 16384, "configuration too large")
     doc = yaml.load(source, Loader=Strict)
@@ -108,7 +227,12 @@ def parse(source, templates=None):
         key = doc.pop("extends")
         check(isinstance(key,str) and key in (templates or {}), "unknown template")
         doc = {**templates[key], **doc}
-    check(set(doc) <= {"triggers","jobs","required","parallel","cancel_stale","prefer_pr","protected_tags","environments","benchmarks"}, "unknown setting")
+    check(set(doc) <= {"triggers","jobs","required","parallel","cancel_stale","prefer_pr","protected_tags","environments","benchmarks","templates","concurrency"}, "unknown setting")
+    if "concurrency" in doc:
+        c = doc["concurrency"]
+        check(isinstance(c, dict) and set(c) <= {"group", "mode", "scope"} and names([c.get("group")])
+              and c.get("mode", "queue") in ("queue", "cancel")
+              and c.get("scope", "repo") in ("repo", "ref"), "concurrency")
     rules, jobs = doc["triggers"], doc["jobs"]
     check(isinstance(rules,dict) and rules and set(rules)<=EVENTS, "invalid triggers")
     check(isinstance(jobs,dict) and 1<=len(jobs)<=32 and names(list(jobs)), "invalid jobs")
@@ -133,21 +257,18 @@ def parse(source, templates=None):
             cron(rule["cron"],datetime.now(ZoneInfo(rule.get("timezone","UTC"))))
         if event=="pipeline":
             check(rule["after"] in EVENTS-{"pipeline"} and rule.get("status","success") in ("success","failed"),"pipeline")
+    jobs, _ = expand(doc)
     done=set()
     for name,job in jobs.items():
-        check(isinstance(job,dict) and set(job)<={"run","runner","needs","on","approval","cpu","memory","timeout","environment","secret","target","paths"},name)
-        check(NAME.fullmatch(job["runner"]) and isinstance(job["run"],str) and 0<len(job["run"].encode())<=512 and "\0" not in job["run"],name)
-        check(names(job.get("needs",[])) and set(job.get("needs",[]))<=jobs.keys(),"needs")
+        check(NAME.fullmatch(job["runner"]) and isinstance(job.get("run"),str) and 0<len(job["run"].encode())<=512 and "\0" not in job["run"],name)
         check(names(job.get("on",[])) and set(job.get("on",[]))<=rules.keys(),"on")
         check(type(job.get("approval",False)) is bool or job["approval"]=="required","approval")
         check(isinstance(job.get("paths",[]),list) and all(isinstance(v,str) for v in job.get("paths",[])),"paths")
-        for key,cap in (("cpu",180),("memory",512),("timeout",300)):
-            check(type(job.get(key,cap)) is int and 1<=job.get(key,cap)<=cap,key)
         if "environment" in job:
             check(job["environment"] in doc.get("environments",[]),"unknown environment")
         if "secret" in job or "target" in job:
             check("environment" in job and job.get("on")==["tag"] and doc.get("protected_tags"),"secret requires protected tag and environment")
-            check(all(type(job[k]) is int and job[k]>0 for k in ("secret","target")),"secret/target")
+            check(all(type(job.get(k)) is int and 0 < job[k] < 2**63 for k in ("secret","target")),"secret/target")
     for _ in jobs:
         done.update(n for n,j in jobs.items() if set(j.get("needs",[]))<=done)
     check(len(done)==len(jobs),"dependency cycle")
@@ -177,9 +298,11 @@ def plan(doc,event,ref,files=(),target="",action="",params=None,open_pr=False):
         return {},["no matching paths"]
     selected,why={},[]
     protected=event=="tag" and any(matches(p,ref) for p in doc.get("protected_tags",[]))
-    for name,j in doc["jobs"].items():
+    for name,j in expand(doc)[0].items():
         if event not in j.get("on",[event]) or not changed(j):
             why.append(name+": event/path filter")
+        elif not condition_matches(j.get("if", {}), ref, target, action, {**params, **j["params"]}):
+            why.append(name+": condition not met")
         elif "secret" in j and not protected:
             why.append(name+": unprotected tag")
         else:
