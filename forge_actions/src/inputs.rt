@@ -132,17 +132,21 @@ impl Actions {
         })
     }
 
-    pub fn scoped_inputs(&self,user:i64,repo:i64)->Result<Vec<(i64,String,String,bool)>,Error>{
+    pub fn scoped_inputs(&self,user:i64,repo:i64)->Result<Vec<(i64,String,String,bool,String)>,Error>{
         self.transaction(|tx|{
             own_project(tx,user,repo)?;
-            let rows=tx.query("SELECT a.id,b.name,b.environment,a.plain IS NULL FROM rf_action_inputs a
+            let rows=tx.query("SELECT a.id,b.name,b.environment,a.plain IS NULL,
+                coalesce((SELECT group_concat(p.name,', ') FROM rf_input_groups x
+                    JOIN rf_input_groups y ON y.batch=x.batch JOIN rf_action_inputs i ON i.id=y.input
+                    JOIN rf_repos p ON p.id=i.repo_id AND p.owner_id=b.owner AND p.ready=1
+                    WHERE x.input=a.id AND y.input<>x.input),'') FROM rf_action_inputs a
                 JOIN rf_input_scopes b ON b.input=a.id WHERE a.repo_id=? AND b.owner=? ORDER BY b.environment,b.name",
                 &[Value::Integer(repo),Value::Integer(user)])?;
             let mut list=Vec::new();
             for row in rows{
-                let [Value::Integer(id),Value::Text(name),Value::Text(env),Value::Integer(secret)]=row.as_slice()
+                let [Value::Integer(id),Value::Text(name),Value::Text(env),Value::Integer(secret),Value::Text(others)]=row.as_slice()
                     else{return Err(Error::Database);};
-                list.push((*id,name.clone(),env.clone(),*secret!=0));
+                list.push((*id,name.clone(),env.clone(),*secret!=0,others.clone()));
             }
             Ok(list)
         })
@@ -160,35 +164,72 @@ impl Actions {
         if env.len()>48 || !env.bytes().all(|b|b.is_ascii_alphanumeric() || b"._-".contains(&b)){
             return Err(Error::Invalid);
         }
-        let internal=if environment.is_some(){format!("@{}:{}",env,name)}else{name.to_string()};
+        self.transaction(|tx|self.write_inputs(tx,user,repos,environment,name,value,secret))
+    }
+
+    /// The binding ID is an immutable generation. Only rotate siblings created
+    /// in the same save. A detached project or independently replaced copy
+    /// must never be brought back just because its variable has the same name.
+    pub fn rotate_inputs(&self,user:i64,repo:i64,id:i64,value:&str)->Result<(),Error>{
+        use fang_sqlite::Value::{Integer as I,Text as T};
         self.transaction(|tx|{
-            for (index,&repo) in repos.iter().enumerate(){
-                if repos[..index].contains(&repo){return Err(Error::Invalid);}
-                own_project(tx,user,repo)?;
-                let flag=if secret{1}else{0};
-                tx.execute("DELETE FROM rf_action_inputs WHERE repo_id=? AND name=? AND (plain IS NULL)=?",
-                    &[Value::Integer(repo),text(&internal),Value::Integer(flag)])?;
-                let count=integer(&tx.query("SELECT count(*) FROM rf_action_inputs WHERE repo_id=? AND (plain IS NULL)=?",
-                    &[Value::Integer(repo),Value::Integer(flag)])?)?;
-                if count>=16{return Err(Error::Conflict);}
-                let duplicates=tx.query("SELECT 1 FROM rf_action_inputs a LEFT JOIN rf_input_scopes b ON b.input=a.id
-                    WHERE a.repo_id=? AND coalesce(b.name,a.name)=?
-                    AND (coalesce(b.environment,'')='' OR ?='' OR b.environment=?) LIMIT 1",
-                    &[Value::Integer(repo),text(name),text(env),text(env)])?;
-                if !duplicates.is_empty(){return Err(Error::Conflict);}
-                let (plain,sealed)=if secret{
-                    let aad=context(repo,user,&internal);
-                    (Value::Null,Value::Blob(self.vault.seal(aad.as_bytes(),value.as_bytes())?))
-                }else{(text(value),Value::Null)};
-                tx.execute("INSERT INTO rf_action_inputs(repo_id,name,plain,sealed) VALUES(?,?,?,?)",
-                    &[Value::Integer(repo),text(&internal),plain,sealed])?;
-                if environment.is_some(){
-                    tx.execute("INSERT INTO rf_input_scopes(input,owner,environment,name) VALUES(last_insert_rowid(),?,?,?)",
-                        &[Value::Integer(user),text(env),text(name)])?;
-                }
+            own_project(tx,user,repo)?;
+            let rows=tx.query("SELECT b.environment,b.name,a.plain IS NULL,coalesce(g.batch,a.id)
+                FROM rf_action_inputs a JOIN rf_input_scopes b ON b.input=a.id
+                LEFT JOIN rf_input_groups g ON g.input=a.id WHERE a.id=? AND b.owner=? AND a.repo_id=?",
+                &[I(id),I(user),I(repo)])?;
+            let Some([T(env),T(name),I(secret),I(batch)])=rows.first().map(|r|r.as_slice()) else{return Err(Error::Conflict);};
+            if !valid(name,value){return Err(Error::Invalid);}
+            let copies=tx.query("SELECT a.repo_id FROM rf_input_groups g
+                JOIN rf_action_inputs a ON a.id=g.input JOIN rf_input_scopes b ON b.input=a.id
+                WHERE g.batch=? AND a.id<>? AND b.owner=? AND b.environment=? AND b.name=?
+                  AND (a.plain IS NULL)=? ORDER BY a.repo_id LIMIT 32",
+                &[I(*batch),I(id),I(user),text(env),text(name),I(*secret)])?;
+            if copies.len()>=32{return Err(Error::Conflict);}
+            let mut repos=vec![repo];
+            for row in copies {
+                let [I(destination)]=row.as_slice() else{return Err(Error::Database);};
+                repos.push(*destination);
             }
-            Ok(())
+            self.write_inputs(tx,user,&repos,Some(env),name,value,*secret!=0)
         })
+    }
+
+    fn write_inputs(&self,tx:&mut Transaction<'_>,user:i64,repos:&[i64],environment:Option<&str>,
+        name:&str,value:&str,secret:bool)->Result<(),Error>{
+        let env=environment.unwrap_or("");
+        let internal=if environment.is_some(){format!("@{}:{}",env,name)}else{name.to_string()};
+        let mut batch=0;
+        for (index,&repo) in repos.iter().enumerate(){
+            if repos[..index].contains(&repo){return Err(Error::Invalid);}
+            own_project(tx,user,repo)?;
+            let flag=if secret{1}else{0};
+            tx.execute("DELETE FROM rf_action_inputs WHERE repo_id=? AND name=? AND (plain IS NULL)=?",
+                &[Value::Integer(repo),text(&internal),Value::Integer(flag)])?;
+            let count=integer(&tx.query("SELECT count(*) FROM rf_action_inputs WHERE repo_id=? AND (plain IS NULL)=?",
+                &[Value::Integer(repo),Value::Integer(flag)])?)?;
+            if count>=16{return Err(Error::Conflict);}
+            let duplicates=tx.query("SELECT 1 FROM rf_action_inputs a LEFT JOIN rf_input_scopes b ON b.input=a.id
+                WHERE a.repo_id=? AND coalesce(b.name,a.name)=?
+                AND (coalesce(b.environment,'')='' OR ?='' OR b.environment=?) LIMIT 1",
+                &[Value::Integer(repo),text(name),text(env),text(env)])?;
+            if !duplicates.is_empty(){return Err(Error::Conflict);}
+            let (plain,sealed)=if secret{
+                let aad=context(repo,user,&internal);
+                (Value::Null,Value::Blob(self.vault.seal(aad.as_bytes(),value.as_bytes())?))
+            }else{(text(value),Value::Null)};
+            tx.execute("INSERT INTO rf_action_inputs(repo_id,name,plain,sealed) VALUES(?,?,?,?)",
+                &[Value::Integer(repo),text(&internal),plain,sealed])?;
+            if environment.is_some(){
+                let id=integer(&tx.query("SELECT last_insert_rowid()",&[])?)?;
+                if index==0 {batch=id;}
+                tx.execute("INSERT INTO rf_input_scopes(input,owner,environment,name) VALUES(last_insert_rowid(),?,?,?)",
+                    &[Value::Integer(user),text(env),text(name)])?;
+                tx.execute("INSERT INTO rf_input_groups(input,batch) VALUES(?,?)",
+                    &[Value::Integer(id),Value::Integer(batch)])?;
+            }
+        }
+        Ok(())
     }
 
     pub fn delete_input(&self, user: i64, repo: i64, id: i64) -> Result<(), Error> {

@@ -32,6 +32,10 @@ pub fn install(db:&mut Connection)->Result<(),Error>{
         "CREATE TABLE IF NOT EXISTS rf_input_scopes(
          input INTEGER PRIMARY KEY REFERENCES rf_action_inputs(id) ON DELETE CASCADE,
          owner INTEGER NOT NULL,environment TEXT NOT NULL,name TEXT NOT NULL) STRICT",
+        "CREATE TABLE IF NOT EXISTS rf_input_groups(
+         input INTEGER PRIMARY KEY REFERENCES rf_action_inputs(id) ON DELETE CASCADE,
+         batch INTEGER NOT NULL) STRICT",
+        "CREATE INDEX IF NOT EXISTS rf_inputs_by_batch ON rf_input_groups(batch)",
         "CREATE TABLE IF NOT EXISTS rf_run_env(
          run INTEGER PRIMARY KEY REFERENCES rf_runs(id) ON DELETE CASCADE,environment TEXT NOT NULL) STRICT",
         "CREATE TABLE IF NOT EXISTS rf_job_tokens(

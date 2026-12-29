@@ -76,6 +76,9 @@ main{min-width:0;overflow-wrap:anywhere}
 .settings-tabs a:hover{color:var(--ink);text-decoration:none}
 .settings-tabs a[aria-current]{color:var(--link);border-color:currentColor;font-weight:600}
 .account-settings{max-width:720px}
+.input-group{padding:10px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.input-group summary{cursor:pointer}.input-group summary span{color:var(--sub);margin-left:8px}
+.input-group form{margin:12px 0}.input-group .row{align-items:flex-end;flex-wrap:wrap}
 .account-settings .item code{min-width:0;overflow-wrap:anywhere}
 .account-settings>form + form:not(.item){margin-top:12px}
 .auth{width:min(380px,100% - 32px);margin:10vh auto}

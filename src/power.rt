@@ -134,7 +134,14 @@ pub fn panel(en:bool,api:&Actions,user:i64,scope:i64,id:i64,name:&str,targets:&[
 
 pub const CSS:&str=r#"
 .item.runner-line{flex-wrap:wrap;gap:8px;min-width:0}
-.item.runner-line>span{margin-right:auto}.item.runner-line>.runner-disconnect{margin-left:0}
+.item.runner-line>.slot-usage{margin-right:auto;white-space:nowrap;font-variant-numeric:tabular-nums}
+.slot-usage i{display:none}
+@media(max-width:600px){
+ .runner-line .slot-usage>span{display:none}.slot-usage i{display:inline;font-style:normal}
+ .item.runner-line{gap:5px}.runner-line>b,.runner-line>code{max-width:100%}
+ .runner-line>button{margin-left:auto}
+}.item.runner-line>.runner-disconnect{margin-left:0;flex:none}
+.item.runner-line>button{margin-left:auto}
 .runner-disconnect summary{cursor:pointer;list-style:none}
 .runner-disconnect summary::-webkit-details-marker{display:none}
 .runner-disconnect[open]>summary,.runner-disconnect summary:hover{color:var(--danger);background:var(--hover)}

@@ -194,6 +194,7 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
                 _ => {
                     let id = positive(&value(&form, "id")?)?;
                     match action.as_str() {
+                        "rotate" if show_inputs => api.rotate_inputs(user,scope,id,&value(&form,"value")?).map_err(failure)?,
                         "delete" => api.delete_input(user, scope, id).map_err(failure)?,
                         "approve" => api.approve(user, scope, id, &value(&form, "confirmation")?).map_err(failure)?,
                         "pause" | "resume" => api.pause(user, scope, id, action == "pause").map_err(failure)?,
@@ -257,8 +258,8 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
             } else {
                 ("pause",s(en,"Приостановить","Pause"),"pause")
             };
-            html.push_str(&format!(r#"<span>{ui_0} {} {ui_1} {}</span>
-<button type="submit" name="action" value="{}" class="square-action quiet-icon" title="{3}" aria-label="{3}">{4}</button>"#,
+            html.push_str(&format!(r#"<span class="slot-usage" title="{ui_0} {0} {ui_1} {1}"><span>{ui_0} </span>{0}<span> {ui_1} </span><i aria-hidden="true">/</i>{1}</span>
+<button type="submit" name="action" value="{2}" class="square-action quiet-icon" title="{3}" aria-label="{3}">{4}</button>"#,
                 runner.active,runner.slots,action,format!("{} · {}",label,h(&runner.name)),crate::icons::icon(icon),
                 ui_0=s(en,"Занято","In use:"), ui_1=s(en,"из","of")));
         }
@@ -322,12 +323,23 @@ fn inputs(en: bool, html: &mut String, api: &jobs::Actions, user: i64, scope: i6
 <button name="action" value="scoped-variable">{}</button></div></form></details>"#,
         s(en,"Обычная переменная доступна коду пайплайна и может попасть в лог.","Plain values can appear in job logs."),
         s(en,"Сохранить секрет","Save secret"),s(en,"Сохранить открытую переменную","Save plain variable")));
-    for (id,name,env,secret) in api.scoped_inputs(user,scope).map_err(failure)?{
-        html.push_str(&format!(r#"<form method="post" action="{}" class="item"><input type="hidden" name="id" value="{}">
-<code>{} · #{}</code><span>{} · {}</span><button name="action" value="delete">{}</button></form>"#,
-            target,id,h(&name),id,if secret{s(en,"Секрет","Secret")}else{s(en,"Переменная","Variable")},
+    for (id,name,env,secret,others) in api.scoped_inputs(user,scope).map_err(failure)?{
+        let note=if others.is_empty(){s(en,"Только в этом репозитории","This repository only").to_string()}
+            else{format!("{} {}",s(en,"В этом репозитории и в","In this repository and in"),h(&others))};
+        html.push_str(&format!(r#"<details class="input-group">
+<summary><code>{} · #{}</code> <span>{} · {}</span></summary>
+<form method="post" action="{target}" autocomplete="off">
+<input type="hidden" name="id" value="{id}">
+<p class="ci-sub">{note}</p><div class="row"><label>{}<input type="{}" name="value" maxlength="1024" autocomplete="off" required></label>
+<button name="action" value="rotate">{}</button></div></form>
+<form method="post" action="{target}"><input type="hidden" name="id" value="{id}">
+<button class="danger" name="action" value="delete">{}</button></form></details>"#,
+            h(&name),id,if secret{s(en,"Секрет","Secret")}else{s(en,"Переменная","Variable")},
             if env.is_empty(){s(en,"Все окружения","All environments").to_string()}else{h(&env)},
-            s(en,"Отозвать в проекте","Revoke here")));
+            if secret{s(en,"Новый секрет","New secret")}else{s(en,"Новое открытое значение","New plain value")},
+            if secret{"password"}else{"text"},
+            if others.is_empty(){s(en,"Обновить","Update")}else{s(en,"Обновить во всех указанных проектах","Update all listed projects")},
+            s(en,"Отозвать в этом проекте","Revoke in this project")));
     }
     Ok(())
 }
