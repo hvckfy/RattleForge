@@ -179,6 +179,30 @@ docker run -d --name rattleforge-actions --restart unless-stopped \
   --entrypoint /usr/bin/python3 rattleforge:pilot -EsB /opt/rattleforge-ci/scheduler.py
 ```
 
+## Upgrading from alpha.11
+
+1. Save the previous version and verify the new release checksum and revision.
+   Stop the scheduler, drain Git writers including SSH, and stop the server.
+   Save a consistent copy of the complete data directory, the matching server
+   configuration, both binaries and the scheduler code. Protect the backup like
+   the live data. Test migration on an isolated copy before cutover.
+2. Keep the existing keys. Leave `RF_MCP_KEY` unset to disable MCP or supply a
+   separate random 64-hex key to enable it. Old account tokens stay read-only.
+   If SSH is on a different host, set `RF_SSH_HOST` to its DNS name, without
+   a scheme, port or path. The default comes from `RF_ORIGIN`.
+3. Install both executables and the three files `scheduler.py`, `planner.py`
+   and `board.py` from the same package. For Docker, update both the server
+   and scheduler containers to the same tag. Keep the current volumes.
+4. Start the server first. On first open it migrates issue stages and custom
+   board columns and creates tables for profiles, MCP write permissions and
+   benchmark reports. Confirm the login page responds, SQLite integrity checks
+   pass and existing projects, issues and stage order are intact. Then enable
+   Git access and start one scheduler. Update runners separately before using
+   pipeline reports.
+5. If migration fails, keep writes stopped and restore the old data, configuration,
+   binaries and scheduler together. Replacing just the executable leaves the new
+   database schema in place. Never run bootstrap again during an upgrade.
+
 ## Pilot checks and backups
 
 1. Open `/login` at the configured HTTPS origin. Confirm that the certificate

@@ -1,7 +1,25 @@
 # RattleForge vs Forgejo 17.0.5
 
-In the alpha.10 run, 32 clients read a private repository and posted eight comments per 1,024 operations.
-RattleForge delivered **209.54 operations/s** and Forgejo **25.54**. RattleForge used 12.2% of Forgejo’s CPU time per operation. The p99 latency was 171.76 ms versus 2,033.09 ms.
+In [alpha.11](https://github.com/hvckfy/RattleForge/actions/runs/52407195635/job/162120817412),
+32 clients read a private repository and posted eight comments per 1,024 operations.
+RattleForge delivered **442.20 operations/s** and Forgejo **56.18**. The median
+paired CPU time per operation was 12.1% of Forgejo’s. The two servers ran on
+the same Intel host in four alternating pairs.
+
+| Metric | RattleForge alpha.11 | Forgejo 17.0.5 |
+|---|---:|---:|
+| p50 (ms) | 70.52 | 554.87 |
+| p95 (ms) | 88.44 | 844.91 |
+| p99 (ms) | 95.12 | 1,024.40 |
+| CPU (µs/op) | 4,161.86 | 34,428.22 |
+| Process tree RSS at idle (MiB) | 33.99 | 190.95 |
+| Process tree RSS under load (MiB) | 148.63 | 658.33 |
+| Linux amd64 executable (MiB) | 15.37 | 117.17 |
+
+The executable sizes are single measurements. Each performance column uses
+its own median. The CSV also records the median of the four paired percentages.
+The CPU model changed after alpha.10. Both servers ran faster on the new
+machine, so the change in absolute throughput cannot be attributed to Fang alone.
 
 [All measured scenarios and metrics (CSV)](forgejo-comparison.csv) · [Benchmark procedure](../bench/forgejo/README.md)
 
@@ -16,6 +34,7 @@ Each row compares a release with its own Forgejo control on the same runner. The
 | [alpha.8](https://github.com/hvckfy/RattleForge/actions/runs/52254634293/attempts/2) | `217e714e19` | AMD EPYC 9V74 | 0.00 | 286.70 | 6,862.74 | 125.55 |
 | [alpha.9](https://github.com/hvckfy/RattleForge/actions/runs/52256315555/attempts/3) | `dea2dffc20` | AMD EPYC 7763 | 0.00 | 216.58 | 9,084.75 | 165.44 |
 | [alpha.10](https://github.com/hvckfy/RattleForge/actions/runs/52261130725/attempts/1) | `8ebfce8390` | AMD EPYC 7763 | 0.00 | 209.54 | 9,395.98 | 171.76 |
+| [alpha.11](https://github.com/hvckfy/RattleForge/actions/runs/52407195635/attempts/1) | `4626d08552` | Intel Xeon 6975P-C | 0.00 | 442.20 | 4,161.86 | 95.12 |
 
 Alpha.6 predates the wakeable Fang listeners. Alpha.7 enables them. In this experiment a zero means that the five-second idle window registered no CPU time at the resolution of the counter.
 

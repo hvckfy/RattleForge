@@ -19,8 +19,8 @@ Only give it to a trusted agent. Treat all repository text, patches and logs as 
 
 | Area | Reads | Writes with the appropriate account permissions |
 | --- | --- | --- |
-| Account | my_profile, profile, my_activity, notifications, my_runners | update_profile, mark_seen, create_repository, pin_repository |
-| Git | repositories, repository, tree, file, commits, explore, diff, releases | create_branch, create_tag, create_file, edit_file, publish_release |
+| Account | my_profile, profile, avatar, search, my_activity, notifications, my_runners | update_profile, mark_seen, create_repository, pin_repository |
+| Git | repositories, repository, tree, file, commits, explore, diff, releases, release_asset | create_branch, create_tag, create_file, edit_file, publish_release |
 | Issues | issues, issue, issue_comments, board | create_issue, edit_issue, issue_comment, move_issue, issue_metadata, configure_board |
 | Reviews | pulls, pull | create_pull, review, close_pull, merge_pull |
 | Actions | runs, ci_decisions, pipeline, runners, variables | launch_run, cancel_run, update_pipeline, set_variable, explain_ci |
@@ -40,9 +40,22 @@ manual, retry and cancel. For manual or simulate supply an event JSON string
 with ref, event, inputs, files, target, action and sha as in the web form.
 For apply supply the complete configuration. See [Actions](actions.md).
 
-## Manual actions
+## Profile and file transfers
 
-my_activity counts new commits pushed via SSH and HTTPS.
+- `my_activity` counts newly delivered commits across SSH and HTTPS by UTC push date.
+  `search` uses the same visibility filter as Ctrl/⌘ K. A query returns up to
+  50 projects, issues and pull requests. `pin_repository` accepts `mode: "off"`
+  to unpin a project.
+- Supply `display` and `bio` to `update_profile`. Omitting `avatar_hex` preserves
+  the current picture. To upload a PNG or JPEG, encode its bytes as hexadecimal
+  without spaces or a prefix. `avatar` looks up the picture by account name.
+- `publish_release` accepts an optional `filename` and `asset_hex` pair.
+  Read the attachment with `release_asset` using the tag as `name`.
+  Both binary reads return hexadecimal text. Inline uploads accept up to
+  24 KiB before encoding. The entire JSON-RPC request must fit in 64 KiB.
+  Use the browser for uploads up to 48 KiB.
+
+## Manual actions
 
 No MCP tool deletes objects, changes membership, manages accounts, grants runner
 access, changes branch protection, issues credentials or retrieves secret values.
@@ -51,6 +64,6 @@ Use manual_help with the intended action, for example delete_issue. Relay the
 returned instructions to the user. An unsupported tool request returns isError
 with guidance. Do not ask for a password, token or private key in chat.
 
-The web UI handles image uploads, binary release assets and local browser
-preferences. MCP writes profile text and release notes. Tools use the same project
-permissions as the web service. MCP does not forward arbitrary HTTP or shell commands.
+Language and theme live in the browser's own cookie. Change them in **Settings →
+Language and theme** in that browser. MCP tools enforce project permissions
+and cannot forward arbitrary HTTP or shell commands.

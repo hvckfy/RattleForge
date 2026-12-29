@@ -34,3 +34,17 @@ bazel test //forge_git_http:http_test
 bazel build //forge_git_http:http_probe
 python3 forge_git_http/tests/test_http.py bazel-bin/forge_git_http/http_probe
 ```
+
+## Profile activity
+
+On a push the server records the authenticated account, the branch tips before
+the update and a fresh per-request reflog marker. After Git replies it counts
+commits reachable from matching updates, excluding the previous branch tips.
+A successful HTTP response by itself cannot establish that Git accepted a ref.
+Discovery, clones and fetches skip this work. Rejected pushes and unchanged refs
+add no activity. SSH and HTTPS share a unique account, repository and commit key.
+
+Tracking is best effort. A failed history scan or a failed counter write does
+not change Git's response. The scan inspects at most 4,096 reflog records.
+Previously unrecorded HTTPS pushes cannot be assigned retrospectively from a
+commit author's email.

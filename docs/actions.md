@@ -1,42 +1,68 @@
 # Actions and benchmarks
 
-Open **Actions** to see recent runs. The **Pipelines** section contains approvals,
-cancellation and retry controls. **Run** offers the manual workflow and, for the
-owner, a configured pipeline or a reviewed run with a secret.
+## Choose what to run
+
+Open **Actions** to see the last 100 jobs. Each run shows its branch,
+commit ID, runner, attempt and log. The owner can expand **Pipelines** to
+approve a stage, cancel a pipeline or retry failed jobs.
+
+| What you want to run | Where to start | Requirements |
+| --- | --- | --- |
+| A single `.rattleforge/workflow.sh` | **Run → workflow.sh** | Write access, branch and runner label |
+| A reviewed job with a secret | **Run → Run with a secret** | Owner, pinned branch tip, one secret and a confirmed runner with protected inputs enabled |
+| A pipeline on demand | **Run → Pipeline** | Owner, saved `manual` trigger, scheduler and pipeline worker |
+| A pipeline on push, PR, tag, schedule, API, webhook or previous result | **Rules** | Owner configures matching triggers and jobs, scheduler evaluates them |
+
+The first two paths enqueue directly. Neither requires a saved policy or
+scheduler. A manual pipeline uses the selected branch tip unless you supply
+the full SHA of a reachable commit. The single-script form cannot select
+an older commit. Check the source and worker before granting a secret.
+Protected runs suppress output but their code can use the supplied value.
+
+## Set up the repository
 
 The repository owner can open **Rules** to edit the reviewed configuration,
-import `.rattleforge/ci.yml` from a branch or start with a template. Templates
-use the repository’s default branch. The builder edits configuration stored
+import `.rattleforge/ci.yml` from a branch or start with a template. When there
+is no saved policy, the templates cover the default branch and PRs, version
+tags, scheduled jobs and benchmarks. The builder edits configuration stored
 as JSON, which is also valid YAML. For handwritten YAML, apply the rules and
 reopen the editor to use the builder. Applying a change cancels unfinished
-pipelines and establishes a new snapshot of existing refs. A subsequent push
-does not silently replace the reviewed rules. **Simulator** evaluates the
-saved rules without starting a job. Refresh after the next scheduler tick.
+pipelines and establishes a new snapshot of existing refs. Subsequent
+changes to the file need another import. **Simulator** evaluates the saved
+rules without starting a job. Choose the event, branch or tag, target and
+PR action when relevant, comma-separated changed paths and JSON inputs.
+Refresh after the next scheduler tick. Simulation checks selection and
+dependencies only. It cannot confirm runner availability or job success.
 
-**Repository settings** contains three separate sections.
+Three sections of **Repository settings** control Actions.
 
 - **Runners** pairs a machine with the selected scope. Choose the queue label
   and slot count, press **+**, register on the worker, then enter its
-  confirmation code. The trash icon revokes unused codes after confirmation.
-  Personal and server runners have the same controls on their own pages.
+  confirmation code from the worker terminal. Each code lasts ten minutes.
+  The trash icon revokes unused codes after confirmation. Personal and server
+  runners have the same controls on their own pages. Private repositories
+  must opt into the shared server pool.
 - **Variables and secrets** stores ordinary job inputs and protected values.
 - **Actions** rotates API and webhook tokens and controls explanations.
   Hover over **?** on a commit, or activate it with a click or keyboard, to
-  see which tracked event was skipped. The scheduler records the 100 latest
-  skipped automatic events per repository. Only the current policy is shown.
+  see the latest skipped event for its SHA. The scheduler records the last
+  100 skipped push, PR, tag and schedule events per repository. The owner
+  sees up to ten in **Skipped events**. Only the current policy is shown.
   Disabling explanations removes stored decisions. Events before the first
   policy snapshot and updates missed between polls have no explanation.
 
-Use the [scheduler setup and rules reference](../ci/README.md) and
-[Linux runner guide](../runner/LINUX.md). Run one scheduler per data volume.
-Upgrade the server, scheduler, runner and executor together. Enable
-`--pipelines` on workers that accept named jobs.
+For installation, [upgrading from alpha.11](../ci/README.md#upgrade-from-alpha11),
+trigger matching and runner limits, see the [scheduler reference](../ci/README.md).
+The same scheduler drives [issue transitions](boards.md) for linked branches
+and PRs. Board configuration stays separate from `.rattleforge/ci.yml`.
 
 ## Compare performance
 
 Add one optional `benchmarks` section. This example uses `main` as the
-baseline branch. On a new repository run the baseline branch manually once
-after applying the policy. Keep a dedicated runner on the specified label.
+baseline branch. Replace both instances of `main` if yours differs. Commit
+the measurement script first, then apply or import the policy. Under
+**Run → Pipeline**, run the baseline branch once after every policy change.
+Use a dedicated runner label so later jobs run on the same machine.
 
 ```yaml
 triggers:
@@ -72,29 +98,37 @@ access. Supply a compatible tool tree for benchmarks that need a compiler,
 load generator or runtime. The runner records the script's metrics. It does
 not infer latency percentiles from shell output.
 
-- Pick a job without a secret. The results filename must start with an
-  alphanumeric character and have a `.json` suffix, with no directory
-  components. Each report must fit in 4096 bytes and contain exactly the
-  configured 1–16 metric names. Values must be zero or finite positive numbers
+- Choose one job without a secret. Omit `job` only for a single-job policy.
+  The filename must match `[A-Za-z0-9][A-Za-z0-9._-]{0,95}\.json`. Write a
+  new regular file in the working directory on every repetition. The executor
+  removes a pre-existing result before each run. Each report must fit in
+  4096 bytes and contain exactly the configured 1–16 metric names.
+  Values must be zero or finite positive numbers
   in the range 1e-30 to 1e30. Do not put credentials in the report.
-- Each of 1–15 repetitions starts in a fresh sandbox. All share the job
-  timeout and log budget. Reserve the log prefixes `RF_SAMPLE ` and
+- Each of 1–15 repetitions (default one) starts in a fresh sandbox. All
+  share the job timeout and log budget. Reserve the log prefixes `RF_SAMPLE ` and
   `RF_CONTEXT ` for runner metadata. A missing or malformed report fails
   the job even in warning mode.
 - The scheduler takes the median for each metric and looks up the most recent
   earlier successful baseline job for that repository and policy revision.
-  Tag, PR and historical runs cannot establish the baseline. Matching requires
+  The baseline uses the same job name and configured branch. Tag, PR and
+  historical runs cannot establish it. Matching requires
   the same runner ID, CPU model, architecture, kernel, CPU affinity, detected
   cgroup limits, job limits, label and input fingerprint. The comparison does
-  not detect unrelated host load or changes to the benchmark code. The first
-  measurement and differing environments are explicitly marked as unscored.
+  not detect unrelated host load or changes to the benchmark code. If the
+  latest baseline is missing, differs in context or the CPU model is unknown,
+  the job reports measurements without scoring a regression. This also applies
+  in `fail` mode. It never silently substitutes an older matching machine.
 - The run shows the median, baseline link, percentage change, allowed loss
-  and a trend over up to ten matching baseline samples plus the current run.
+  and a trend using matching medians among the last ten baseline jobs plus
+  the current run. The signed change is `(current − baseline) / baseline × 100`.
   A nonzero value against a zero baseline has no defined percentage. The
   direction still determines regression. Commit and PR pages collapse the
   latest report for their SHA and current policy.
-- Tolerance is a percentage. A loss strictly above it yields a warning by
-  default. Use `on_regression: fail` to fail a comparable regression and
+- `better: higher` treats decreases as losses. `better: lower` treats
+  increases as losses. Tolerance ranges from 0 to 100 percent, defaults to
+  zero and accepts either `2` or `2%`. A loss strictly above it yields a warning
+  by default. Use `on_regression: fail` to fail a comparable regression and
   block dependent jobs. Add `required: [speed]` at the top level and protect
   the target branch to require that job for merging. Wait for the scheduler
   to finalize the report before merging.

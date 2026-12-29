@@ -26,7 +26,7 @@ throughput, CPU, tail latency, memory, Git transfers and the test conditions.
   invitations expire after 24 hours. Sessions last seven days.
 - Internal repositories are readable after login. Private repositories are
   visible to the owner and invited members. Project owners grant read or write
-  access under **Участники**. Instance administrators have no implicit access
+  access under **Repository settings → Members**. Instance administrators have no implicit access
   to private repositories.
 - The logo opens the repository directory. Select an owner in a repository
   breadcrumb to open their profile; your name at the top right opens yours.
@@ -42,12 +42,11 @@ throughput, CPU, tail latency, memory, Git transfers and the test conditions.
   with a small attachment, and owner-managed branch protection.
 - **Notifications** shows mentions and replies to your issues and PRs.
 - In **Settings → Language and theme**, choose English or Russian and light, dark or system appearance.
-  Your private profile calendar counts new commits you push over SSH or HTTPS by UTC
-  push date across currently accessible repositories. A commit counts once
-  per project. This measures delivery, not authorship. Older pushes without
-  attribution are excluded. SSH and HTTPS share a single counter per project. Upgrade both server and SSH helper.
-  Other people’s file names, issue text, commit messages and custom board column
-  names are displayed as written, never translated.
+  File names, issue text, commit messages and custom board stages keep their original wording.
+- Your private profile calendar counts newly delivered commits by UTC push date
+  across repositories you can currently access. The SSH key or Git HTTPS token
+  identifies the uploader. The same account gets one entry per repository and
+  commit across both transports. Earlier pushes without attribution stay uncounted.
 - Owners can remove a project in **Repository settings**, after typing its full
   name. Project metadata is deleted; the numbered Git directory is retained on
   the server rather than recursively erased. Back up the database **and** Git
@@ -95,6 +94,9 @@ It builds both Linux service archives, checks the Docker images and publishes
 the archives, checksums and image digests on GitHub Releases. GHCR image
 names are `ghcr.io/hvckfy/rattleforge` and `ghcr.io/hvckfy/rattleforge-runner`.
 Use the exact tag for both. Manual workflow runs never publish.
+The Forgejo comparison runs after publication and uses the released server archive.
+When upgrading from alpha.11, follow the [migration checklist](deploy/server/README.md#upgrading-from-alpha11)
+before starting the new scheduler.
 
 ## First Linux validation
 

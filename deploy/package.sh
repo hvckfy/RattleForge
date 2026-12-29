@@ -16,7 +16,11 @@ cp -r deploy/runner "$stage/$worker/deploy"
 install -d -m0755 "$stage/$server/ci"
 install -m0644 ci/{planner.py,scheduler.py,board.py,README.md} "$stage/$server/ci/"
 (cd "$stage/$server/ci" && /usr/bin/python3 -EsB -c "import board, planner, scheduler")
-cp README.md "$stage/$server/"
+# Keep documentation links usable from the extracted archive, including
+# protocol references, benchmark data and runner installation instructions.
+cp --parents README.md MODULE.bazel forge_{git,pull,ssh}/README.md \
+  docs/forgejo-comparison.{md,csv} docs/design/*.html bench/forgejo/{README,KANBAN}.md \
+  deploy/runner/README.md runner/{README,LINUX}.md "$stage/$server/"
 mkdir -p "$stage/$server/docs/licenses"
 cp docs/{actions,boards,history,mcp,web-interface}.md "$stage/$server/docs/"
 cp docs/licenses/markdown-it-MIT.txt docs/licenses/rattle-fang-favicon-Apache-2.0.txt "$stage/$server/docs/licenses/"
