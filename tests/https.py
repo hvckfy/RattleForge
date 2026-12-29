@@ -2,16 +2,18 @@
 
 import argparse
 import base64
+from contextlib import closing
 from http.client import HTTPSConnection
 from http.cookies import SimpleCookie
 from pathlib import Path
 import secrets
 import socket
+import sqlite3
 import ssl
 import subprocess
 import tempfile
 import time
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from smoke import PRIVATE, check, readonly_value
 
@@ -38,43 +40,77 @@ def certificates(root):
             "-set_serial", "2", "-days", "1", "-extfile", "leaf.ext", "-out", "server.pem")
 
 
-def transfer(root, url, token):
+def transfer(root, url, owner_token, writer_token, db, repo, protect):
+    def activity(expected, step):
+        # Compare actual object IDs, not totals. A second writer may push
+        # objects whose Git author and committer are the repository owner.
+        rows = db.execute(
+            "SELECT u.name, c.repo_id, c.key_id, c.oid FROM rf_push_commits c "
+            "JOIN rf_users u ON u.id=c.user_id ORDER BY u.name,c.oid"
+        ).fetchall()
+        check(rows == sorted((name, repo, 0, oid) for name, oid in expected),
+              f"Incorrect HTTPS push attribution after {step}")
+
     # Keep secrets out of the clone URL, command line and failure diagnostics.
-    auth = base64.b64encode(f"alice:{token}".encode("ascii")).decode("ascii")
     env = {
-        "PATH": "/usr/bin:/bin", "HOME": str(root), "GIT_TERMINAL_PROMPT": "0",
+        "PATH": "/usr/bin:/bin", "HOME": str(root), "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_SSL_CAINFO": str(root / "ca.pem"), "GIT_ALLOW_PROTOCOL": "https",
         "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader",
-        "GIT_CONFIG_VALUE_0": "Authorization: Basic " + auth,
     }
 
-    def git(*args):
+    def git(*args, writer=False, rejected=False):
+        user, token = ("bob", writer_token) if writer else ("alice", owner_token)
+        auth = base64.b64encode(f"{user}:{token}".encode("ascii")).decode("ascii")
         command = ["git", "-c", "http.sslVerify=true", "-c", "http.followRedirects=false", *args]
-        return subprocess.run(command, cwd=root, env=env, capture_output=True, check=True,
-                              timeout=45).stdout.strip()
+        result = subprocess.run(command, cwd=root, env=dict(env, GIT_CONFIG_VALUE_0="Authorization: Basic " + auth),
+                                capture_output=True, check=not rejected, timeout=45)
+        if rejected:
+            check(result.returncode != 0 and b"remote rejected" in result.stderr,
+                  "Expected receive-pack to reject the protected update")
+        return result.stdout.strip()
 
+    activity([], "initialization")
     git("init", "--initial-branch=main", "--template=", "work")
     data = secrets.token_bytes(128 * 1024)
     (root / "work/file.bin").write_bytes(data)
     git("-C", "work", "add", "file.bin")
     git("-C", "work", "-c", "user.name=Alice", "-c", "user.email=alice@example.invalid",
         "commit", "-m", "TLS transfer")
+    first = git("-C", "work", "rev-parse", "HEAD").decode("ascii")
     git("-C", "work", "push", url, "main")
+    activity([("alice", first)], "owner push")
     for version in (0, 1, 2):
         client = f"clone-{version}"
         git("-c", f"protocol.version={version}", "clone", "--template=", url, client)
         check(git("-C", client, "rev-parse", "HEAD") == git("-C", "work", "rev-parse", "HEAD"),
               "Cloned a different commit")
         check((root / client / "file.bin").read_bytes() == data, "Binary payload changed")
+    activity([("alice", first)], "clone")
     git("-C", "work", "-c", "user.name=Alice", "-c", "user.email=alice@example.invalid",
         "commit", "--allow-empty", "-m", "Incremental TLS fetch")
-    git("-C", "work", "push", url, "main")
+    second = git("-C", "work", "rev-parse", "HEAD").decode("ascii")
+    git("-C", "work", "push", url, "main", writer=True)
+    expected = [("alice", first), ("bob", second)]
+    activity(expected, "member push with a different author")
+    # Creating a second branch forces receive-pack to run even though the
+    # commit is already reachable. An up-to-date push alone can skip the RPC.
+    git("-C", "work", "push", url, "HEAD:refs/heads/second", writer=True)
+    git("-C", "work", "push", url, "main", writer=True)
+    activity(expected, "duplicate push")
     for version in (0, 1, 2):
         client = f"clone-{version}"
         git("-C", client, "-c", f"protocol.version={version}", "fetch", "origin")
         check(git("-C", client, "rev-parse", "origin/main") == git("-C", "work", "rev-parse", "HEAD"),
               "Incremental fetch did not transfer the new commit")
+    activity(expected, "incremental fetch by owner")
+    protect()
+    git("-C", "work", "-c", "user.name=Alice", "-c", "user.email=alice@example.invalid",
+        "commit", "--allow-empty", "-m", "Protected update")
+    git("-C", "work", "push", url, "main", writer=True, rejected=True)
+    check(git("-C", "work", "ls-remote", url, "refs/heads/main").split()[0].decode("ascii") == second,
+          "Protected branch moved through HTTPS")
+    activity(expected, "rejected update")
 
 
 def exercise(root, server, origin, port, password):
@@ -118,7 +154,24 @@ def exercise(root, server, origin, port, password):
     request("/new", {"name": "Demo.v1", "visibility": "private"}, redirect=PRIVATE)
     url = origin + PRIVATE + ".git"
     check(url in request(PRIVATE), "Incorrect HTTPS clone URL")
-    transfer(root, url, readonly_value(request("/tokens", {})))
+    owner_token = readonly_value(request("/tokens", {}))
+    invitation = urlsplit(readonly_value(request("/users", {})))
+    check(invitation.path == "/register", "Missing registration link")
+    owner_cookie = headers.pop("Cookie")
+    request("/register", {"name": "bob", "password": secrets.token_hex(18),
+                          "invite": parse_qs(invitation.query)["invite"][0]}, redirect="/")
+    writer_token = readonly_value(request("/tokens", {}))
+    headers["Cookie"] = owner_cookie
+    with closing(sqlite3.connect((root / "forge.db").as_uri() + "?mode=ro", uri=True)) as db:
+        repo, = db.execute("SELECT id FROM rf_repos WHERE name='Demo.v1'").fetchone()
+        request(f"{PRIVATE}/members?repo_id={repo}", {"action": "add", "member": "bob", "role": "write"},
+                redirect=PRIVATE + "/members")
+
+        def protect():
+            request(f"{PRIVATE}/explore?repo_id={repo}", {"branch": "main", "protect": "1"},
+                    redirect=PRIVATE + "/explore?mode=rules")
+
+        transfer(root, url, owner_token, writer_token, db, repo, protect)
     check("TLS transfer" in request(PRIVATE + "/commits"), "Pushed revision missing from history")
     check(server.poll() is None, "serve-tls exited during transfer")
 

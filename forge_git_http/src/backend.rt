@@ -67,7 +67,7 @@ fn capture(req: &Request, cmd: &Command, input: &[u8], limit: usize) -> Result<V
 }
 
 pub(crate) fn execute(req: &Request, root: &str, grant: &Grant, endpoint: Endpoint,
-    protocol: Option<&[u8]>, body: &[u8]) -> Result<Vec<u8>, Status> {
+    protocol: Option<&[u8]>, body: &[u8], marker:&str) -> Result<Vec<u8>, Status> {
     let repo = forge_git::repo_path(root, grant.id).map_err(|_| Status::ServiceUnavailable)?;
     forge_git::check_repo_path(&repo).map_err(|_| Status::ServiceUnavailable)?;
     let mut cmd = Command::new(b"git");
@@ -91,6 +91,11 @@ pub(crate) fn execute(req: &Request, root: &str, grant: &Grant, endpoint: Endpoi
         return capture(req, &cmd, body, MAX_RESPONSE_BYTES);
     }
 
+    if matches!(endpoint,Endpoint::Receive) && !marker.is_empty(){
+        cmd.env(b"GIT_COMMITTER_NAME",b"RattleForge")
+            .env(b"GIT_COMMITTER_EMAIL",marker.as_bytes())
+            .arg(b"-c").arg(b"core.logAllRefUpdates=always");
+    }
     // Discovery and receive-pack still need Git's HTTP service handling.
     let mut path = String::from(&repo.as_str()[root.len()..]);
     path.push_str(endpoint.suffix());

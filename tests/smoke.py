@@ -841,7 +841,9 @@ def main():
             check('name="email"' in owner.request("/activity"), "Activity form missing")
             profile = owner.request("/profile")
             check(365 <= profile.count('<li class="level') <= 371 and 'name="email"' not in profile,
-                  "Expected automatic yearly SSH activity")
+                  "Expected automatic yearly push activity")
+            check("По дате отправки через SSH" not in profile and 'class="surface' not in profile,
+                  "Profile still contains the legacy panels or SSH notice")
             activity(owner, 3)
             activity(owner, 0, "ALICE@example.invalid")
             activity(member, 0)

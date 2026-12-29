@@ -34,7 +34,7 @@ const EXTRA:&[(&str,bool,bool,&str,&str)]=&[
     ("manual_help",false,false,"Explain a restricted action and relay the result to the user","action"),
     ("my_profile",false,false,"Account identity and profile",""),
     ("profile",false,false,"Display name, biography and repositories visible to this account","name"),
-    ("my_activity",false,false,"Daily SSH push activity in visible repositories, UTC",""),
+    ("my_activity",false,false,"Daily SSH and HTTPS push activity in visible repositories, UTC",""),
     ("my_runners",false,false,"Personal runner status and capacity",""),
     ("notifications",false,false,"Latest visible notifications",""),
     ("explore",false,true,"mode: tags, graph, files, code, history, blame or line. branch accepts a tag or full visible SHA. Use query for search or line number.","mode branch? path? query?"),

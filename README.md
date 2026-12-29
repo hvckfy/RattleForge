@@ -42,10 +42,10 @@ throughput, CPU, tail latency, memory, Git transfers and the test conditions.
   with a small attachment, and owner-managed branch protection.
 - **Notifications** shows mentions and replies to your issues and PRs.
 - In **Settings → Language and theme**, choose English or Russian and light, dark or system appearance.
-  Your private profile calendar counts new commits sent via your SSH keys by UTC
+  Your private profile calendar counts new commits you push over SSH or HTTPS by UTC
   push date across currently accessible repositories. A commit counts once
   per project. This measures delivery, not authorship. Older pushes without
-  attribution and HTTPS pushes are excluded. Upgrade both server and SSH helper.
+  attribution are excluded. SSH and HTTPS share a single counter per project. Upgrade both server and SSH helper.
   Other people’s file names, issue text, commit messages and custom board column
   names are displayed as written, never translated.
 - Owners can remove a project in **Repository settings**, after typing its full

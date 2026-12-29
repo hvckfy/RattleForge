@@ -67,12 +67,12 @@ pub(crate) fn authorize(req: &Request, access: &Access, endpoint: Endpoint) -> R
     let split = bytes.iter().position(|b| *b == b':').ok_or(Status::Unauthorized)?;
     let login = std::str::from_utf8(&bytes[..split]).map_err(|_| Status::Unauthorized)?;
     let token = std::str::from_utf8(&bytes[split + 1..]).map_err(|_| Status::Unauthorized)?;
-    let repo = access.git_repo(login, token, owner, name).map_err(|e| match e {
+    let (actor,repo) = access.git_actor(login, token, owner, name).map_err(|e| match e {
         Error::Unavailable | Error::Conflict => Status::ServiceUnavailable,
         _ => Status::Unauthorized,
     })?;
     if endpoint.writes() && !repo.write { return Err(Status::Forbidden); }
-    Ok(Grant { id: repo.id, user: login.to_string() })
+    Ok(Grant { id: repo.id, actor, user: login.to_string() })
 }
 
 #[test]

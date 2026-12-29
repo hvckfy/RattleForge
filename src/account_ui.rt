@@ -163,6 +163,11 @@ pub const CSS:&str=r#"
 .quick-find{display:flex;gap:8px;max-width:780px;margin:12px 0 22px}.quick-find input{flex:1;min-width:0}
 .star{padding:5px;color:var(--sub);background:none;border-color:transparent;min-height:30px}
 .star[aria-pressed=true] svg{fill:currentColor;color:var(--link)}
+.profile-section{margin:24px 0 32px;padding:0;border:0;background:transparent}
+.profile-section h2{margin:0 0 12px;font-size:16px}
+.profile-repos .item{border:0;min-height:42px;padding:8px 0;color:var(--ink)}
+.profile-repos .item+.item{border-top:1px solid var(--line)}
+.profile-repos a.item:hover{background:transparent;color:var(--link)}
 .avatar{object-fit:cover}.profile-bio{white-space:pre-wrap;overflow-wrap:anywhere;max-width:68ch}
 .release-title{display:flex;align-items:center;gap:12px;margin:0 0 18px}.release-title h1{margin:0}
 .release-add{list-style:none;padding:6px;display:inline-flex;border-radius:5px;color:var(--link);cursor:pointer}

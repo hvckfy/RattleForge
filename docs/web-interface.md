@@ -79,7 +79,7 @@ commit ID even if a Git client subsequently moves the tag.
 Click the owner in a repository breadcrumb, or your name in the header.
 Choose **Settings → Profile** for your display name, bio and a local PNG or JPEG up to 48 KiB.
 A profile lists only repositories the visitor can already see. A private year
-calendar counts newly delivered commits by SSH push day in UTC. Shared history
+calendar counts newly delivered commits by SSH or HTTPS push day in UTC. The authenticated sender gets credit, even when the author differs. Shared history
 within a repository counts once. Older unrecorded pushes cannot be reconstructed
 from the author's address. The legacy /activity report remains separate.
 

@@ -63,7 +63,7 @@ impl Endpoint {
     }
 }
 
-struct Grant { id: i64, user: String }
+struct Grant { id: i64, actor: i64, user: String }
 
 struct Server {
     access: Arc<Access>,
@@ -141,11 +141,27 @@ impl Server {
                 let data = read_request(req, body)?;
                 // A slow upload must not retain a revoked token or membership.
                 let current = basic::authorize(req, &self.access, endpoint)?;
-                if current.id != grant.id { return Err(Status::Forbidden); }
+                if current.id != grant.id || current.actor != grant.actor { return Err(Status::Forbidden); }
                 data
             }
         };
-        backend::execute(req, &self.root, &grant, endpoint, protocol, &body)
+        // Avoid revision walks on discovery, reads and the empty RPC probe.
+        // Match the SSH path: only reflog entries with our private per-RPC
+        // marker prove an accepted update. An HTTP 200 alone proves nothing.
+        if matches!(endpoint,Endpoint::Receive) && body.as_slice()!=b"0000" && !body.is_empty(){
+            if let (Ok(marker),Ok(path))=(self.access.https_push_marker(),forge_git::repo_path(&self.root,grant.id)){
+                let before=forge_git::branches(&path);
+                let reply=backend::execute(req,&self.root,&grant,endpoint,protocol,&body,&marker)?;
+                // Reporting is best effort. Never ask a client to retry a successful push.
+                if let Ok(refs)=before {
+                    if let Ok(oids)=forge_git::pushed(&path,&marker,&refs){
+                        let _=self.access.record_https_push(grant.actor,grant.id,&oids);
+                    }
+                }
+                return Ok(reply);
+            }
+        }
+        backend::execute(req, &self.root, &grant, endpoint, protocol, &body,"")
     }
 
     fn serve(&self, req: &Request, endpoint: Endpoint, reader: Option<&mut BodyReader>) -> Reply {

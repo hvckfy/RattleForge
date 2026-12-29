@@ -53,12 +53,9 @@ fn calendar(v: &Viewer, p: &ActivityProfile) -> String {
 <div class="calendar-scroll" tabindex="0" dir="rtl"><div class="calendar" dir="ltr">
 <div class="months"><span>{}</span></div><div class="weekdays"><span>{}</span><span>{}</span><span>{}</span></div>
 <ol class="heat year">{}</ol></div></div>
-<div class="scale"><small>{}</small><i class="level0"></i><i class="level1"></i><i class="level2"></i><i class="level3"></i><i class="level4"></i><small>{}</small></div>
-<small>{}</small>"#, s(v.en,"Коммиты за год","Commits over the past year"), total, labels.join("</span><span>"),
+<div class="scale"><small>{}</small><i class="level0"></i><i class="level1"></i><i class="level2"></i><i class="level3"></i><i class="level4"></i><small>{}</small></div>"#, s(v.en,"Коммиты за год","Commits over the past year"), total, labels.join("</span><span>"),
         s(v.en,"Пн","Mon"),s(v.en,"Ср","Wed"),s(v.en,"Пт","Fri"),cells.join(""),
-        s(v.en,"Меньше","Less"),s(v.en,"Больше","More"),
-        s(v.en,"По дате отправки через SSH (UTC). Учитываются доступные проекты с момента включения учёта.",
-            "By SSH push date (UTC). Includes accessible projects since tracking began."))
+        s(v.en,"Меньше","Less"),s(v.en,"Больше","More"))
 }
 
 fn profile_page(v: &Viewer, p: &ActivityProfile) -> Reply {
@@ -71,13 +68,12 @@ fn profile_page(v: &Viewer, p: &ActivityProfile) -> Reply {
             String::from(if p.own { s(v.en, "Ваш профиль", "Your profile") } else { s(v.en, "Профиль участника", "Member profile") })
         }else{format!("@{}",h(&p.name))});
     if !bio.is_empty(){html.push_str(&format!(r#"<p class="profile-bio">{}</p>"#,h(&bio)));}
-    html.push_str(r#"<section class="surface contributions">"#);
     if p.own {
-        html.push_str(&calendar(v, p));
-    } else {
-        html.push_str(s(v.en,"Активность SSH видна только владельцу профиля.","SSH activity is private."));
+        html.push_str(r#"<section class="profile-section contributions">"#);
+        html.push_str(&calendar(v,p));
+        html.push_str("</section>");
     }
-    html.push_str(&format!(r#"</section><section class="surface"><h2>{}</h2><div class="tree">"#,
+    html.push_str(&format!(r#"<section class="profile-section"><h2>{}</h2><div class="profile-repos">"#,
         s(v.en, "Репозитории", "Repositories")));
     for r in &p.repos {
         html.push_str(&format!(r#"<a class="item" href="{}"><b>{}</b><small>{}</small></a>"#,

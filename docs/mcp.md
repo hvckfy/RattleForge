@@ -42,6 +42,8 @@ For apply supply the complete configuration. See [Actions](actions.md).
 
 ## Manual actions
 
+my_activity counts new commits pushed via SSH and HTTPS.
+
 No MCP tool deletes objects, changes membership, manages accounts, grants runner
 access, changes branch protection, issues credentials or retrieves secret values.
 Approving protected jobs and attaching a secret to a run require human review.
