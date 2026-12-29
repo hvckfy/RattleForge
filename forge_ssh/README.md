@@ -41,8 +41,9 @@ the directory used by the web service.
 
 ## User flow
 
-Add an `ssh-ed25519` public key under **Settings → SSH keys**. A trailing comment
-is discarded. Only one account can hold a given key. Clone with
+Enter a name and paste the `ssh-ed25519` public key under **Settings → SSH keys**.
+Select **+**. The label is stored separately from the public key. A trailing
+comment is discarded. Each row has its own removal control with confirmation. Only one account can hold a given key. Clone with
 `git clone git@forge.example:alice/RattleForge.git`. The URL variant
 `ssh://git@forge.example/alice/RattleForge.git` is accepted by the parser.
 

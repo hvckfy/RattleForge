@@ -2,7 +2,9 @@
 
 RattleForge renders pages on the server and serves its own fonts, icons and
 scripts. Choose English or Russian and a light, dark or system theme under
-**Settings → Language and theme**. The browser stores these preferences in a
+**Settings → Language and theme**. Select **RU** or **EN**, choose **Auto**,
+**Light** or **Dark** and press **Save**. Use the arrow keys to change an
+option while its group has keyboard focus. The browser stores these preferences in a
 secure display cookie independent of your session. User content and custom
 board labels stay in their original language.
 
@@ -20,7 +22,7 @@ it. Touch screens keep labels visible. On narrow screens, scroll the navigation
 row sideways.
 
 Select your username in the header to open your profile. The **account
-sidebar** includes **Settings** for **Profile**, **SSH keys**, **HTTPS token**,
+sidebar** includes **Settings** for **Profile**, **SSH keys**, **HTTPS tokens**,
 **Password** and **Language and theme**. **MCP token** appears when the server
 has [MCP](mcp.md) configured. **My runners** stays in the account sidebar.
 Administrators also see **Server runners** and **Users**.
@@ -32,6 +34,24 @@ Its tabs are **General**, **Issues and board**, **Members**,
 Edit the project description under **General**. Use **Actions** in the
 sidebar for runs and pipeline rules. Use **Settings → Actions** for skipped
 run explanations and API or webhook tokens. See [Actions and benchmarks](actions.md).
+
+## Git access
+
+Use **+** beside the input to submit. Hover over an icon for its label.
+Keyboard users can press Tab to focus a control, then Enter to activate it.
+
+- In **Settings → SSH keys**, enter a device name, paste the complete
+  `ssh-ed25519` public key on the next line and press **+**. The table shows
+  the saved name and public key. An optional trailing SSH comment is discarded.
+  Never paste a private key.
+- In **Settings → HTTPS tokens**, type a name and press **+**. Copy the
+  generated value immediately. Use your account name and that token as the
+  Git HTTPS password. Returning to the page shows only token names.
+- Names are trimmed and support 1–64 characters. Use a distinct name per device.
+  Creating a second credential leaves the first in place. To retire one,
+  select its row's trash icon and confirm. Cancel or press Escape to keep it.
+  If a token is lost, create a replacement and revoke the old row.
+  **MCP token** remains a separate, single active credential with its own lifetime.
 
 ## Profiles and contributions
 

@@ -54,8 +54,10 @@ throughput, CPU, tail latency, memory, Git transfers and the test conditions.
 - Under **Settings → Password**, confirm the current password and the new one.
   All browser sessions are revoked, including the current one. Git credentials
   (HTTPS tokens and SSH keys) are managed separately.
-- **Settings → HTTPS token** issues one revocable Git token per user.
-  **Settings → SSH keys** manages Ed25519 public keys. [OpenSSH](forge_ssh/README.md) runs separately.
+- **Settings → HTTPS tokens** lets you issue a named token for each client.
+  Copy it when it appears. Only the name is listed afterwards. The trash
+  icon revokes the selected token and leaves the others active.
+  **Settings → SSH keys** manages named Ed25519 public keys. [OpenSSH](forge_ssh/README.md) runs separately.
   Set `RF_SSH_HOST` if SSH uses a different hostname. Clone URLs use the `git` user on port 22.
 - **Settings → Profile** stores a display name, biography and local PNG/JPEG avatar.
   Pin a project from your directory or search visible projects, issues and PRs with Ctrl/⌘ K.
@@ -95,8 +97,8 @@ the archives, checksums and image digests on GitHub Releases. GHCR image
 names are `ghcr.io/hvckfy/rattleforge` and `ghcr.io/hvckfy/rattleforge-runner`.
 Use the exact tag for both. Manual workflow runs never publish.
 The Forgejo comparison runs after publication and uses the released server archive.
-When upgrading from alpha.11, follow the [migration checklist](deploy/server/README.md#upgrading-from-alpha11)
-before starting the new scheduler.
+Follow the [upgrade checklist](deploy/server/README.md#upgrading-the-server)
+before switching your server, SSH helper and scheduler to the new release.
 
 ## First Linux validation
 

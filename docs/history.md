@@ -46,7 +46,7 @@ copies its full value.
   account **Settings → SSH keys**. If SSH uses a different hostname from
   HTTPS, the server operator can set `RF_SSH_HOST`.
 - **HTTPS** uses your account name and Git token. **Manage access** in the
-  clone menu opens **Settings → HTTPS token**.
+  clone menu opens **Settings → HTTPS tokens**.
 
 ## Find a change
 

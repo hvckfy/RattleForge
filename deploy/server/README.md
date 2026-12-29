@@ -179,7 +179,18 @@ docker run -d --name rattleforge-actions --restart unless-stopped \
   --entrypoint /usr/bin/python3 rattleforge:pilot -EsB /opt/rattleforge-ci/scheduler.py
 ```
 
-## Upgrading from alpha.11
+## Upgrading the server
+
+Starting with alpha.14, the first server start upgrades access schema 3 to 4
+in one transaction. Existing HTTPS token digests and SSH key IDs are retained.
+Older entries receive names such as `HTTPS #1` and `SSH #1`. No client needs
+to replace a working credential. The updated SSH helper reads access schema
+versions 2 through 4. Install the matching helper before reopening SSH.
+Refresh open settings tabs. Issuance now requires a name and revocation
+requires the selected row ID. There is no global Git token revoke action.
+
+When upgrading from alpha.11, the same startup also applies the board and
+profile migrations introduced in alpha.13.
 
 1. Save the previous version and verify the new release checksum and revision.
    Stop the scheduler, drain Git writers including SSH, and stop the server.
@@ -207,7 +218,7 @@ docker run -d --name rattleforge-actions --restart unless-stopped \
 
 1. Open `/login` at the configured HTTPS origin. Confirm that the certificate
    is trusted, then sign in and create a private test repository.
-2. Issue a Git token from the account page. Use it as the HTTPS password to
+2. Create a named token in **Settings → HTTPS tokens**. Use it as the HTTPS password to
    push a small commit, clone into a second directory and compare the tips.
    Revoke the token when finished. Smart HTTP buffers up to 8 MiB each way.
 3. Keep Actions runners on separate hosts. Neither installation starts a

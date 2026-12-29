@@ -3,7 +3,10 @@
 Mount this adapter on a private HTTP/1 listener behind a TLS reverse proxy.
 Forward Authorization and Git-Protocol, and disable caching. The project URL
 is `https://forge.example/owner/name.git`. Supply the account name and its
-Git token when Git asks for credentials. Keep tokens out of URLs and logs.
+Git token when Git asks for credentials. Create a separate named token for
+each client in **Settings → HTTPS tokens**. Copy it when first shown. Issuing
+another token preserves the previous ones. Revoking a row invalidates only
+that token. Keep tokens out of URLs and logs.
 
 The adapter exposes two RPC services and their discovery requests. It
 checks access on every request and again after reading each POST. Both the
