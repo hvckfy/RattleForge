@@ -72,7 +72,8 @@ def transfer(root, url, owner_token, writer_token, db, repo, protect):
 
     activity([], "initialization")
     git("init", "--initial-branch=main", "--template=", "work")
-    data = secrets.token_bytes(128 * 1024)
+    # The TLS path must exceed the former 8 MiB request and response caps.
+    data = secrets.token_bytes(9 * 1024 * 1024)
     (root / "work/file.bin").write_bytes(data)
     git("-C", "work", "add", "file.bin")
     git("-C", "work", "-c", "user.name=Alice", "-c", "user.email=alice@example.invalid",

@@ -142,9 +142,7 @@ pub fn browse(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
     }else{git::resolve(&store,&branch).map_err(|_|Error::NotFound)?};
     if mode=="archive" {
         let format=optional(&fields,"format")?;
-        let data=git::archive(&store,&oid,&format).map_err(|_|Error::UnprocessableContent)?;
-        let name=format!("source-{}.{}",&oid[..8],format);
-        return Response::attachment(name.as_bytes(),data);
+        return v.state.git_transfers.archive(req, &store, &oid, &format);
     }
     let key=if snapshot{"sha"}else{"ref"};
     let selected=if snapshot{&oid}else{&branch};

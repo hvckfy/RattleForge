@@ -1,21 +1,23 @@
 #![dialect(Rust)]
 
-//! Small, authenticated Git Smart HTTP exchanges on Fang's HTTP/1 listener.
-//! Only a TLS-terminating reverse proxy should reach the listener.
+//! Authenticated Git Smart HTTP for HTTP/1.1 behind TLS or direct HTTPS.
 
 mod backend;
 mod basic;
 mod cgi;
+mod download;
+mod input;
+mod limits;
+pub use limits::{Transfers, transfer_timeout};
 
 use fang::{App, ApplicationError, BodyLimits, BodyReader, Request, Response, Routes, Status};
 use forge_access::Access;
 use std::io;
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
-use std::time::Duration;
+use std::sync::Arc;
 
+// Control messages only. The pack and archive limits are independent.
 pub const MAX_REQUEST_BYTES: usize = 8_388_608;
 pub const MAX_RESPONSE_BYTES: usize = 8_388_608;
-const MAX_ACTIVE: usize = 2;
 
 #[derive(Clone, Copy)]
 enum Endpoint { UploadRefs, ReceiveRefs, Upload, Receive }
@@ -68,13 +70,7 @@ struct Grant { id: i64, actor: i64, user: String }
 struct Server {
     access: Arc<Access>,
     root: String,
-    active: AtomicUsize,
-}
-
-// Hold a slot across body reads and backend execution, including early exits.
-struct Slot<'a>(&'a AtomicUsize);
-impl Drop for Slot<'_> {
-    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+    limits: Transfers,
 }
 
 type Reply = Result<Response, ApplicationError>;
@@ -103,34 +99,20 @@ fn protocol(req: &Request) -> Result<Option<&[u8]>, Status> {
     Err(Status::BadRequest)
 }
 
-fn read_request(req: &Request, reader: &mut BodyReader) -> Result<Vec<u8>, Status> {
-    let mut body = Vec::new();
-    let mut buffer = vec![0u8; 65536];
-    loop {
-        if req.interruption().is_some() { return Err(Status::ServiceUnavailable); }
-        let n = reader.read(&mut buffer).map_err(|_| Status::BadRequest)?;
-        if n == 0 { return Ok(body); }
-        if n > buffer.len() || n > MAX_REQUEST_BYTES - body.len() { return Err(Status::BadRequest); }
-        body.extend_from_slice(&buffer[..n]);
-    }
-}
-
 impl Server {
     fn exchange(&self, req: &Request, endpoint: Endpoint, reader: Option<&mut BodyReader>)
-        -> Result<Vec<u8>, Status> {
+        -> Result<Response, Status> {
         let grant = basic::authorize(req, &self.access, endpoint)?;
         let protocol = protocol(req)?;
         let coding = req.header_values(b"Content-Encoding");
         if !coding.is_empty() && (coding.len() != 1 || !coding[0].eq_ignore_ascii_case(b"identity")) {
             return Err(Status::UnsupportedMediaType);
         }
-        let previous = self.active.fetch_add(1, Ordering::AcqRel);
-        let _slot = Slot(&self.active);
-        if previous >= MAX_ACTIVE { return Err(Status::ServiceUnavailable); }
+        let slot = self.limits.enter()?;
         let body = match reader {
             None => {
                 if req.method() != b"GET" || !req.body().is_empty() { return Err(Status::BadRequest); }
-                Vec::new()
+                input::Input::empty()
             }
             Some(body) => {
                 if req.raw_query().is_some() { return Err(Status::BadRequest); }
@@ -138,7 +120,8 @@ impl Server {
                 if types.len() != 1 || !types[0].eq_ignore_ascii_case(endpoint.request_type()) {
                     return Err(Status::UnsupportedMediaType);
                 }
-                let data = read_request(req, body)?;
+                let max = if endpoint.writes() { self.limits.max_push } else { MAX_REQUEST_BYTES };
+                let data = input::read(req, body, &self.root, &self.access, max)?;
                 // A slow upload must not retain a revoked token or membership.
                 let current = basic::authorize(req, &self.access, endpoint)?;
                 if current.id != grant.id || current.actor != grant.actor { return Err(Status::Forbidden); }
@@ -148,10 +131,10 @@ impl Server {
         // Avoid revision walks on discovery, reads and the empty RPC probe.
         // Match the SSH path: only reflog entries with our private per-RPC
         // marker prove an accepted update. An HTTP 200 alone proves nothing.
-        if matches!(endpoint,Endpoint::Receive) && body.as_slice()!=b"0000" && !body.is_empty(){
+        if matches!(endpoint, Endpoint::Receive) && !body.probe {
             if let (Ok(marker),Ok(path))=(self.access.https_push_marker(),forge_git::repo_path(&self.root,grant.id)){
                 let before=forge_git::branches(&path);
-                let reply=backend::execute(req,&self.root,&grant,endpoint,protocol,&body,&marker)?;
+                let reply = backend::execute(req, &self.root, &grant, endpoint, protocol, &body, &marker, slot, &self.limits)?;
                 // Reporting is best effort. Never ask a client to retry a successful push.
                 if let Ok(refs)=before {
                     if let Ok(oids)=forge_git::pushed(&path,&marker,&refs){
@@ -161,40 +144,55 @@ impl Server {
                 return Ok(reply);
             }
         }
-        backend::execute(req, &self.root, &grant, endpoint, protocol, &body,"")
+        backend::execute(req, &self.root, &grant, endpoint, protocol, &body, "", slot, &self.limits)
     }
 
     fn serve(&self, req: &Request, endpoint: Endpoint, reader: Option<&mut BodyReader>) -> Reply {
         match self.exchange(req, endpoint, reader) {
-            Ok(data) => reply(Status::Ok, endpoint.response_type(), data),
+            Ok(mut response) => {
+                response.add_header(b"Cache-Control", b"private, no-store").map_err(|_| ApplicationError::Internal)?;
+                Ok(response)
+            }
             Err(status) => reject(status),
         }
     }
 }
 
-/// Mount all three route shapes atomically. Configure the listener's
-/// response_body_limit to at least MAX_RESPONSE_BYTES.
-pub fn mount(app: &mut App, access: Arc<Access>, root: &str) -> io::Result<()> {
-    forge_git::check_repo_path(root).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput,
-        "Expected a private absolute Git storage directory"))?;
-    let server = Arc::new(Server { access, root: root.to_string(), active: AtomicUsize::new(0) });
-    let mut routes = Routes::new();
-    let discovery = server.clone();
-    routes.get(b"/:owner/:project/info/refs", move |req, _| {
-        let endpoint = match req.raw_query() {
-            Some(b"service=git-upload-pack") => Endpoint::UploadRefs,
-            Some(b"service=git-receive-pack") => Endpoint::ReceiveRefs,
-            _ => return reject(Status::NotFound),
-        };
-        discovery.serve(req, endpoint, None)
-    })?;
-    let limits = BodyLimits { bytes: MAX_REQUEST_BYTES, time: Duration::from_secs(30) };
-    let upload = server.clone();
-    routes.route_with_reader(b"POST", b"/:owner/:project/git-upload-pack", limits, move |req, _, body| {
-        upload.serve(req, Endpoint::Upload, Some(body))
-    })?;
-    routes.route_with_reader(b"POST", b"/:owner/:project/git-receive-pack", limits, move |req, _, body| {
-        server.serve(req, Endpoint::Receive, Some(body))
-    })?;
-    app.mount(b"", &[], routes)
+impl Transfers {
+    /// For the authorized browser route. The web middleware adds Cache-Control.
+    pub fn archive(&self, req: &Request, repo: &str, oid: &str, format: &str) -> Reply {
+        let slot = self.enter().map_err(|_| ApplicationError::ServiceUnavailable)?;
+        backend::archive(req, repo, oid, format, slot, self).map_err(|status| match status {
+            Status::NotFound => ApplicationError::NotFound,
+            Status::UnprocessableContent => ApplicationError::UnprocessableContent,
+            _ => ApplicationError::ServiceUnavailable,
+        })
+    }
+
+    /// The listener must allow the bounded discovery and push status messages.
+    pub fn mount(&self, app: &mut App, access: Arc<Access>, root: &str) -> io::Result<()> {
+        forge_git::check_repo_path(root).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput,
+            "Expected a private absolute Git storage directory"))?;
+        let server = Arc::new(Server { access, root: root.to_string(), limits: self.clone() });
+        let mut routes = Routes::new();
+        let discovery = server.clone();
+        routes.get(b"/:owner/:project/info/refs", move |req, _| {
+            let endpoint = match req.raw_query() {
+                Some(b"service=git-upload-pack") => Endpoint::UploadRefs,
+                Some(b"service=git-receive-pack") => Endpoint::ReceiveRefs,
+                _ => return reject(Status::NotFound),
+            };
+            discovery.serve(req, endpoint, None)
+        })?;
+        let limits = BodyLimits { bytes: MAX_REQUEST_BYTES, time: self.timeout };
+        let upload = server.clone();
+        routes.route_with_reader(b"POST", b"/:owner/:project/git-upload-pack", limits, move |req, _, body| {
+            upload.serve(req, Endpoint::Upload, Some(body))
+        })?;
+        let limits = BodyLimits { bytes: self.max_push, time: self.timeout };
+        routes.route_with_reader(b"POST", b"/:owner/:project/git-receive-pack", limits, move |req, _, body| {
+            server.serve(req, Endpoint::Receive, Some(body))
+        })?;
+        app.mount(b"", &[], routes)
+    }
 }

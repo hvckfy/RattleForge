@@ -8,9 +8,11 @@ import select
 import subprocess
 import sys
 import tempfile
+import time
 
 
 PROBE = Path(sys.argv[1]).resolve()
+LIMIT = 16 * 1024 * 1024
 PROJECT = "/owner/demo.git"
 FETCH = PROJECT + "/info/refs?service=git-upload-pack"
 PUSH = PROJECT + "/info/refs?service=git-receive-pack"
@@ -93,7 +95,7 @@ def exercise(base, server):
     request(RPC, 403, reader, b"0000", **{"Content-Type": RECEIVE})
     request(RPC, 415, writer, b"0000", **{"Content-Type": "text/plain"})
     request(RPC, 415, writer, b"0000", **{"Content-Type": RECEIVE, "Content-Encoding": "gzip"})
-    request(RPC, 413, writer, b"", **{"Content-Type": RECEIVE, "Content-Length": "8388609"})
+    request(RPC, 413, writer, b"", **{"Content-Type": RECEIVE, "Content-Length": str(LIMIT + 1)})
     assert request(RPC, 200, writer, b"0000", **{"Content-Type": RECEIVE}) == b""
     assert b"version 2\n" in request(FETCH, 200, reader, **{"Git-Protocol": "version=2"})
 
@@ -124,25 +126,71 @@ def exercise(base, server):
             **{"Content-Type": "application/x-git-upload-pack-request"})
     git(bare, "config", "--unset", "http.uploadpack")
 
-    server.stdin.write(b"r")
-    server.stdin.flush()
-    assert message(server) == "revoked"
+    # Hold the only permit while the request body is incomplete. Wait for
+    # admission before revoking the credential to exercise reauthorization.
+    slow = http.client.HTTPConnection("127.0.0.1", int(port), timeout=15)
+    try:
+        slow.request("POST", PROJECT + "/git-upload-pack", body=b"0" * 8192, headers={
+            "Content-Type": "application/x-git-upload-pack-request",
+            "Content-Length": "8193", "Authorization": reader,
+        })
+        deadline = time.monotonic() + 3
+        while True:
+            concurrent = http.client.HTTPConnection("127.0.0.1", int(port), timeout=5)
+            try:
+                concurrent.request("GET", FETCH, headers={"Authorization": writer})
+                status = concurrent.getresponse().status
+            finally:
+                concurrent.close()
+            if status == 503:
+                break
+            assert status == 200 and time.monotonic() < deadline, status
+            time.sleep(0.01)
+        server.stdin.write(b"r")
+        server.stdin.flush()
+        assert message(server) == "revoked"
+        slow.send(b"0")
+        assert slow.getresponse().status == 401
+    finally:
+        slow.close()
+    assert not list((base / "repos").glob(".rf-git-*"))
     request(FETCH, 401, reader)
     git(clone, "fetch", auth=reader, fails=True)
     request(FETCH, 200, writer)
 
-    # Seed a larger pack locally. A buffered clone must fail as a whole.
-    (work / "large.bin").write_bytes(os.urandom(7 * 1024 * 1024))
+    # Push and fetch a pack larger than the old in-memory cap. Test the
+    # direct upload-pack path and the CGI fallback on the same repository.
+    large = os.urandom(9 * 1024 * 1024)
+    (work / "large.bin").write_bytes(large)
     git(work, "add", "large.bin")
-    git(work, "commit", "-m", "Beyond response limit")
-    git(work, "push", bare, "main")
+    git(work, "commit", "-m", "Beyond former response limit")
+    git(work, "push", url, "main", auth=writer)
+    git(clone, "pull", "--ff-only", auth=writer)
+    assert (clone / "large.bin").read_bytes() == large
+    for target in ("direct", "cgi"):
+        if target == "cgi":
+            git(bare, "config", "http.uploadpack", "true")
+        git(base, "clone", url, base / target, auth=writer)
+        assert (base / target / "large.bin").read_bytes() == large
+    assert not list((base / "repos").glob(".rf-git-*"))
+
+    # Two individually valid uploads can make a clone exceed the configured
+    # download budget. An incomplete pack must never look successful.
+    (work / "extra.bin").write_bytes(os.urandom(6 * 1024 * 1024))
+    git(work, "add", "extra.bin")
+    git(work, "commit", "-m", "Beyond download budget")
+    git(work, "push", url, "main", auth=writer)
     git(base, "clone", url, base / "oversize", auth=writer, fails=True)
+    request(FETCH, 200, writer)
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
-        with subprocess.Popen([PROBE, root], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
+        env = dict(os.environ, RF_GIT_MAX_PUSH_BYTES=str(LIMIT), RF_GIT_MAX_DOWNLOAD_BYTES=str(LIMIT),
+                   RF_GIT_MAX_ACTIVE="1", RF_GIT_TIMEOUT_SECONDS="60")
+        with subprocess.Popen([PROBE, root], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env=env) as server:
             try:
                 exercise(root, server)
             finally:

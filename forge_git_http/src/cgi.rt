@@ -6,7 +6,7 @@ use fang::Status;
 
 pub(crate) const MAX_HEADERS: usize = 16_384;
 
-pub(crate) fn parse(raw: &[u8], expected: &[u8]) -> Result<Vec<u8>, Status> {
+pub(crate) fn headers(raw: &[u8], expected: &[u8]) -> Result<(usize, Option<usize>), Status> {
     let head = &raw[..raw.len().min(MAX_HEADERS)];
     let mut at = 0usize;
     let mut seen_type = false;
@@ -44,8 +44,14 @@ pub(crate) fn parse(raw: &[u8], expected: &[u8]) -> Result<Vec<u8>, Status> {
             return Err(Status::BadGateway);
         }
     }
+    if !seen_type { return Err(Status::BadGateway); }
+    Ok((at, length))
+}
+
+pub(crate) fn parse(raw: &[u8], expected: &[u8]) -> Result<Vec<u8>, Status> {
+    let (at, length) = headers(raw, expected)?;
     let body = &raw[at..];
-    if !seen_type || body.len() > MAX_RESPONSE_BYTES || length.unwrap_or(body.len()) != body.len() {
+    if body.len() > MAX_RESPONSE_BYTES || length.unwrap_or(body.len()) != body.len() {
         return Err(Status::BadGateway);
     }
     // An initial receive-pack probe can succeed with an empty body.
