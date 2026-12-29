@@ -428,7 +428,11 @@ def build_image(builder, root, work, env, lease, deadline, spec):
                 if index % 1024 == 0:
                     lease.heartbeat()
                     require(time.monotonic() < deadline, "Executor timed out")
-                info = entry.stat(follow_symlinks=False)
+                # Windows DirEntry.stat() reports zero links even for regular
+                # files. Fetch the actual link count without traversing links.
+                info = os.lstat(entry.path)
+                require(not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                        "Unsupported BuildKit input")
                 require(entry.name.lower() not in (".git", ".rf-artifacts"), "Unexpected BuildKit context")
                 if stat.S_ISDIR(info.st_mode):
                     directories.append(entry.path)

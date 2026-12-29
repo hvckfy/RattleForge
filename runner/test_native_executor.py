@@ -168,7 +168,8 @@ class ProfileTests(unittest.TestCase):
                 patch.object(native.os, "getegid", return_value=202, create=True), \
                 patch.object(native.shutil, "which", side_effect=lambda name, path: str(self.root / name)), \
                 patch.object(native.subprocess, "run"), patch("transfers.save", side_effect=save) as upload:
-            self.assertTrue(runner.once(Client(job), profile, 7200, pipelines=True))
+            client = Client(job)
+            self.assertTrue(runner.once(client, profile, 7200, pipelines=True), client.log)
         self.assertEqual(call.call_count, 3)
         upload.assert_called_once()
 
@@ -178,6 +179,20 @@ class ProfileTests(unittest.TestCase):
         context.mkdir()
         (context / "Dockerfile").write_text("FROM scratch")
         (context / "linked").symlink_to(self.root)
+        env = native.environment(self.config, self.root)
+        lease = runner.Lease(Client(None), JOB)
+        with patch.object(native.shutil, "which", return_value=str(self.root / "buildctl")), \
+                patch.object(native, "run") as call, self.assertRaises(native.Rejected):
+            native.build_image({"context": "image"}, self.root, self.root, env, lease,
+                               time.monotonic() + 10, SCRIPT)
+        call.assert_not_called()
+
+    def test_build_context_rejects_external_hard_links(self):
+        context = self.root / "image"
+        context.mkdir()
+        original = self.root / "outside"
+        original.write_text("FROM scratch")
+        os.link(original, context / "Dockerfile")
         env = native.environment(self.config, self.root)
         lease = runner.Lease(Client(None), JOB)
         with patch.object(native.shutil, "which", return_value=str(self.root / "buildctl")), \
