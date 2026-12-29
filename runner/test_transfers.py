@@ -122,6 +122,47 @@ class Transfers(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store._pack(self.work, [path], BytesIO(), self.lease.heartbeat)
 
+    @unittest.skipIf(os.name == "nt", "Windows symlinks require additional privileges")
+    def test_cache_preserves_npm_links_and_cargo_hardlinks_only_within_tree(self):
+        modules = self.work / "node_modules"
+        (modules / ".bin").mkdir(parents=True)
+        (modules / "pkg").mkdir()
+        (modules / "pkg/tool.js").write_bytes(b"js")
+        (modules / ".bin/tool").symlink_to("../pkg/tool.js")
+        target = self.work / "target"
+        (target / "deps").mkdir(parents=True)
+        (target / "binary").write_bytes(b"cargo")
+        os.link(target / "binary", target / "deps/binary-123")
+        stream = BytesIO()
+        roots = ["node_modules", "target"]
+        store._pack(self.work, roots, stream, self.lease.heartbeat, cache=True)
+        restored = self.work / "restored"
+        store._unpack(stream, restored, self.lease.heartbeat, roots)
+        self.assertTrue((restored / "node_modules/.bin/tool").is_symlink())
+        self.assertEqual((restored / "node_modules/.bin/tool").read_bytes(), b"js")
+        self.assertEqual((restored / "target/deps/binary-123").read_bytes(), b"cargo")
+        self.assertEqual((restored / "target/binary").stat().st_nlink, 1)
+        os.link(target / "binary", self.work / "outside")
+        with self.assertRaisesRegex(ValueError, "Hard link outside"):
+            store._pack(self.work, roots, BytesIO(), self.lease.heartbeat, cache=True)
+        with self.assertRaises(ValueError):
+            store._pack(self.work, roots, BytesIO(), self.lease.heartbeat)
+
+    def test_cache_links_confined_to_declared_tree_and_regular_targets(self):
+        def link(name):
+            info = zipfile.ZipInfo(name)
+            info.create_system = 3
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            return info
+        for index, target in enumerate((b"../../src", b"/home/src", b"../missing", b"../.git/config",
+                                        b"../other/../pkg", b"../dir", b"../next", b"../../target/file")):
+            dest = self.work / str(index)
+            data = bundle((link("modules/bin/tool"), target), ("modules/dir/", b""),
+                          ("modules/pkg", b"test"), ("target/file", b"ok"), (link("modules/next"), b"pkg"))
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                store._unpack(data, dest, self.lease.heartbeat, ["modules", "target"])
+            self.assertFalse((dest / "modules/bin/tool").is_symlink())
+
     def test_quota(self):
         (self.work / "large").write_bytes(b"long")
         with patch.object(store, "MAX_BYTES", 3):

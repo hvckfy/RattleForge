@@ -38,19 +38,62 @@ def _safe(base, name):
     node = base
     for part in _parts(name):
         node /= part
-        if node.is_symlink() or getattr(node, "is_junction", lambda: False)():
+        try:
+            info = node.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError("Links in artifact path")
     return node
 
 
-def _pack(work, names, out, beat):
+def _cache_link(name, target, paths):
+    # npm .bin links normally look like ../package/bin/cli.js. Restrict
+    # every component to the declared directory, not just the end result.
+    root = max((p for p in paths if name.startswith(p + "/")), key=len, default=None)
+    if not root or len(target.encode("utf-8")) > 2048:
+        raise ValueError("Invalid cache link")
+    base = _parts(root)
+    result = _parts(name)[:-1]
+    descending = False
+    for part in target.split("/"):
+        if part == "..":
+            if descending or len(result) <= len(base):
+                raise ValueError("Cache link outside declared directory")
+            result.pop()
+        elif part != ".":
+            descending = True
+            result.extend(_parts(part))
+    return "/".join(result)
+
+
+def _pack(work, names, out, beat, *, cache=False):
     total = 0
     visited = set()
     folded = set()
+    regular = set()
+    groups = {}
+    links = []
 
-    def add(name):
+    def store_file(name, info):
         nonlocal total
         node = _safe(work, name)
+        meta = zipfile.ZipInfo(name)
+        meta.create_system = 3
+        meta.external_attr = (stat.S_IFREG | (info.st_mode & 0o755)) << 16
+        with node.open("rb") as src, archive.open(meta, "w", force_zip64=True) as dst:
+            actual = os.fstat(src.fileno())
+            if not os.path.samestat(info, actual) or actual.st_nlink != info.st_nlink:
+                raise ValueError("Cache file changed while packing")
+            while data := src.read(BLOCK):
+                total += len(data)
+                if total > MAX_BYTES:
+                    raise ValueError("Archive exceeds local quota")
+                beat()
+                dst.write(data)
+
+    def add(name):
+        parts = _parts(name)
         if name in visited:
             return
         if len(visited) >= MAX_FILES:
@@ -60,28 +103,46 @@ def _pack(work, names, out, beat):
         visited.add(name)
         folded.add(name.casefold())
         beat()
-        info = node.stat()
-        if stat.S_ISDIR(info.st_mode):
+        parent = _safe(work, "/".join(parts[:-1])) if len(parts) > 1 else work
+        node = parent / parts[-1]
+        info = node.lstat()
+        if cache and stat.S_ISLNK(info.st_mode):
+            target = os.readlink(node)
+            links.append((name, target, _cache_link(name, target, names)))
+        elif stat.S_ISDIR(info.st_mode):
+            _safe(work, name)
             archive.writestr(name + "/", b"")
             for child in node.iterdir():
                 add(name + "/" + child.name)
-        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-            meta = zipfile.ZipInfo(name)
-            meta.create_system = 3
-            meta.external_attr = (stat.S_IFREG | (info.st_mode & 0o755)) << 16
-            with node.open("rb") as src, archive.open(meta, "w", force_zip64=True) as dst:
-                while data := src.read(BLOCK):
-                    total += len(data)
-                    if total > MAX_BYTES:
-                        raise ValueError("Archive exceeds local quota")
-                    beat()
-                    dst.write(data)
+        elif stat.S_ISREG(info.st_mode):
+            regular.add(name)
+            if info.st_nlink == 1:
+                store_file(name, info)
+            elif cache and info.st_ino and info.st_nlink > 1:
+                groups.setdefault((info.st_dev, info.st_ino), []).append((name, info))
+            else:
+                raise ValueError("Unexpected hard link")
         else:
             raise ValueError("Expected regular files or directories")
 
     with zipfile.ZipFile(out, "w", allowZip64=True) as archive:
         for name in names:
             add(name)
+        for group in groups.values():
+            # Cargo links outputs to target/*/deps. Copy only if every link
+            # was encountered, so no inode shared outside the cache is read.
+            if any(info.st_nlink != len(group) for _, info in group):
+                raise ValueError("Hard link outside cache")
+            for name, info in group:
+                store_file(name, info)
+        for name, target, resolved in links:
+            if resolved not in regular:
+                raise ValueError("Expected cache link to a stored regular file")
+            meta = zipfile.ZipInfo(name)
+            meta.create_system = 3
+            meta.external_attr = (stat.S_IFLNK | 0o777) << 16
+            archive.writestr(meta, target.encode("utf-8"))
+            beat()
 
 
 def _unpack(src, dest, beat, paths=None):
@@ -90,11 +151,14 @@ def _unpack(src, dest, beat, paths=None):
         if len(archive.infolist()) > MAX_FILES:
             raise ValueError("Too many archive entries")
         seen = set()
+        regular = set()
+        links = []
         for item in archive.infolist():
             name = item.filename.removesuffix("/")
             mode = item.external_attr >> 16
+            link = paths and stat.S_ISLNK(mode) and not item.is_dir()
             if (item.orig_filename != item.filename or name.casefold() in seen
-                    or stat.S_IFMT(mode) not in (0, stat.S_IFDIR, stat.S_IFREG)
+                    or (not link and stat.S_IFMT(mode) not in (0, stat.S_IFDIR, stat.S_IFREG))
                     or item.compress_type != zipfile.ZIP_STORED
                     or (paths and not any(name == p or name.startswith(p + "/") for p in paths))):
                 raise ValueError("Unexpected archive entry")
@@ -108,12 +172,29 @@ def _unpack(src, dest, beat, paths=None):
                 node.mkdir(parents=True, exist_ok=True)
                 continue
             node.parent.mkdir(parents=True, exist_ok=True)
+            if link:
+                if item.file_size > 2048:
+                    raise ValueError("Cache link too long")
+                target = archive.read(item).decode("utf-8")
+                links.append((name, target, _cache_link(name, target, paths)))
+                continue
             with archive.open(item) as inp, node.open("xb") as out:
                 while data := inp.read(BLOCK):
                     beat()
                     out.write(data)
             if mode & 0o111:
                 node.chmod(0o755)
+            regular.add(name)
+        # No writes through links. Targets must come from this archive and
+        # may not reference the checkout, a directory or another link.
+        for name, target, resolved in links:
+            if resolved not in regular or not _safe(dest, resolved).is_file():
+                raise ValueError("Invalid cache link target")
+            node = _safe(dest, name)
+            if node.exists():
+                raise ValueError("Cache link conflicts with extracted path")
+            node.symlink_to(target)
+            beat()
 
 
 def cache_key(work, config, beat):
@@ -249,6 +330,6 @@ def save(lease, job, work, spec):
             _transfer(lease, tmp, upload=True, kind="artifact")
     if config := spec.get("cache"):
         with tempfile.TemporaryFile() as tmp:
-            _pack(work, config["paths"], tmp, lease.heartbeat)
+            _pack(work, config["paths"], tmp, lease.heartbeat, cache=True)
             _transfer(lease, tmp, upload=True, kind="cache", platform=_platform(),
                       key=lease.cache_key)

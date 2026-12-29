@@ -195,3 +195,20 @@ shell execution, a log above 64 KiB, timeout and policy rejection. On a
 disposable Linux Docker host set `RF_TEST_DOCKER=1` for the additional
 container integration case. It pulls a Debian image and checks a private
 volume without passing credentials to the job.
+
+## Cargo and npm caches
+
+Set a project-relative cache path, for example `target` or `node_modules`.
+The runner writes regular files to a ZIP64 archive. Cargo hard links are
+copied as independent files only when every link to that inode is present
+in the declared cache. Both copies count toward the archive limit. Relative
+npm links such as `node_modules/.bin/tool -> ../pkg/tool.js` are restored
+after extracting files, only when they point to a regular file in the same
+declared cache directory. Windows must permit creating symbolic links to
+restore such an archive. Directory links, link chains, links to the checkout,
+external hard links and links in ordinary artifacts remain unsupported.
+
+Prefer a persistent `CARGO_HOME` volume for Cargo Git checkouts containing
+`.git` metadata and an npm download cache for packages using directory links.
+A cache miss or expired object permits a clean build. A malformed archive
+fails the job before the build script starts.
