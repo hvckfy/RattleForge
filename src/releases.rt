@@ -73,7 +73,8 @@ pub fn show(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
     let branches=forge_git::branches(&store).map_err(|_|Error::Internal)?;
     if r.write && !branches.is_empty(){
         let label=s(en,"Новый релиз","New release");
-        html.push_str(&format!(r#"<a href="{}?tab=new" title="{}" aria-label="{}" class="release-add"><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></a>"#,link,label,label));
+        html.push_str(&format!(r#"<a href="{0}?tab=new" title="{1}" aria-label="{1}" class="release-add">{2}</a>"#,
+            link,label,crate::icons::icon("plus")));
     }
     html.push_str("</div>");
     if tab=="new" && r.write && !branches.is_empty(){
