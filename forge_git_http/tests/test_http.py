@@ -5,6 +5,7 @@ import http.client
 import os
 from pathlib import Path
 import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -125,6 +126,30 @@ def exercise(base, server):
     request(PROJECT + "/git-upload-pack", 403, reader, b"0000",
             **{"Content-Type": "application/x-git-upload-pack-request"})
     git(bare, "config", "--unset", "http.uploadpack")
+
+    # A delete-only push has no pack. Its valid Git payload can end before
+    # the enclosing HTTP body. An interrupted HTTP request must not apply it.
+    branch = "refs/heads/transfer-check"
+    oid = git(work, "rev-parse", "HEAD")
+    git(work, "push", url, "HEAD:" + branch, auth=writer)
+    command = oid + b" " + b"0" * len(oid) + b" " + branch.encode() + b"\0report-status\n"
+    delete = f"{len(command) + 4:04x}".encode() + command + b"0000"
+    partial = http.client.HTTPConnection("127.0.0.1", int(port), timeout=10)
+    try:
+        partial.request("POST", RPC, body=delete, headers={
+            "Content-Type": RECEIVE, "Authorization": writer, "Content-Length": str(len(delete) + 1),
+        })
+        partial.sock.shutdown(socket.SHUT_WR)
+        try:
+            assert partial.getresponse().status >= 400
+        except (ConnectionResetError, http.client.RemoteDisconnected):
+            pass
+    finally:
+        partial.close()
+    assert git(bare, "rev-parse", branch) == oid
+    result = request(RPC, 200, writer, delete, **{"Content-Type": RECEIVE})
+    assert b"ok refs/heads/transfer-check" in result
+    assert git(bare, "for-each-ref", branch) == b""
 
     # Hold the only permit while the request body is incomplete. Wait for
     # admission before revoking the credential to exercise reauthorization.

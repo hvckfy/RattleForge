@@ -45,7 +45,12 @@ The adapter receives fixed-length and chunked requests. It keeps at most
 4 KiB for an in-memory pipe and stages larger bodies in a server-created file
 under the private repository root. The file is unlinked before any content is
 written. Git inherits its descriptor only after the complete body and a second
-authorization check. Reserve disk space for simultaneous staging files, Git
+authorization check. A Git operation can finish before the HTTP request
+does. For example, a branch deletion can end immediately after the command
+list with no pack data. Waiting for the complete HTTP body keeps interrupted
+or rejected uploads from changing refs.
+
+Reserve disk space for simultaneous staging files, Git
 quarantine and the repository itself. Failed or interrupted uploads release
 staging space when the last descriptor closes. Git's own disk, CPU and memory
 use still need host-level limits.
@@ -62,7 +67,8 @@ bounds. Oversized requests return 413. Compressed HTTP request bodies get 415.
 
 The Linux fixture opens an ephemeral loopback port and uses a temporary
 database, disposable accounts and system Git. It checks access, token
-revocation during upload, admission, binary push and fetch beyond 8 MiB,
+revocation during upload, an interrupted delete-only push, admission,
+binary push and fetch beyond 8 MiB,
 v0, v1 and v2 clone, the CGI fallback and independent size limits. The
 server's `tests/https.py` checks TLS. The production proxy and multi-GiB disk
 and memory behavior require separate deployment tests.
