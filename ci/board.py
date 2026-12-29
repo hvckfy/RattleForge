@@ -71,8 +71,9 @@ def _advance(db, link, refs, rules, closed):
             marker, event = _check(db, link, oid)
             if marker != link["marker"] and event:
                 # A short run can both start and finish between two polls.
-                if (event != "ci_started" and
-                        marker.split(":")[0] != link["marker"].split(":")[0]):
+                if event != "ci_started" and (
+                        marker.split(":")[0] != link["marker"].split(":")[0] or
+                        link["marker"].endswith((":queued", ":approval"))):
                     pending.append("ci_started")
                 pending.append(event)
     if link["linked"] == 2:

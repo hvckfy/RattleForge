@@ -115,6 +115,15 @@ class BoardTests(unittest.TestCase):
         self.db.execute("UPDATE rf_pulls SET closed=1")
         self.step("doing",2)
 
+    def test_short_run_can_start_and_finish_in_one_poll(self):
+        self.rule("ci_started","check")
+        self.rule("ci_success","review","check")
+        self.db.execute("INSERT INTO rf_run_state VALUES(6,11,'topic/task','a','queued')")
+        self.step("todo",1)
+        self.db.execute("UPDATE rf_run_state SET status='success'")
+        self.step("review",2)
+        self.step("review",2)
+
     def test_edges_match_current_revision_head_and_full_pipeline(self):
         self.link_pr()
         self.rule("push","doing")
