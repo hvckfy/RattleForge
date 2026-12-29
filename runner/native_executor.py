@@ -477,8 +477,7 @@ def execute(config, job, lease, timeout):
     spec, ref = policy(config, job, timeout)
     deadline = time.monotonic() + spec["timeout"]
     if "api_scope" in spec:
-        require(lease.api_claim, "Release API requires explicit pipeline opt-in")
-        lease.protected = True
+        require(lease.api_claim and lease.protected, "Release API requires explicit pipeline opt-in")
     lease.download_only = lease.protected and "downloads" in spec
     volumes = {} if lease.protected else persistent(config, ref)
     docker = config["executor"] == "docker"

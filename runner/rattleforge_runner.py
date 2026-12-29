@@ -431,6 +431,12 @@ def execute(path, job, lease, timeout):
     validate_job(job)
     if lease.protected != bool(job["secrets"]):
         raise Failure("Inconsistent job protection")
+    if "pipeline" in job and "api_scope" in json.loads(job["pipeline"]):
+        # The server refuses *all* log writes for a release job. Even an
+        # operator policy mismatch must be reported by finish alone.
+        lease.protected = True
+        if not lease.api_claim:
+            raise JobFailure("Release API requires explicit pipeline opt-in")
     if isinstance(path, dict):
         import native_executor
         try:

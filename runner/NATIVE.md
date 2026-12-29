@@ -147,8 +147,10 @@ private Docker config directory provisioned by the operator.
 Leave `masked_logs` absent for the default behavior. A protected job sends
 no log bytes. On a dedicated, fully trusted Shell profile only, setting
 `"masked_logs": true` together with `--allow-secrets` enables stdout and
-stderr forwarding for protected jobs. The server must support protected
-log chunks with `masked=1`. Every literal secret value is replaced before
+stderr forwarding for protected jobs. Also set `RF_ALLOW_MASKED_LOGS=1`
+in the server environment and restart the service. Without that opt-in
+the server rejects protected log chunks with `masked=1`. Every literal
+secret value is replaced before
 sending, including overlapping values and values split across reads.
 A short tail is held until the stream ends. Cancellation can discard that
 tail. Docker and the isolated adapter always suppress protected output.

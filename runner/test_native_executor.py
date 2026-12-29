@@ -205,6 +205,15 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(native.policy(dict(shell, allow_protected_downloads=True),
                                        secret_job, 7200)[0]["downloads"], [2])
 
+    def test_release_policy_failure_never_attempts_to_post_logs(self):
+        profile = dict(self.config, executor="docker", images=["registry.lan/builder:1"],
+                       refs=["refs/tags/other"], api_scopes=["release"])
+        job = dict(JOB, pipeline=json.dumps(dict(SCRIPT, api_scope="release", tag=True)))
+        client = Client(job)
+        self.assertFalse(runner.once(client, profile, 7200, pipelines=True))
+        self.assertEqual([op for op, _ in client.calls], ["claim", "heartbeat", "finish"])
+        self.assertEqual(client.calls[-1][1]["success"], 0)
+
     def test_docker_release_only_exposes_short_lived_grant(self):
         profile = dict(self.config, executor="docker", images=["registry.lan/builder:1"],
                        refs=["refs/tags/main"], api_scopes=["release"], allow_protected_downloads=True,
