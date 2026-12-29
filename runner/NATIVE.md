@@ -230,7 +230,7 @@ A dedicated, project-scoped Docker worker can accept tag jobs with
 and run with `--pipelines`. Use a trusted, digest-pinned image with a CA
 bundle that trusts the forge. The release container receives only the
 short-lived release grant in `RF_JOB_TOKEN`, plus `RF_API_URL` (ending
-in `/api/v1`), `RF_JOB_ID` and `RF_COMMIT`. Send the token as a Bearer
+in `/api/v1`), `RF_JOB_ID`, `RF_TAG` and `RF_COMMIT`. Send the token as a Bearer
 authorization header. It is bound to the active attempt. The worker does
 not supply its registration, Git, registry or file service credentials
 to the container. Release jobs suppress all build output, use no additional

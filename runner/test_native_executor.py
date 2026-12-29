@@ -252,6 +252,7 @@ class ProfileTests(unittest.TestCase):
         env = launch.args[2]
         self.assertEqual(env["RF_JOB_TOKEN"], api_token)
         self.assertEqual(env["RF_COMMIT"], JOB["oid"])
+        self.assertEqual(env["RF_TAG"], JOB["branch"])
         self.assertEqual(env["RF_API_URL"], BASE["origin"] + "/api/v1")
         self.assertNotIn("RF_VOLUME_CARGO", env)
         self.assertNotIn(TOKEN, str(env))

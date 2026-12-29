@@ -504,7 +504,7 @@ def execute(config, job, lease, timeout):
                 # The runner and read-only download credentials never enter the
                 # container. Request only the live attempt's tagged release grant.
                 inputs.update(RF_JOB_TOKEN=lease.release_token(), RF_API_URL=config["origin"] + "/api/v1",
-                              RF_JOB_ID=str(job["id"]), RF_COMMIT=job["oid"])
+                              RF_JOB_ID=str(job["id"]), RF_COMMIT=job["oid"], RF_TAG=job["branch"])
             name = "rf-" + uuid.uuid4().hex
             command = docker_command(binary, name, spec, work, inputs, volumes)
             try:
