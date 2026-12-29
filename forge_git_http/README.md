@@ -29,7 +29,7 @@ same settings. Changing these limits does not change SSH or browser uploads.
 |---|---:|---|
 | `RF_GIT_MAX_PUSH_BYTES` | 4294967296 | Per receive-pack HTTP body and Git receive.maxInputSize, at most 1 TiB |
 | `RF_GIT_MAX_DOWNLOAD_BYTES` | 4294967296 | Per upload-pack response or ZIP/tar.gz snapshot, at most 1 TiB |
-| `RF_GIT_MAX_ACTIVE` | 2 | Shared by discovery, RPC and archive downloads, 1–3 on a four-worker listener |
+| `RF_GIT_MAX_ACTIVE` | 2 | Shared by discovery, RPC and archive downloads, 1–3 concurrent transfers |
 | `RF_GIT_TIMEOUT_SECONDS` | 1800 | Separate request-body and child deadlines, at most 86400 seconds |
 
 A busy transfer pool returns 503. Each active transfer still uses a synchronous

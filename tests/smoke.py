@@ -674,6 +674,8 @@ def actions(owner, member, root):
                 runner_post(f"finish?id={assignment['id']}&attempt=1&success=1",204,pair["token"])
                 tick(db,root)
                 check("test success" in owner.request(runs),"Pipeline did not complete")
+                from automation_cases import check_automation
+                check_automation(owner, post_runs, db, root, pair["token"])
                 owner.request(post_runs,{"op":"disable"},redirect=runs)
                 tick(db,root)
             finally:

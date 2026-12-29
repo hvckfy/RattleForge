@@ -1,0 +1,250 @@
+//! Repository-scoped automation. The token selects both the project and its
+//! current owner. Never take either ID, a Git path or a privilege from the caller.
+use crate::{State, storage::{bearer, number}, web::{Reply, optional, value}};
+use fang::{App, ApplicationError as Error, JsonArray, JsonError, JsonLimits, JsonWriter, Request, Response, Status};
+use fang_sqlite::{Connection, Value::{Integer as I, Null, Text as T}};
+use forge_actions as jobs;
+use std::{io, sync::Arc};
+
+fn failure(error: jobs::Error) -> Error {
+    match error {
+        jobs::Error::Invalid => Error::UnprocessableContent,
+        jobs::Error::Denied => Error::Forbidden,
+        jobs::Error::Missing => Error::NotFound,
+        jobs::Error::Conflict => Error::Conflict,
+        jobs::Error::Database | jobs::Error::Unavailable => Error::ServiceUnavailable,
+    }
+}
+
+fn database(_: fang_sqlite::Error) -> Error { Error::ServiceUnavailable }
+fn encoding(_: JsonError) -> Error { Error::Internal }
+
+fn run(row: &jobs::Run) -> Result<JsonWriter, JsonError> {
+    JsonWriter::new().integer("id", row.id)?.string("branch", row.branch.as_bytes())?
+        .string("sha", row.oid.as_bytes())?.string("label", row.label.as_bytes())?
+        .string("author", row.author.as_bytes())?.string("status", row.status.as_bytes())?
+        .integer("attempt", row.attempt)?.string("runner", row.runner.as_bytes())
+}
+
+fn runner(row: &jobs::Runner) -> Result<JsonWriter, JsonError> {
+    JsonWriter::new().integer("id", row.id)?.string("name", row.name.as_bytes())?
+        .string("label", row.label.as_bytes())?.integer("slots", row.slots)?
+        .integer("active", row.active)?.boolean("paused", row.paused)?.boolean("pending", row.pending)
+}
+
+fn object(row: JsonWriter) -> Reply {
+    Response::json(Status::Ok, row.finish()).map_err(encoding)
+}
+
+fn pipeline_list(db: &mut Connection, repo: i64) -> Result<JsonArray, Error> {
+    // The full plan, environment and queued request arguments are private.
+    let rows = db.query("SELECT id,event,ref,oid,status FROM rf_ci_pipes
+        WHERE repo=? ORDER BY id DESC LIMIT 100", &[I(repo)]).map_err(database)?;
+    let mut items = JsonArray::with_limits(limits()?);
+    for row in &rows {
+        let [I(id), T(event), T(name), T(sha), T(status)] = row.as_slice() else { return Err(Error::Internal); };
+        let item = JsonWriter::new().integer("id", *id).map_err(encoding)?
+            .string("event", event.as_bytes()).map_err(encoding)?
+            .string("ref", name.as_bytes()).map_err(encoding)?
+            .string("sha", sha.as_bytes()).map_err(encoding)?
+            .string("status", status.as_bytes()).map_err(encoding)?;
+        items = items.object(item).map_err(encoding)?;
+    }
+    Ok(items)
+}
+
+fn pipeline_jobs(db: &mut Connection, repo: i64, id: i64) -> Reply {
+    let rows = db.query("SELECT j.name,j.run,coalesce(r.status,j.status) FROM rf_ci_jobs j
+        JOIN rf_ci_pipes p ON p.id=j.pipe LEFT JOIN rf_run_state r ON r.id=j.run AND r.repo_id=p.repo
+        WHERE p.repo=? AND p.id=? ORDER BY j.name", &[I(repo), I(id)]).map_err(database)?;
+    if rows.is_empty() { return Err(Error::NotFound); }
+    let mut jobs = JsonArray::with_limits(limits()?);
+    for row in &rows {
+        let [T(name), run_id, T(status)] = row.as_slice() else { return Err(Error::Internal); };
+        let item = JsonWriter::new().string("name", name.as_bytes()).map_err(encoding)?
+            .string("status", status.as_bytes()).map_err(encoding)?;
+        let item = match run_id {
+            I(id) => item.integer("run", *id),
+            Null => item.null("run"),
+            _ => return Err(Error::Internal),
+        }.map_err(encoding)?;
+        jobs = jobs.object(item).map_err(encoding)?;
+    }
+    Response::json_with_limits(Status::Ok, jobs.finish(), limits()?).map_err(encoding)
+}
+
+// Branch names may be up to 1024 bytes each. Preserve the existing Git listing
+// limits without silently dropping records above the default JSON ceiling.
+fn limits() -> Result<JsonLimits, Error> {
+    JsonLimits::new(4 * 1024 * 1024).ok_or(Error::Internal)
+}
+
+fn read(s: &State, repo: i64, owner: i64, route: &str, req: &Request) -> Reply {
+    let api = &s.actions;
+    let mut list = JsonArray::with_limits(limits()?);
+    match route {
+        "/api/v1/repository" => {
+            let rows = Connection::file(&s.db, 1500).map_err(database)?.query(
+                "SELECT owner,name,private FROM rf_visible WHERE viewer_id=? AND id=?",
+                &[I(owner), I(repo)]).map_err(database)?;
+            let Some([T(user), T(name), I(private)]) = rows.first().map(|r| r.as_slice())
+                else { return Err(Error::NotFound); };
+            let path = forge_git::repo_path(&s.root, repo).map_err(|_| Error::Internal)?;
+            let head = forge_git::default_branch(&path).map_err(|_| Error::ServiceUnavailable)?;
+            return object(JsonWriter::new().integer("id", repo).map_err(encoding)?
+                .string("owner", user.as_bytes()).map_err(encoding)?
+                .string("name", name.as_bytes()).map_err(encoding)?
+                .boolean("private", *private == 1).map_err(encoding)?
+                .string("default_branch", head.as_bytes()).map_err(encoding)?);
+        }
+        "/api/v1/branches" | "/api/v1/tags" => {
+            let path = forge_git::repo_path(&s.root, repo).map_err(|_| Error::Internal)?;
+            let refs = if route == "/api/v1/tags" { forge_git::tags(&path) } else { forge_git::branches(&path) }
+                .map_err(|_| Error::ServiceUnavailable)?;
+            for item in refs {
+                let row = JsonWriter::new().string("name", item.name.as_bytes()).map_err(encoding)?
+                    .string("sha", item.oid.as_bytes()).map_err(encoding)?;
+                list = list.object(row).map_err(encoding)?;
+            }
+        }
+        "/api/v1/runs" => {
+            if req.query_u64(b"id").map_err(|_| Error::BadRequest)?.is_some() {
+                let row = api.get(owner, repo, number(req, b"id")?).map_err(failure)?;
+                return object(run(&row).map_err(encoding)?);
+            }
+            for row in api.runs(owner, repo).map_err(failure)? {
+                list = list.object(run(&row).map_err(encoding)?).map_err(encoding)?;
+            }
+        }
+        "/api/v1/runs/log" => {
+            let offset = req.query_u64(b"offset").map_err(|_| Error::BadRequest)?.unwrap_or(0);
+            if offset > i64::MAX as u64 { return Err(Error::BadRequest); }
+            let page = api.log_page(owner, repo, number(req, b"id")?, number(req, b"attempt")?,
+                offset as i64).map_err(failure)?;
+            let next = offset + page.len() as u64;
+            let mut out = Response::binary(Status::Ok, b"text/plain; charset=utf-8", page.into_bytes())?;
+            out.add_header(b"X-Next-Offset", next.to_string().as_bytes()).map_err(|_| Error::Internal)?;
+            return Ok(out);
+        }
+        "/api/v1/pipelines" => {
+            let mut db = Connection::file(&s.db, 1500).map_err(database)?;
+            if req.query_u64(b"id").map_err(|_| Error::BadRequest)?.is_some() {
+                return pipeline_jobs(&mut db, repo, number(req, b"id")?);
+            }
+            list = pipeline_list(&mut db, repo)?;
+        }
+        "/api/v1/variables" => {
+            for input in api.inputs(owner, repo).map_err(failure)? {
+                let Some(plain) = input.value else { continue; };
+                let row = JsonWriter::new().integer("id", input.id).map_err(encoding)?
+                    .string("name", input.name.as_bytes()).map_err(encoding)?
+                    .string("value", plain.as_bytes()).map_err(encoding)?;
+                list = list.object(row).map_err(encoding)?;
+            }
+        }
+        "/api/v1/runners" => {
+            for row in api.runners(owner, repo).map_err(failure)? {
+                list = list.object(runner(&row).map_err(encoding)?).map_err(encoding)?;
+            }
+        }
+        _ => return Err(Error::NotFound),
+    }
+    Response::json_with_limits(Status::Ok, list.finish(), limits()?).map_err(encoding)
+}
+
+fn queue(s: &State, repo: i64, owner: i64, route: &str, req: &Request) -> Reply {
+    let (op, arg) = if route == "/api/v1/pipelines" {
+        let form = req.form_values().map_err(|_| Error::BadRequest)?;
+        let branch = value(&form, "ref")?;
+        let sha = optional(&form, "sha")?;
+        if !forge_git::valid_branch(&branch) || (!sha.is_empty() && !forge_git::valid_oid(&sha)) {
+            return Err(Error::UnprocessableContent);
+        }
+        let doc = JsonWriter::new().string("ref", branch.as_bytes()).map_err(encoding)?
+            .string("sha", sha.as_bytes()).map_err(encoding)?
+            .string("inputs", optional(&form, "inputs")?.as_bytes()).map_err(|_| Error::BadRequest)?;
+        ("manual", String::from_utf8(doc.finish()).map_err(|_| Error::BadRequest)?)
+    } else {
+        let op = if route == "/api/v1/pipelines/cancel" { "cancel" } else { "retry" };
+        (op, number(req, b"id")?.to_string())
+    };
+    if arg.len() > 16384 { return Err(Error::UnprocessableContent); }
+    // Same durable queue and scheduler checks as the browser. Restrict pending
+    // requests per project and reject an out-of-scope pipeline before enqueue.
+    let mut db = Connection::file(&s.db, 1500).map_err(database)?;
+    let mut tx = db.transaction().map_err(database)?;
+    tx.execute("INSERT INTO rf_ci_requests(repo,owner,op,arg)
+        SELECT c.repo,c.owner,?,? FROM rf_ci c WHERE c.repo=? AND c.owner=? AND c.config<>''
+        AND (SELECT count(*) FROM rf_ci_requests WHERE repo=c.repo)<32
+        AND (?='manual' OR EXISTS(SELECT 1 FROM rf_ci_pipes p
+            WHERE p.id=? AND p.repo=c.repo AND p.revision=c.revision
+            AND ((?='retry' AND p.status='failed') OR (?='cancel' AND p.status IN ('active','approval')))))",
+        &[T(op.to_string()), T(arg.clone()), I(repo), I(owner), T(op.to_string()),
+          T(arg), T(op.to_string()), T(op.to_string())]).map_err(database)?;
+    let rows = tx.query("SELECT changes()", &[]).map_err(database)?;
+    if !matches!(rows[0].as_slice(), [I(1)]) { return Err(Error::Conflict); }
+    tx.commit().map_err(database)?;
+    Response::json(Status::Accepted, b"{\"queued\":true}".to_vec()).map_err(encoding)
+}
+
+fn write(s: &State, repo: i64, owner: i64, route: &str, req: &Request) -> Reply {
+    let api = &s.actions;
+    match route {
+        "/api/v1/runs" => {
+            let form = req.form_values().map_err(|_| Error::BadRequest)?;
+            let branch = value(&form, "branch")?;
+            let label = value(&form, "label")?;
+            let path = forge_git::repo_path(&s.root, repo).map_err(|_| Error::Internal)?;
+            let sha = forge_git::resolve(&path, &branch).map_err(|_| Error::UnprocessableContent)?;
+            let expected = optional(&form, "sha")?;
+            if !expected.is_empty() && expected != sha { return Err(Error::Conflict); }
+            let id = api.enqueue(owner, repo, &branch, &sha, &label).map_err(failure)?;
+            let doc = JsonWriter::new().integer("id", id).map_err(encoding)?
+                .string("sha", sha.as_bytes()).map_err(encoding)?;
+            return Response::json(Status::Created, doc.finish()).map_err(encoding);
+        }
+        "/api/v1/runs/cancel" => api.cancel(owner, repo, number(req, b"id")?).map_err(failure)?,
+        "/api/v1/pipelines" | "/api/v1/pipelines/cancel" | "/api/v1/pipelines/retry" =>
+            return queue(s, repo, owner, route, req),
+        "/api/v1/variables" => {
+            let form = req.form_values().map_err(|_| Error::BadRequest)?;
+            api.set_input(owner, repo, &value(&form, "name")?, &value(&form, "value")?, false).map_err(failure)?;
+        }
+        "/api/v1/variables/delete" => {
+            let mut db = Connection::file(&s.db, 1500).map_err(database)?;
+            let mut tx = db.transaction().map_err(database)?;
+            tx.execute("DELETE FROM rf_action_inputs WHERE repo_id=? AND id=? AND plain IS NOT NULL
+                AND EXISTS(SELECT 1 FROM rf_repos WHERE id=? AND owner_id=? AND ready=1)",
+                &[I(repo), I(number(req,b"id")?), I(repo), I(owner)]).map_err(database)?;
+            let rows = tx.query("SELECT changes()", &[]).map_err(database)?;
+            if !matches!(rows[0].as_slice(), [I(1)]) { return Err(Error::NotFound); }
+            tx.commit().map_err(database)?;
+        }
+        "/api/v1/runners/pause" | "/api/v1/runners/resume" =>
+            api.pause(owner, repo, number(req,b"id")?, route.ends_with("/pause")).map_err(failure)?,
+        _ => return Err(Error::NotFound),
+    }
+    Ok(Response::no_content())
+}
+
+pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
+    let get = ["/api/v1/repository", "/api/v1/branches", "/api/v1/tags", "/api/v1/runs",
+        "/api/v1/runs/log", "/api/v1/pipelines", "/api/v1/runners", "/api/v1/variables"];
+    let post = ["/api/v1/runs", "/api/v1/runs/cancel", "/api/v1/pipelines", "/api/v1/pipelines/retry",
+        "/api/v1/pipelines/cancel", "/api/v1/runners/pause", "/api/v1/runners/resume",
+        "/api/v1/variables", "/api/v1/variables/delete"];
+    for (method, routes) in [("GET", &get[..]), ("POST", &post[..])] {
+        for &route in routes {
+            let s = state.clone();
+            app.route(method.as_bytes(), route.as_bytes(), move |req, _| {
+                let token = bearer(req).map_err(|_| Error::Forbidden)?;
+                let (repo, owner) = s.actions.api_grant(token, "automation").map_err(failure)?;
+                let mut response = if method == "GET" { read(&s, repo, owner, route, req) }
+                    else { write(&s, repo, owner, route, req) }?;
+                response.add_header(b"Cache-Control", b"no-store").map_err(|_| Error::Internal)?;
+                Ok(response)
+            })?;
+        }
+    }
+    Ok(())
+}

@@ -42,7 +42,7 @@ impl Transfers {
     pub fn from_env() -> io::Result<Self> {
         Ok(Self {
             active: Arc::new(AtomicUsize::new(0)),
-            // Leave capacity for UI and runner heartbeats on the four-worker listener.
+            // Leave capacity for UI and runner heartbeats alongside concurrent artifact transfers.
             max_active: setting("RF_GIT_MAX_ACTIVE", 2, 3)?,
             max_push: setting("RF_GIT_MAX_PUSH_BYTES", DEFAULT_BYTES, MAX_BYTES)?,
             max_download: setting("RF_GIT_MAX_DOWNLOAD_BYTES", DEFAULT_BYTES, MAX_BYTES)?,
