@@ -1,0 +1,121 @@
+//! A single producer owns the Git process, its stdout and a transfer permit.
+//! Neither a cancelled draft nor a client that disappears mid-pack can detach
+//! Git. A failed transfer must never publish the terminal HTTP chunk.
+use crate::{cgi, limits::Slot};
+use fang::{Request, RequestError, Response, Status, StreamWriter};
+use rattle_process::{Child, Command, Fd, Progress, child, status};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const FAILED: RequestError = "Git transfer interrupted";
+
+struct Download {
+    git: Child,
+    out: Fd,
+    end: Instant,
+    remaining: usize,
+    declared: bool,
+    _slot: Slot,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        if self.git.status().is_none() {
+            crate::backend::cancel(&mut self.git);
+        }
+    }
+}
+
+impl Download {
+    fn read(&self, bytes: &mut [u8], req: Option<&Request>) -> Result<usize, Status> {
+        loop {
+            if let Some(request) = req {
+                if request.interruption().is_some() { return Err(Status::ServiceUnavailable); }
+            }
+            let ms = child::poll_timeout(Some(self.end)).map_err(|_| Status::BadGateway)?
+                .ok_or(Status::ServiceUnavailable)?;
+            let ready = child::wait_readable(&[self.out.number()], ms.min(250))
+                .map_err(|_| Status::BadGateway)?;
+            if ready.first() == Some(&true) {
+                // We are the only reader. A short read (including EOF) is final
+                // for this iteration. Never wait for a whole pack segment.
+                let n = self.out.read(bytes).map_err(|_| Status::BadGateway)?;
+                if n > bytes.len() { return Err(Status::BadGateway); }
+                return Ok(n);
+            }
+        }
+    }
+
+    fn header(&mut self, req: &Request, expected: &[u8]) -> Result<Vec<u8>, Status> {
+        let mut bytes = vec![0u8; cgi::MAX_HEADERS];
+        let mut used = 0usize;
+        while used < bytes.len() {
+            let n = self.read(&mut bytes[used..], Some(req))?;
+            if n == 0 { return Err(Status::BadGateway); }
+            let start = used.saturating_sub(3);
+            used += n;
+            for i in start..used {
+                if bytes[i..used].starts_with(b"\r\n\r\n") {
+                    let (at, length) = cgi::headers(&bytes[..used], expected)?;
+                    if let Some(size) = length {
+                        if size > self.remaining || used - at > size { return Err(Status::BadGateway); }
+                        self.remaining = size;
+                        self.declared = true;
+                    }
+                    return Ok(bytes[at..used].to_vec());
+                }
+            }
+        }
+        Err(Status::BadGateway)
+    }
+
+    fn send(&mut self, writer: &mut StreamWriter, data: &[u8]) -> Result<(), RequestError> {
+        if data.len() > self.remaining { return Err(FAILED); }
+        self.remaining -= data.len();
+        writer.write(data)
+    }
+
+    fn run(&mut self, writer: &mut StreamWriter, initial: &[u8]) -> Result<(), RequestError> {
+        self.send(writer, initial)?;
+        let mut bytes = vec![0u8; 65536];
+        loop {
+            let n = self.read(&mut bytes, None).map_err(|_| FAILED)?;
+            if n == 0 { break; }
+            self.send(writer, &bytes[..n])?;
+        }
+        if self.declared && self.remaining != 0 { return Err(FAILED); }
+        match self.git.wait_until(Some(self.end)) {
+            Ok(Progress::Exited(code)) if status::success(code) => Ok(()),
+            _ => Err(FAILED),
+        }
+    }
+}
+
+pub(crate) fn start(req: &Request, cmd: &Command, slot: Slot, limit: usize, timeout: Duration,
+    media_type: &[u8], cgi: bool) -> Result<Response, Status> {
+    if req.interruption().is_some() { return Err(Status::ServiceUnavailable); }
+    let end = Instant::try_now().map_err(|_| Status::ServiceUnavailable)?
+        .checked_add(timeout).ok_or(Status::ServiceUnavailable)?;
+    let mut git = cmd.spawn().map_err(|_| Status::ServiceUnavailable)?;
+    let out = match git.take_stdout() {
+        Some(fd) => fd,
+        None => {
+            crate::backend::cancel(&mut git);
+            return Err(Status::BadGateway);
+        }
+    };
+    let mut download = Download { git, out, end, remaining: limit, declared: false, _slot: slot };
+    // CGI may deny an otherwise authorized request due to Git's local config.
+    // Parse the bounded header before committing an HTTP success response.
+    let prefix = if cgi { download.header(req, media_type)? } else { Vec::new() };
+    if prefix.len() > download.remaining { return Err(Status::BadGateway); }
+    // Fang calls an Fn once, except for a discarded draft or HEAD. The permit
+    // and process are released on every path, even if the producer never runs.
+    let pending = Mutex::new(Some(download));
+    let mut response = Response::stream(move |writer: &mut StreamWriter| {
+        let mut task = pending.lock().map_err(|_| FAILED)?.take().ok_or(FAILED)?;
+        task.run(writer, &prefix)
+    });
+    response.content_type(media_type).map_err(|_| Status::BadGateway)?;
+    Ok(response)
+}

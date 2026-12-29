@@ -25,7 +25,7 @@ fn listen(config: ServerConfig) -> io::Result<HttpsServer> {
     File::open(setting("RF_TLS_KEY")?.as_str())?.take((MAX_KEY_BYTES + 1) as u64)
         .read_to_end(&mut key.0)?;
     if key.0.len() > MAX_KEY_BYTES { return Err(invalid("RF_TLS_KEY")); }
-    HttpsServer::bind_with_keep_alive(address, config, 4, Duration::from_secs(5), 16, &chain, &key.0)
+    HttpsServer::bind_with_keep_alive(address, config, 6, Duration::from_secs(5), 16, &chain, &key.0)
 }
 
 fn worker(server: &HttpsServer, router: &Router, stop: &Shutdown) -> io::Result<()> {
@@ -50,9 +50,13 @@ pub fn serve(config: ServerConfig, router: Router) -> io::Result<()> {
         let b = scope.spawn(|| worker(&server, &router, &stop));
         let c = scope.spawn(|| worker(&server, &router, &stop));
         let d = scope.spawn(|| worker(&server, &router, &stop));
+        let e = scope.spawn(|| worker(&server, &router, &stop));
+        let f = scope.spawn(|| worker(&server, &router, &stop));
         a.join().unwrap()?;
         b.join().unwrap()?;
         c.join().unwrap()?;
-        d.join().unwrap()
+        d.join().unwrap()?;
+        e.join().unwrap()?;
+        f.join().unwrap()
     })
 }

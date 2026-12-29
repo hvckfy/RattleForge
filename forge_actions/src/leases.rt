@@ -28,6 +28,14 @@ impl Actions {
     }
 
     pub fn claim_pipeline(&self,token:&str,allow:bool,plans:bool)->Result<Option<Job>,Error>{
+        self.claim_features(token,allow,plans,false)
+    }
+
+    pub fn claim_features(&self,token:&str,allow:bool,plans:bool,multi:bool)->Result<Option<Job>,Error>{
+        self.claim_capabilities(token,allow,plans,multi,false)
+    }
+
+    pub fn claim_capabilities(&self,token:&str,allow:bool,plans:bool,multi:bool,api:bool)->Result<Option<Job>,Error>{
         let tag = self.digest(token)?;
         self.transaction(|tx| {
             let rows = tx.query("SELECT r.id,r.paused,r.slots,
@@ -47,7 +55,11 @@ impl Actions {
                 WHERE r.id=? AND q.state IN ('queued','running') AND q.status='queued'
                 AND (q.target IS NULL OR (q.target=r.id AND ?=1 AND q.author_id=p.owner_id))
                 AND (?=1 OR NOT EXISTS(SELECT 1 FROM rf_ci_jobs j WHERE j.run=q.id))
-                ORDER BY q.id LIMIT 1", &[Value::Integer(runner),Value::Integer(if allow { 1 } else { 0 }),Value::Integer(if plans {1}else{0})])?;
+                AND (?=1 OR NOT EXISTS(SELECT 1 FROM rf_extra_secrets x WHERE x.run=q.id))
+                AND NOT EXISTS(SELECT 1 FROM rf_deploy_guard g WHERE g.run=q.id AND g.until_epoch<=unixepoch())
+                AND NOT EXISTS(SELECT 1 FROM rf_release_jobs a WHERE a.run=q.id
+                    AND (?=0 OR a.target!=r.id OR r.scope!=p.id OR p.owner_id!=q.author_id))
+                ORDER BY q.id LIMIT 1", &[Value::Integer(runner),Value::Integer(if allow { 1 } else { 0 }),Value::Integer(if plans {1}else{0}),Value::Integer(if multi {1}else{0}),Value::Integer(if api && plans {1}else{0})])?;
             if candidates.is_empty() { return Ok(None); }
             let (mut job, repo, protected) = match first(&candidates, Error::Database)? {
                 [Value::Integer(id), Value::Integer(old), Value::Text(branch), Value::Text(oid),
@@ -55,7 +67,7 @@ impl Actions {
                  Value::Integer(secret)] => (Job {
                     id: *id, attempt: old.checked_add(1).ok_or(Error::Conflict)?,
                     owner: owner.clone(), name: project.clone(), label: label.clone(),
-                    branch: branch.clone(), oid: oid.clone(), spec:String::new(), env: Vec::new(), secret: None,
+                    branch: branch.clone(), oid: oid.clone(), spec:String::new(), env: Vec::new(), secret: None, additional_secrets: Vec::new(),
                 }, *repo, *secret != 0),
                 _ => return Err(Error::Database),
             };
@@ -88,6 +100,10 @@ impl Actions {
     /// Offsets and caps count UTF-8 bytes within the specified attempt.
     /// A duplicate or out-of-order append cannot overwrite existing content.
     pub fn append_log(&self, token: &str, id: i64, attempt: i64, offset: i64, chunk: &str) -> Result<(), Error> {
+        self.append_output(token,id,attempt,offset,chunk,false)
+    }
+
+    pub fn append_output(&self,token:&str,id:i64,attempt:i64,offset:i64,chunk:&str,masked:bool)->Result<(),Error>{
         if !valid_attempt(id, attempt) || offset < 0 || chunk.is_empty() || chunk.len() > CHUNK_BYTES ||
             offset > LOG_BYTES - chunk.len() as i64 || chunk.as_bytes().contains(&0) {
             return Err(Error::Invalid);
@@ -95,14 +111,111 @@ impl Actions {
         let tag = self.digest(token)?;
         self.transaction(|tx| {
             let runner = runner_id(tx, tag)?;
-            tx.execute("UPDATE rf_run_attempts SET log=log||?
-                WHERE run_id=? AND attempt=? AND runner_id=? AND length(CAST(log AS BLOB))=?
-                AND EXISTS (SELECT 1 FROM rf_runs q WHERE q.id=rf_run_attempts.run_id AND q.secret_id IS NULL)
-                AND EXISTS (SELECT 1 FROM rf_live_leases l WHERE l.id=rf_run_attempts.run_id
-                    AND l.attempt=rf_run_attempts.attempt AND l.runner_id=rf_run_attempts.runner_id)",
-                &[text(chunk), Value::Integer(id), Value::Integer(attempt), Value::Integer(runner),
-                  Value::Integer(offset)])?;
-            changed(tx, Error::Conflict)
+            // On upgrade a live attempt may already have a legacy prefix. Adopt it once.
+            tx.execute("INSERT OR IGNORE INTO rf_log_chunks(run_id,attempt,offset,data)
+                SELECT run_id,attempt,0,log FROM rf_run_attempts
+                WHERE run_id=? AND attempt=? AND runner_id=? AND log<>'' AND NOT EXISTS
+                (SELECT 1 FROM rf_log_chunks c WHERE c.run_id=? AND c.attempt=?)",
+                &[Value::Integer(id),Value::Integer(attempt),Value::Integer(runner),Value::Integer(id),Value::Integer(attempt)])?;
+            tx.execute("INSERT INTO rf_log_chunks(run_id,attempt,offset,data)
+                SELECT l.id,l.attempt,?,? FROM rf_live_leases l JOIN rf_runs q ON l.id=q.id
+                WHERE l.id=? AND l.attempt=? AND l.runner_id=?
+                AND NOT EXISTS(SELECT 1 FROM rf_release_jobs a WHERE a.run=l.id)
+                AND (q.secret_id IS NULL OR
+                    (?=1 AND q.target=l.runner_id AND q.author_id=(SELECT owner_id FROM rf_repos WHERE id=q.repo_id)))
+                AND ?=coalesce((SELECT c.offset+length(CAST(c.data AS BLOB)) FROM rf_log_chunks c
+                  WHERE c.run_id=l.id AND c.attempt=l.attempt ORDER BY c.offset DESC LIMIT 1),0)",
+                &[Value::Integer(offset),text(chunk),Value::Integer(id),Value::Integer(attempt),
+                  Value::Integer(runner),Value::Integer(if masked {1}else{0}),Value::Integer(offset)])?;
+            changed(tx, Error::Conflict)?;
+            // Keep a small, valid UTF-8 preview for legacy consumers. Never concatenate the full log.
+            if offset + chunk.len() as i64 <= 65536 {
+                tx.execute("UPDATE rf_run_attempts SET log=log||? WHERE run_id=? AND attempt=?",
+                    &[text(chunk),Value::Integer(id),Value::Integer(attempt)])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// One revocable file capability per live attempt. Protected jobs only
+    /// receive an explicit dependency reader. Never upgrade a read-only
+    /// request to a normal writer, even on a job eligible for writes.
+    /// The runner credential never goes to the blob service or build script.
+    pub fn file_token(&self,token:&str,id:i64,attempt:i64,read_only:bool)->Result<String,Error>{
+        let tag=self.digest(token)?;
+        self.transaction(|tx|{
+            let runner=runner_id(tx,tag)?;
+            let (wire,digest)=self.issue()?;
+            tx.execute("INSERT INTO rf_job_tokens(run,attempt,runner,digest)
+                SELECT l.id,l.attempt,l.runner_id,? FROM rf_live_leases l
+                JOIN rf_runs q ON l.id=q.id JOIN rf_ci_jobs j ON j.run=l.id
+                WHERE l.id=? AND l.attempt=? AND l.runner_id=? AND
+                  CASE WHEN ?=1 THEN
+                    (q.secret_id IS NOT NULL OR EXISTS(SELECT 1 FROM rf_release_jobs a WHERE a.run=q.id))
+                    AND EXISTS(SELECT 1 FROM rf_ci_downloads d WHERE d.run=q.id)
+                  ELSE q.secret_id IS NULL AND NOT EXISTS(SELECT 1 FROM rf_release_jobs a WHERE a.run=q.id) END
+                ON CONFLICT(run) DO UPDATE SET digest=excluded.digest,attempt=excluded.attempt,runner=excluded.runner",
+                &[digest,Value::Integer(id),Value::Integer(attempt),Value::Integer(runner),Value::Integer(read_only as i64)])?;
+            changed(tx,Error::Denied)?;
+            Ok(wire)
+        })
+    }
+
+    /// Recheck live authority on every file request, never just at claim time.
+    pub fn transfer_grant(&self,token:&str,id:i64,attempt:i64,dependency:bool)->Result<(i64,i64),Error>{
+        let tag=self.digest(token)?;
+        self.transaction(|tx|{
+            let rows=tx.query("SELECT q.repo_id,p.owner_id FROM rf_live_leases l
+                JOIN rf_runs q ON q.id=l.id JOIN rf_repos p ON p.id=q.repo_id
+                JOIN rf_ci_jobs j ON j.run=q.id
+                JOIN rf_job_tokens t ON t.run=l.id AND t.attempt=l.attempt AND t.runner=l.runner_id
+                JOIN rf_authorized_runners r ON r.id=l.runner_id
+                WHERE l.id=? AND l.attempt=? AND t.digest=? AND
+                  (?=1 OR (q.secret_id IS NULL AND NOT EXISTS(SELECT 1 FROM rf_release_jobs a WHERE a.run=q.id)))",
+                &[Value::Integer(id),Value::Integer(attempt),tag,Value::Integer(dependency as i64)])?;
+            match first(&rows,Error::Denied)? {
+                [Value::Integer(repo),Value::Integer(owner)]=>Ok((*repo,*owner)),
+                _=>Err(Error::Database)
+            }
+        })
+    }
+
+    /// Mint a separate, revocable token for an explicitly approved publisher.
+    pub fn release_token(&self,token:&str,id:i64,attempt:i64)->Result<String,Error>{
+        let tag=self.digest(token)?;
+        self.transaction(|tx|{
+            let runner=runner_id(tx,tag)?;
+            let (wire,digest)=self.issue()?;
+            tx.execute("INSERT INTO rf_release_tokens(run,attempt,runner,digest)
+                SELECT l.id,l.attempt,l.runner_id,? FROM rf_live_leases l
+                JOIN rf_release_jobs a ON a.run=l.id AND a.target=l.runner_id
+                JOIN rf_runs q ON l.id=q.id JOIN rf_ci_jobs j ON j.run=l.id
+                JOIN rf_ci_pipes b ON b.id=j.pipe AND b.repo=q.repo_id AND b.oid=q.oid AND b.ref=q.branch
+                JOIN rf_ci c ON c.repo=b.repo AND b.revision=c.revision AND c.owner=q.author_id
+                JOIN rf_targets t ON t.id=a.target AND t.scope=q.repo_id AND t.project=t.scope
+                WHERE l.id=? AND l.attempt=? AND l.runner_id=? AND q.secret_id IS NULL AND b.event='tag'
+                ON CONFLICT(run) DO UPDATE SET digest=excluded.digest,attempt=excluded.attempt,runner=excluded.runner",
+                &[digest,Value::Integer(id),Value::Integer(attempt),Value::Integer(runner)])?;
+            changed(tx,Error::Denied)?;
+            Ok(wire)
+        })
+    }
+
+    pub fn release_job(&self,token:&str)->Result<(i64,i64,i64,String,String),Error>{
+        use fang_sqlite::Value::{Integer as I,Text as T};
+        let digest=self.digest(token)?;
+        self.transaction(|tx|{
+            let rows=tx.query("SELECT q.repo_id,p.owner_id,q.id,b.ref,b.oid FROM rf_release_tokens k
+                JOIN rf_live_leases l ON l.id=k.run AND l.runner_id=k.runner AND l.attempt=k.attempt
+                JOIN rf_release_jobs a ON a.run=k.run AND a.target=k.runner
+                JOIN rf_runs q ON q.id=k.run JOIN rf_ci_jobs j ON j.run=q.id
+                JOIN rf_ci_pipes b ON b.id=j.pipe AND b.repo=q.repo_id AND b.oid=q.oid AND b.ref=q.branch
+                JOIN rf_repos p ON p.id=q.repo_id AND p.owner_id=q.author_id AND p.ready=1
+                JOIN rf_ci c ON c.repo=b.repo AND b.revision=c.revision AND c.owner=q.author_id
+                JOIN rf_targets t ON t.id=k.runner AND t.scope=p.id AND t.project=p.id
+                WHERE k.digest=? AND b.event='tag' AND q.secret_id IS NULL",&[digest])?;
+            let [I(repo),I(uid),I(id),T(tag),T(oid)]=first(&rows,Error::Denied)? else{return Err(Error::Denied);};
+            Ok((*repo,*uid,*id,tag.clone(),oid.clone()))
         })
     }
 

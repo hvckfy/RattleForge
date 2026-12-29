@@ -125,7 +125,7 @@ pub fn related(v:&Viewer,r:&Repo,oid:&str,pr:i64)->String{
           AND l.linked=1 AND (l.oid=a.revision OR (a.proposal>0 AND l.pr=a.proposal))
         UNION ALL SELECT 'pulls',p.number,p.title FROM rf_pulls p JOIN allowed a
           ON p.repo_id=a.id AND p.head_oid=a.revision AND p.number<>a.proposal
-        UNION ALL SELECT 'releases',t.id,t.tag FROM rf_releases t JOIN allowed a ON t.repo_id=a.id AND t.oid=a.revision
+        UNION ALL SELECT 'releases',t.id,t.tag FROM rf_public_releases t JOIN allowed a ON t.repo_id=a.id AND t.oid=a.revision
         ORDER BY 2 DESC LIMIT 16",&params);
     if let Ok(rows)=rows{
         for row in rows{

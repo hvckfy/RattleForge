@@ -1,0 +1,87 @@
+//! Complete the upload and reauthorize the account before Git can update refs.
+//! The child reads either a prefilled pipe (common negotiation) or an unlinked
+//! private file. No worker thread is needed to shuttle stdin while draining Git.
+use fang::{BodyReader, Request, Status};
+use forge_access::Access;
+use rattle_process::{Fd, Stdio, fd};
+use std::fs::{File, OpenOptions, remove_file};
+use std::io::{self, Seek, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+
+// One atomic PIPE_BUF write into a fresh Linux pipe cannot wait for Git.
+const SMALL: usize = 4096;
+
+pub(crate) struct Input {
+    pub(crate) len: usize,
+    pub(crate) probe: bool,
+    source: Source,
+}
+
+enum Source { Empty, Small(Fd), Staged(File) }
+
+impl Input {
+    pub(crate) fn empty() -> Self {
+        Self { len: 0, probe: true, source: Source::Empty }
+    }
+
+    pub(crate) fn stdin(&self) -> Stdio {
+        match &self.source {
+            Source::Empty => Stdio::Null,
+            Source::Small(pipe) => Stdio::Fd(pipe.raw()),
+            Source::Staged(file) => Stdio::Fd(file.as_raw_fd()),
+        }
+    }
+}
+
+fn temporary(root: &str, access: &Access) -> Result<File, Status> {
+    // Only the configured, private repository root and fresh server randomness
+    // are used here. No user/project name or request bytes enter the path.
+    let id = access.https_push_marker().map_err(|_| Status::ServiceUnavailable)?;
+    let path = format!("{}/.rf-git-{}", root, id);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true).mode(0o600);
+    let file = options.open(path.as_str()).map_err(|_| Status::ServiceUnavailable)?;
+    // Remove before writing any data. Closing the last fd releases disk space
+    // on all exits, including process death and client disconnect.
+    remove_file(path.as_str()).map_err(|_| Status::ServiceUnavailable)?;
+    Ok(file)
+}
+
+fn storage_error(_: io::Error) -> Status {
+    Status::from_code(507).unwrap_or(Status::ServiceUnavailable)
+}
+
+pub(crate) fn read(req: &Request, reader: &mut BodyReader, root: &str, access: &Access, max: usize)
+    -> Result<Input, Status> {
+    let mut prefix = Vec::new();
+    let mut file: Option<File> = None;
+    let mut buffer = vec![0u8; 65536];
+    let mut len = 0usize;
+    loop {
+        if req.interruption().is_some() { return Err(Status::ServiceUnavailable); }
+        let n = reader.read(&mut buffer).map_err(|_| Status::BadRequest)?;
+        if n == 0 { break; }
+        if n > buffer.len() || n > max - len { return Err(Status::BadRequest); }
+        len += n;
+        if len <= SMALL {
+            prefix.extend_from_slice(&buffer[..n]);
+            continue;
+        }
+        if file.is_none() {
+            let mut dest = temporary(root, access)?;
+            dest.write_all(&prefix).map_err(storage_error)?;
+            file = Some(dest);
+        }
+        file.as_mut().ok_or(Status::ServiceUnavailable)?.write_all(&buffer[..n]).map_err(storage_error)?;
+    }
+    if let Some(mut f) = file {
+        f.rewind().map_err(storage_error)?;
+        return Ok(Input { len, probe: false, source: Source::Staged(f) });
+    }
+    if len == 0 { return Ok(Input::empty()); }
+    let (read, write) = fd::pipe().map_err(|_| Status::ServiceUnavailable)?;
+    write.write_all(&prefix).map_err(|_| Status::ServiceUnavailable)?;
+    drop(write);
+    Ok(Input { len, probe: prefix.as_slice() == b"0000", source: Source::Small(read) })
+}

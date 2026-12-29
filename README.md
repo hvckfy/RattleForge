@@ -10,8 +10,8 @@ Use a disposable data directory for the first Linux validation. Do not
 point it at existing Forgejo storage.
 
 Both server modes use Fang's wakeable shutdown on Linux. The reverse-proxy
-listener keeps four fixed workers and 32 queue slots. Direct HTTPS shares
-one shutdown signal among four workers. After a short period of inactivity,
+listener keeps six fixed workers and 32 queue slots. Direct HTTPS shares
+one shutdown signal among six workers. After a short period of inactivity,
 idle listeners wait for connections or a signal. Active TLS sessions still
 occupy their worker until completion or timeout. All Fang modules use the
 same revision pinned in [MODULE.bazel](MODULE.bazel).
@@ -68,7 +68,8 @@ throughput, CPU, tail latency, memory, Git transfers and the test conditions.
 - **Commits** opens a patch, branch comparison or immutable snapshot. The file viewer
   links to line history and blame. [Pull requests](docs/history.md) follow both branches
   and preserve the SHA pair reviewed in earlier comments. Merges check both tips.
-- **Releases** separates release notes and tags. Use **+** beside the title to publish.
+- **Releases** separates release notes and tags. Use **+** to start a draft.
+  [Publish existing tags and CI artifacts](docs/ci-files.md) or upload multiple files.
 - **Actions** queues a branch tip for a matching external runner. Select
   a branch and label, then open a run to see its attempt, status and log.
   Owners register project runners under **Settings → Runners** and personal runners
@@ -76,15 +77,23 @@ throughput, CPU, tail latency, memory, Git transfers and the test conditions.
   projects share this last pool. Private projects require explicit opt-in.
   Each runner has one slot limit across all of its projects. Confirm the
   second one-use code on the intended machine within ten minutes.
+  [Start a runner VM on demand](docs/runner-power.md) from an approved inventory.
+  Always-on runners need no power settings.
 - The owner manages repository inputs under **Settings → Variables and secrets**. Plain variables
   are shared with jobs. Secrets use AES-256-GCM with a separate server key.
-  A protected run requires the owner to select the exact commit, one secret
-  and a trusted runner. Output logging is disabled for protected runs.
+  A protected run binds the commit, one to eight secret IDs and a trusted runner.
+  [Scoped values and deployment grants](ci/README.md#owner-and-environment-inputs)
+  allow explicit sharing across selected projects and environments.
+  Expand a shared value to rotate all linked copies in one transaction.
+  A separately replaced or revoked copy leaves the group. Older independent
+  bindings remain independent, including those with identical names.
+  Protected logs are disabled by default.
   Review the code and runner before granting access. The job can use and
   disclose any value granted to it. Losing the key loses the stored secrets.
   For automatic triggers, optional explanations and benchmark reports, see
-  [Actions](docs/actions.md). See [the runner](runner/README.md) and its
-  [Linux executor](runner/LINUX.md).
+  [Actions](docs/actions.md) and the [automation API](docs/automation.md).
+  Choose the [isolated Linux executor](runner/LINUX.md) for ordinary checks or
+  [trusted Shell and Docker workers](runner/NATIVE.md) for native builds.
 
 See the [web interface notes](docs/web-interface.md) for navigation, display,
 and the operational limits of browser editing and deletion.
@@ -93,7 +102,8 @@ and the operational limits of browser editing and deletion.
 
 A new tag such as `v0.1.0-alpha.1` on main triggers the release workflow.
 It builds both Linux service archives, checks the Docker images and publishes
-the archives, checksums and image digests on GitHub Releases. GHCR image
+the archives, checksums, image digests and standalone runners for Linux x86-64,
+Windows x86-64 and macOS arm64 on GitHub Releases. GHCR image
 names are `ghcr.io/hvckfy/rattleforge` and `ghcr.io/hvckfy/rattleforge-runner`.
 Use the exact tag for both. Manual workflow runs never publish.
 The Forgejo comparison runs after publication and uses the released server archive.
@@ -151,16 +161,18 @@ For direct HTTPS use `serve-tls` with `RF_TLS_LISTEN` set to a numeric
 address and port, `RF_TLS_CERT` set to a leaf-first PEM chain file and
 `RF_TLS_KEY` set to a protected, unencrypted PKCS#8 PEM key file. Set
 `RF_ORIGIN` to the corresponding HTTPS origin. This mode opens only the
-TLS listener. Four workers serve HTTP/1, up to 16 exchanges per connection.
+TLS listener. Six workers serve HTTP/1, up to 16 exchanges per connection.
 Restart the service after replacing the certificate.
 
-The initial Smart HTTP adapter buffers up to 8 MiB per request and per
-response. Use SSH for larger transfers. A new repository defaults to `main`.
+[Git Smart HTTP](forge_git_http/README.md) streams clone, fetch and archives.
+Push bodies are staged on private disk before Git receives them. Plan for
+simultaneous uploads plus Git quarantine. The default pack and archive limits
+are 4 GiB. See [file storage](docs/ci-files.md) for the separate CI and release
+limits. A new repository defaults to `main`.
 Choose the original default branch when migrating from Forgejo. An empty
 project shows commands to transfer branches, history and tags from a local
 bare clone. LFS objects, users and discussions require separate migration.
-Back up both `forge.db` and the numbered
-bare repositories together with the service stopped.
+Back up `forge.db`, `repos/` and `blobs/` together with all writers stopped.
 
 ## Design references
 

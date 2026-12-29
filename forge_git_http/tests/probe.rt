@@ -32,11 +32,13 @@ fn main() -> io::Result<()> {
     let reader_id=access.git_tokens(&reader).unwrap()[0].id;
 
     let mut app = App::new();
+    let transfers = forge_git_http::Transfers::from_env()?;
     app.configure(ServerConfig {
+        write_timeout: forge_git_http::transfer_timeout()?,
         response_body_limit: forge_git_http::MAX_RESPONSE_BYTES,
         ..ServerConfig::default()
     });
-    forge_git_http::mount(&mut app, access.clone(), &repos)?;
+    transfers.mount(&mut app, access.clone(), &repos)?;
     let listener = app.bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let stop = AtomicBool::new(false);

@@ -1,5 +1,10 @@
 # Install a RattleForge Actions worker
 
+For a trusted Docker, Linux Shell, macOS or Windows job, see the
+[native profile guide](../../runner/NATIVE.md). Keep the isolated service
+below on a separate slot and identity. The Docker executor is a host-side
+driver. Do not mount a daemon socket into the isolated runner image.
+
 Use a dedicated Linux worker host. Run the commands from the repository root
 or from the extracted runner archive containing `runner/`, `deploy/runner/`
 and `REVISION`. Check the release checksum and source revision before installing.
@@ -27,7 +32,7 @@ sudo useradd --system --gid rattleforge-runner --no-create-home \
 sudo install -d -o rattleforge-runner -g rattleforge-runner -m 0700 /var/lib/rattleforge-runner
 sudo install -d -o root -g rattleforge-runner -m 0750 /etc/rattleforge-runner
 sudo install -d -o root -g root -m 0755 /opt/rattleforge-runner
-sudo install -m 0644 runner/rattleforge_runner.py /opt/rattleforge-runner/
+sudo install -m 0644 runner/rattleforge_runner.py runner/native_executor.py runner/masking.py runner/transfers.py /opt/rattleforge-runner/
 sudo install -m 0755 runner/linux_executor.py /opt/rattleforge-runner/
 sudo sh deploy/runner/install-rootfs.sh
 sudo install -m 0600 deploy/runner/runner.env.example /etc/rattleforge-runner/runner.env
@@ -68,7 +73,7 @@ tree. Refresh the BusyBox copy when its package receives updates.
 ## Docker
 
 Build from the same directory with BuildKit. The Dockerfile-specific ignore
-file limits the context to the two Python programs and the tool installer.
+file limits the context to the worker programs and the tool installer.
 The image uses UID and GID 10001. The example assumes a dedicated host with
 those IDs available and no UID remapping. Adjust host ownership to the
 runtime mapping if necessary.

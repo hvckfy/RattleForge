@@ -8,7 +8,7 @@ use forge_actions as jobs;
 use std::io;
 use std::sync::Arc;
 
-fn failure(e: jobs::Error) -> Error {
+pub(crate) fn failure(e: jobs::Error) -> Error {
     match e {
         jobs::Error::Invalid => Error::UnprocessableContent,
         jobs::Error::Denied => Error::Forbidden,
@@ -23,6 +23,7 @@ fn encode(job: &jobs::Job) -> Result<Vec<u8>, JsonError> {
     let mut secrets = JsonWriter::new();
     for (name, value) in &job.env { env = env.string(name, value.as_bytes())?; }
     if let Some((name, value)) = &job.secret { secrets = secrets.string(name, value)?; }
+    for (name,value) in &job.additional_secrets { secrets=secrets.string(name,value)?; }
     let mut writer=JsonWriter::new();
     if !job.spec.is_empty(){writer=writer.string("pipeline",job.spec.as_bytes())?;}
     Ok(writer.integer("id", job.id)?.integer("attempt", job.attempt)?
@@ -56,7 +57,7 @@ fn agent(state: &State, req: &Request, route: &str) -> Reply {
         let allow = match req.query_u64(b"protected").map_err(|_| Error::BadRequest)? {
             None => false, Some(1) => true, _ => return Err(Error::BadRequest),
         };
-        let Some(job) = api.claim_pipeline(token, allow,req.query_u64(b"pipeline").map_err(|_|Error::BadRequest)?==Some(1)).map_err(failure)? else { return Ok(Response::no_content()); };
+        let Some(job) = api.claim_capabilities(token, allow,req.query_u64(b"pipeline").map_err(|_|Error::BadRequest)?==Some(1), req.query_u64(b"multi").map_err(|_|Error::BadRequest)?==Some(1), req.query_u64(b"api").map_err(|_|Error::BadRequest)?==Some(1)).map_err(failure)? else { return Ok(Response::no_content()); };
         return Response::json(Status::Ok, encode(&job).map_err(|_| Error::Internal)?)
             .map_err(|_| Error::Internal);
     }
@@ -64,10 +65,25 @@ fn agent(state: &State, req: &Request, route: &str) -> Reply {
     let id = number(req, b"id")?;
     let attempt = number(req, b"attempt")?;
     match route {
+        "/_runner/job-token" | "/_runner/api-token" => {
+            let wire=if route=="/_runner/api-token"{
+                let query=req.query_values().map_err(|_|Error::BadRequest)?;
+                if value(&query,"scope")?!="release"{return Err(Error::BadRequest);}
+                api.release_token(token,id,attempt)
+            }else{
+                let read_only=req.query_u64(b"readonly").map_err(|_|Error::BadRequest)?.unwrap_or(0);
+                if read_only>1{return Err(Error::BadRequest);}
+                api.file_token(token,id,attempt,read_only==1)
+            }.map_err(failure)?;
+            let out=JsonWriter::new().string("token",wire.as_bytes()).map_err(|_|Error::Internal)?.finish();
+            return Response::json(Status::Ok,out).map_err(|_|Error::Internal);
+        }
         "/_runner/heartbeat" => api.heartbeat(token, id, attempt).map_err(failure)?,
         "/_runner/log" => {
             let chunk = std::str::from_utf8(req.body()).map_err(|_| Error::BadRequest)?;
-            api.append_log(token, id, attempt, number(req, b"offset")?, chunk).map_err(failure)?;
+            let masked=req.query_u64(b"masked").map_err(|_|Error::BadRequest)?==Some(1) &&
+                std::env::var("RF_ALLOW_MASKED_LOGS").ok().as_deref()==Some("1");
+            api.append_output(token,id,attempt,number(req,b"offset")?,chunk,masked).map_err(failure)?;
         }
         "/_runner/finish" => {
             let ok = match number(req, b"success")? {
@@ -81,6 +97,7 @@ fn agent(state: &State, req: &Request, route: &str) -> Reply {
 }
 
 pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
+    app.get(b"/logs.js",|_,_|Response::binary(Status::Ok,b"text/javascript; charset=utf-8",LOG_SCRIPT.as_bytes().to_vec()))?;
     for (route,event) in [("/_actions/api","api"),("/_actions/webhook","webhook")]{
         let shared=state.clone();
         app.post(route.as_bytes(),move |req,_|{
@@ -98,7 +115,7 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
             Ok(Response::no_content())
         })?;
     }
-    for route in ["/_runner/register", "/_runner/claim", "/_runner/log", "/_runner/heartbeat", "/_runner/finish"] {
+    for route in ["/_runner/register", "/_runner/claim", "/_runner/log", "/_runner/job-token", "/_runner/api-token", "/_runner/heartbeat", "/_runner/finish"] {
         let shared = state.clone();
         app.post(route.as_bytes(), move |req, _| {
             let mut response = agent(&shared, req, route)?;
@@ -139,6 +156,11 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
         None => (-user, String::from("/runners"), crate::i18n::s(en, "Мои раннеры", "My runners"), crate::i18n::s(en, "Для всех ваших репозиториев, включая закрытые.", "For all your repositories, including private ones.")),
     };
     let query=req.query_values().map_err(|_|Error::BadRequest)?;
+    let power=optional(&query,"power")?;
+    if post && !power.is_empty(){
+        crate::power::save(req,api,user,scope,positive(&power)?)?;
+        return go(&path);
+    }
     let show_inputs=project.is_some() && optional(&query,"tab")?=="inputs";
     let path=if show_inputs {format!("{}?tab=inputs",path)} else {path};
     let target = h(&if project.is_some() { mutation_path(&path, scope) } else { path.clone() });
@@ -158,11 +180,21 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
             match action.as_str() {
                 "invalidate" => api.cancel_invites(user, scope).map_err(failure)?,
                 "share" | "unshare" => api.share(user, scope, action == "share").map_err(failure)?,
+                "scoped-variable" | "scoped-secret" if show_inputs => {
+                    let mut destinations=vec![scope];
+                    for entry in form.all("project"){
+                        destinations.push(positive(std::str::from_utf8(entry.as_bytes()).map_err(|_|Error::BadRequest)?)?);
+                    }
+                    let env=optional(&form,"environment")?;
+                    api.save_inputs(user,&destinations,Some(&env),&value(&form,"name")?,
+                        &value(&form,"value")?,action=="scoped-secret").map_err(failure)?;
+                }
                 "variable" | "secret" => api.set_input(user, scope, &value(&form, "name")?,
                     &value(&form, "value")?, action == "secret").map_err(failure)?,
                 _ => {
                     let id = positive(&value(&form, "id")?)?;
                     match action.as_str() {
+                        "rotate" if show_inputs => api.rotate_inputs(user,scope,id,&value(&form,"value")?).map_err(failure)?,
                         "delete" => api.delete_input(user, scope, id).map_err(failure)?,
                         "approve" => api.approve(user, scope, id, &value(&form, "confirmation")?).map_err(failure)?,
                         "pause" | "resume" => api.pause(user, scope, id, action == "pause").map_err(failure)?,
@@ -203,9 +235,19 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
              "The label selects a queue and slots limit parallel jobs. Enter the code on the runner, then confirm here with the code from its terminal. Each code lasts 10 minutes.")));
     let list = api.runners(user, scope).map_err(failure)?;
     if list.is_empty() { html.push_str(crate::i18n::s(en, "<p>Нет зарегистрированных раннеров.</p>", "<p>No registered runners.</p>")); }
+    let targets=crate::power::inventory();
+    let mut has_power=false;
     for runner in list {
-        html.push_str(&format!(r#"<form method="post" action="{target}" class="item"><input type="hidden" name="id" value="{}">
-<b>{}</b><code>{}</code>"#, runner.id, h(&runner.name), h(&runner.label), target=target));
+        let power=if runner.pending {String::new()}else{
+            crate::power::panel(en,api,user,scope,runner.id,&runner.name,&targets,
+                &if project.is_some(){mutation_path(&path,scope)}else{path.clone()})?
+        };
+        if !power.is_empty(){
+            html.push_str(r#"<div class="vm-row">"#);
+            has_power=true;
+        }
+        html.push_str(&format!(r#"<form method="post" action="{target}" class="item runner-line"><input type="hidden" name="id" value="{}">
+<b>{}</b><code>{}</code><small class="ci-sub">#{0}</small>"#, runner.id, h(&runner.name), h(&runner.label), target=target));
         if runner.pending {
             html.push_str(crate::i18n::s(en, r#"<label>Код с машины<input type="password" name="confirmation" autocomplete="off"></label>
 <button name="action" value="approve">Подтвердить</button>"#, r#"<label>Code from the runner<input type="password" name="confirmation" autocomplete="off"></label>
@@ -216,13 +258,19 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
             } else {
                 ("pause",s(en,"Приостановить","Pause"),"pause")
             };
-            html.push_str(&format!(r#"<span>{ui_0} {} {ui_1} {}</span>
-<button type="submit" name="action" value="{}" class="square-action quiet-icon" title="{3}" aria-label="{3}">{4}</button>"#,
+            html.push_str(&format!(r#"<span class="slot-usage" title="{ui_0} {0} {ui_1} {1}"><span>{ui_0} </span>{0}<span> {ui_1} </span><i aria-hidden="true">/</i>{1}</span>
+<button type="submit" name="action" value="{2}" class="square-action quiet-icon" title="{3}" aria-label="{3}">{4}</button>"#,
                 runner.active,runner.slots,action,format!("{} · {}",label,h(&runner.name)),crate::icons::icon(icon),
                 ui_0=s(en,"Занято","In use:"), ui_1=s(en,"из","of")));
         }
-        html.push_str(crate::i18n::s(en, r#"<button name="action" value="revoke">Отключить</button></form>"#, r#"<button name="action" value="revoke">Disconnect</button></form>"#));
+        let disconnect=format!("{} · {}",s(en,"Отключить раннер","Disconnect runner"),h(&runner.name));
+        html.push_str(&format!(r#"<details class="runner-disconnect">
+<summary class="square-action quiet-icon" title="{0}" aria-label="{0}">{1}</summary>
+<div><span>{0}?</span><button class="danger" name="action" value="revoke">{2}</button></div></details></form>"#,
+            disconnect,crate::icons::icon("trash"),s(en,"Отключить","Disconnect")));
+        if !power.is_empty(){html.push_str(&power);html.push_str("</div>");}
     }
+    if has_power {html.push_str(r#"<script src="/power.js" defer></script>"#);}
     if let Some(repo) = project {
         if repo.private {
             let shared = api.shared(user, scope).map_err(failure)?;
@@ -237,14 +285,14 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
 
 fn inputs(en: bool, html: &mut String, api: &jobs::Actions, user: i64, scope: i64, target: &str) -> Result<(), Error> {
     html.push_str(crate::i18n::s(en, r#"<h2>Переменные и секреты Actions</h2>
-<p>Имя начинается с заглавной латинской буквы. Допустимы цифры и подчёркивания. В задании к имени добавляется <code>RF_INPUT_</code>. Повторное сохранение заменит значение.</p>"#, r#"<h2>Actions variables and secrets</h2>
-<p>Start names with an uppercase ASCII letter. Digits and underscores are allowed. The job prefixes names with <code>RF_INPUT_</code>. Saving again replaces the value.</p>"#));
+<p>От 1 до 48 знаков. Первая буква A–Z, затем A–Z, цифры или _. Например, BUILD_ID. В задании к имени добавляется <code>RF_INPUT_</code>. Повторное сохранение заменит значение.</p>"#, r#"<h2>Actions variables and secrets</h2>
+<p>Use 1–48 characters. Begin with A–Z, then A–Z, digits or _. For example, BUILD_ID. The job prefixes names with <code>RF_INPUT_</code>. Saving again replaces the value.</p>"#));
     for (kind, title, field, hint) in [
         ("variable", crate::i18n::s(en, "Переменная", "Variable"), "text", crate::i18n::s(en, "Доступна каждому заданию. Значение может попасть в журнал.", "Available to every job. Its value may appear in logs.")),
         ("secret", crate::i18n::s(en, "Секрет", "Secret"), "password", crate::i18n::s(en, "Только для выбранного запуска. Прочитать значение после сохранения нельзя.", "Available only to the selected run. The value cannot be read after saving.")),
     ] {
         html.push_str(&format!(r#"<p>{}</p><form method="post" action="{target}" class="row" autocomplete="off">
-<label>{}<input name="name" maxlength="48" pattern="[A-Z][A-Z0-9_]{{0,47}}" required></label>
+<label>{}<input name="name" maxlength="48" placeholder="BUILD_ID" title="A–Z, 0–9, _ · BUILD_ID" pattern="[A-Z][A-Z0-9_]{{0,47}}" required></label>
 <label>{ui_0}<input type="{}" name="value" maxlength="1024" autocomplete="off" required></label>
 <button name="action" value="{}">{ui_1}</button></form>"#, hint, title, field, kind, target=target, ui_0=crate::i18n::s(en,"Значение","Value"), ui_1=crate::i18n::s(en,"Сохранить","Save")));
     }
@@ -254,8 +302,44 @@ fn inputs(en: bool, html: &mut String, api: &jobs::Actions, user: i64, scope: i6
             Some(plain) => h(plain),
         };
         html.push_str(&format!(r#"<form method="post" action="{target}" class="item"><input type="hidden" name="id" value="{}">
-<code>{}</code><span>{}</span><button name="action" value="delete">{ui_0}</button></form>"#,
-            field.id, h(&field.name), detail, target=target, ui_0=crate::i18n::s(en,"Удалить","Delete")));
+<code>{} · #{}</code><span>{}</span><button name="action" value="delete">{ui_0}</button></form>"#,
+            field.id, h(&field.name), field.id, detail, target=target, ui_0=crate::i18n::s(en,"Удалить","Delete")));
+    }
+    html.push_str(&format!(r#"<details><summary>{}</summary><p>{}</p>
+<form action="{}" method="post" autocomplete="off">
+<label>{}<input name="name" maxlength="48" pattern="[A-Z][A-Z0-9_]{{0,47}}" placeholder="BUILD_ID" required></label>
+<label>{}<input type="password" name="value" maxlength="1024" autocomplete="new-password" required></label>
+<label>{}<input name="environment" maxlength="48" placeholder="production"></label>"#,
+        s(en,"Аккаунт и окружения","Account and environments"),
+        s(en,"Для пайплайнов этого проекта и отмеченных ниже. Пустое окружение означает все окружения. В каждом проекте можно отозвать доступ отдельно.",
+            "For pipelines in this project and those selected below. Leave the environment empty to match all environments. Revoke each project separately."),
+        target,s(en,"Имя","Name"),s(en,"Значение","Value"),s(en,"Окружение","Environment")));
+    for (id,name) in api.owned_projects(user).map_err(failure)? {
+        if id!=scope{
+            html.push_str(&format!(r#"<label class="row"><input type="checkbox" name="project" value="{}">{}</label>"#,id,h(&name)));
+        }
+    }
+    html.push_str(&format!(r#"<p>{}</p><div class="row"><button name="action" value="scoped-secret">{}</button>
+<button name="action" value="scoped-variable">{}</button></div></form></details>"#,
+        s(en,"Обычная переменная доступна коду пайплайна и может попасть в лог.","Plain values can appear in job logs."),
+        s(en,"Сохранить секрет","Save secret"),s(en,"Сохранить открытую переменную","Save plain variable")));
+    for (id,name,env,secret,others) in api.scoped_inputs(user,scope).map_err(failure)?{
+        let note=if others.is_empty(){s(en,"Только в этом репозитории","This repository only").to_string()}
+            else{format!("{} {}",s(en,"В этом репозитории и в","In this repository and in"),h(&others))};
+        html.push_str(&format!(r#"<details class="input-group">
+<summary><code>{} · #{}</code> <span>{} · {}</span></summary>
+<form method="post" action="{target}" autocomplete="off">
+<input type="hidden" name="id" value="{id}">
+<p class="ci-sub">{note}</p><div class="row"><label>{}<input type="{}" name="value" maxlength="1024" autocomplete="off" required></label>
+<button name="action" value="rotate">{}</button></div></form>
+<form method="post" action="{target}"><input type="hidden" name="id" value="{id}">
+<button class="danger" name="action" value="delete">{}</button></form></details>"#,
+            h(&name),id,if secret{s(en,"Секрет","Secret")}else{s(en,"Переменная","Variable")},
+            if env.is_empty(){s(en,"Все окружения","All environments").to_string()}else{h(&env)},
+            if secret{s(en,"Новый секрет","New secret")}else{s(en,"Новое открытое значение","New plain value")},
+            if secret{"password"}else{"text"},
+            if others.is_empty(){s(en,"Обновить","Update")}else{s(en,"Обновить во всех указанных проектах","Update all listed projects")},
+            s(en,"Отозвать в этом проекте","Revoke in this project")));
     }
     Ok(())
 }
@@ -272,9 +356,9 @@ fn protected_form(html: &mut String, v: &Viewer, r: &Repo, branches: &[forge_git
     }
     let target = h(&mutation_path(&format!("{}/actions",base(r)),r.id));
     html.push_str(crate::i18n::s(en, r#"<details><summary>Запуск с секретом</summary>
-<p>Проверьте код коммита и машину. Задание получит один секрет. Вывод команды в журнал не передаётся.</p>
+<p>Проверьте код коммита и машину. Выберите от одного до восьми секретов. Вывод команды в журнал не передаётся.</p>
 "#, r#"<details><summary>Run with a secret</summary>
-<p>Review the commit and the machine. The job receives one secret. Its output is not written to the log.</p>"#));
+<p>Review the commit and the machine. Select one to eight secrets. Its output is not written to the log.</p>"#));
     html.push_str(&format!(r#"<form method="post" action="{}">"#, target));
     html.push_str(crate::i18n::s(en, r#"<label>Ветка и коммит<select required name="revision"><option value="">Выберите коммит</option>"#, r#"<label>Branch and commit<select required name="revision"><option value="">Choose a commit</option>"#));
     for b in branches {
@@ -285,7 +369,7 @@ fn protected_form(html: &mut String, v: &Viewer, r: &Repo, branches: &[forge_git
         let scope = if t.scope == 0 { crate::i18n::s(en, "Сервер", "Server") } else if t.scope < 0 { crate::i18n::s(en, "Личный", "Personal") } else { crate::i18n::s(en, "Проект", "Project") };
         html.push_str(&format!(r#"<option value="{}">{} · {} · {}</option>"#, t.id, scope, h(&t.name),h(&t.label)));
     }
-    html.push_str(crate::i18n::s(en, r#"</select></label><label>Секрет<select name="secret" required><option value="">Выберите секрет</option>"#, r#"</select></label><label>Secret<select name="secret" required><option value="">Choose a secret</option>"#));
+    html.push_str(crate::i18n::s(en, r#"</select></label><label>Секреты<select name="secret" required multiple size="4">"#, r#"</select></label><label>Secrets<select name="secret" required multiple size="4">"#));
     for f in fields {
         if f.value.is_none() {
             html.push_str(&format!(r#"<option value="{}">{}</option>"#, f.id,h(&f.name)));
@@ -355,6 +439,14 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
             api.cancel(user, r.id, id).map_err(failure)?;
             return go(&format!("{}/{}", root, id));
         }
+        if let Some(attempt)=req.query_u64(b"log").map_err(|_|Error::BadRequest)? {
+            if attempt==0 || attempt>3{return Err(Error::BadRequest);}
+            let page=api.log_page(user,r.id,id,attempt as i64,number(req,b"offset")?).map_err(failure)?;
+            return Response::text(&page);
+        }
+        if req.query_u64(b"artifact").map_err(|_|Error::BadRequest)?==Some(1){
+            return crate::storage::artifact(v.state,r.id,id);
+        }
         let run = api.get(user, r.id, id).map_err(failure)?;
         let mut html = format!(r#"<a href="{}">← {ui_0}</a><h1>{ui_1} #{} · {}</h1>
 <p>{} · <code>{}</code> · {}</p><p>{ui_2} <code>{}</code> · {ui_3} {}</p>
@@ -365,9 +457,23 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
                 h(&mutation_path(&format!("{}/{}",root,id),r.id)), crate::i18n::s(en,"Отменить запуск","Cancel run")));
         }
         html.push_str(&benchmarks(v,r,&run.oid,id));
-        html.push_str(&format!(r#"<div class="ci-log-title"><h2>{ui_0}</h2><a class="icon-tool" href="{0}/{1}" title="{ui_1}" aria-label="{ui_1}">{2}</a></div><pre>{3}</pre>"#,
+        if let Some((size,digest))=crate::storage::summary(v.state,r.id,id)?{
+            html.push_str(&format!(r#"<p><a href="{}/{}?artifact=1">{} · ZIP · {} B</a> <code>SHA-256 {}</code></p>"#,
+                root,id,s(en,"Артефакты","Artifacts"),size,h(&digest)));
+        }
+        if run.attempt>0 {
+            html.push_str(r#"<div class="row">"#);
+            for attempt in 1..=run.attempt{
+                html.push_str(&format!(r#"<a href="{}/{}?log={}&amp;offset=0" data-log-attempt="{}">{} #{}</a>"#,
+                    root,id,attempt,attempt,s(en,"Журнал попытки","Attempt log"),attempt));
+            }
+            html.push_str("</div>");
+        }
+        html.push_str(&format!(r#"<div class="ci-log-title"><h2>{ui_0}</h2><a class="icon-tool" href="{0}/{1}" title="{ui_1}" aria-label="{ui_1}">{2}</a></div><pre id="rf-log">{3}</pre>"#,
             root,id,crate::icons::icon("refresh"),h(&run.log),ui_0=s(en,"Журнал","Log"),ui_1=s(en,"Обновить журнал","Refresh log")));
-        if run.status=="queued" || run.status=="running" {html.push_str(r#"<script src="/refresh.js" defer></script>"#);}
+        if run.attempt>0 {
+            html.push_str(&format!(r#"<script src="/logs.js" data-live="{}" defer></script>"#,run.status=="running" || run.status=="queued"));
+        } else if run.status=="queued" {html.push_str(r#"<script src="/refresh.js" defer></script>"#);}
         return render(v, Some(r), "Actions", &html);
     }
     let query=req.query_values().map_err(|_|Error::BadRequest)?;
@@ -442,8 +548,11 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
                 if forge_git::resolve(&store, branch).map_err(|_| Error::NotFound)? != oid {
                     return Err(Error::Conflict);
                 }
-                let id = api.protected_run(user, r.id, branch, oid, positive(&value(&form,"runner")?)?,
-                    positive(&value(&form,"secret")?)?).map_err(failure)?;
+                let mut selected=Vec::new();
+                for entry in form.all("secret") {
+                    selected.push(positive(std::str::from_utf8(entry.as_bytes()).map_err(|_|Error::BadRequest)?)?);
+                }
+                let id = api.protected_inputs(user, r.id, branch, oid, positive(&value(&form,"runner")?)?,&selected).map_err(failure)?;
                 return go(&format!("{}/{}", root, id));
             }
             let branch = value(&form, "branch")?;
@@ -505,7 +614,7 @@ fn pipeline_panel(v:&Viewer,r:&Repo,root:&str,html:&mut String,tab:&str,default:
         html.push_str(&format!(r#"<h2>Actions</h2><form class="row ci-pref" method="post" action="{}">
 <label class="row"><input type="checkbox" name="enabled" value="1"{}>{}</label>
 <button name="op" value="explain">{}</button></form>
-<h2>{}</h2><form method="post" class="row" action="{}"><label>{}<select name="event"><option>api</option><option>webhook</option></select></label>
+<h2>{}</h2><form method="post" class="row" action="{}"><label>{}<select name="event"><option>api</option><option>webhook</option><option>release</option><option>automation</option><option>refs</option></select></label>
 <button name="op" value="key">{}</button><button name="op" value="revoke">{}</button></form>"#,
             link,if explain{" checked"}else{""},s(en,"Показывать причины пропущенных запусков","Explain skipped runs"),
             s(en,"Сохранить","Save"),s(en,"API и вебхуки","API and webhooks"),link,s(en,"Событие","Event"),
@@ -651,3 +760,49 @@ pub fn benchmarks(v:&Viewer,r:&Repo,oid:&str,run:i64)->String{
     html.push_str("</details>");
     html
 }
+
+// Fetch only unseen UTF-8 bytes. Do not retain an unbounded DOM tree.
+const LOG_SCRIPT:&str=r#"
+(()=>{
+  const live=document.currentScript.dataset.live==='true';
+  const links=[...document.querySelectorAll('[data-log-attempt]')], log=document.querySelector('#rf-log');
+  if(!log||!links.length)return;
+  let generation=0, timer;
+  function show(link) {
+    clearTimeout(timer);
+    const id=++generation, url=new URL(link.href);
+    for(const a of links)a.setAttribute('aria-current',String(a===link));
+    let offset=0;
+    async function read(){
+      if(id!==generation||!log.isConnected)return;
+      url.searchParams.set('offset',String(offset));
+      try {
+        const res=await fetch(url,{cache:'no-store',redirect:'error'});
+        if(!res.ok)return;
+        const bytes=await res.arrayBuffer();
+        if(id!==generation||!log.isConnected)return;
+        const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
+        if(!offset)log.textContent='';
+        if(bytes.byteLength){
+          offset+=bytes.byteLength;
+          if(log.textContent.length+text.length>524288)log.textContent=log.textContent.slice(-262144);
+          log.append(document.createTextNode(text));
+          timer=setTimeout(read,0);
+        } else if(live&&link===links.at(-1)){
+          const page=await fetch(location.href,{cache:'no-store',redirect:'error'});
+          if(!page.ok)return;
+          const doc=new DOMParser().parseFromString(await page.text(),'text/html');
+          if(id!==generation||!log.isConnected)return;
+          if(!doc.querySelector('script[data-live="true"]')||doc.querySelectorAll('[data-log-attempt]').length!==links.length){
+            location.reload();return;
+          }
+          timer=setTimeout(read,2500);
+        }
+      }catch{if(id===generation)timer=setTimeout(read,4000);}
+    }
+    read();
+  }
+  for(const a of links)a.addEventListener('click',event=>{event.preventDefault();show(a);});
+  show(links.at(-1));
+})();
+"#;

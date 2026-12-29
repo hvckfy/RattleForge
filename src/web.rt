@@ -40,7 +40,7 @@ pub fn param<'a>(req: &'a Request, name: &[u8]) -> Result<&'a str, Error> {
     std::str::from_utf8(req.param(name).ok_or(Error::BadRequest)?).map_err(|_| Error::BadRequest)
 }
 
-fn session(req: &Request) -> Result<&str, Error> {
+pub(crate) fn session(req: &Request) -> Result<&str, Error> {
     let mut found = None;
     for (name, bytes) in req.cookies().map_err(|_| Error::BadRequest)? {
         if name == COOKIE {
@@ -195,13 +195,14 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     app.get(b"/navigation.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",views::NAVIGATION.as_bytes().to_vec()))?;
     app.get(b"/markdown.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::markdown::JS.as_bytes().to_vec()))?;
     app.get(b"/browse.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::markdown::BROWSE.as_bytes().to_vec()))?;
+    app.get(b"/power.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::power::SCRIPT.as_bytes().to_vec()))?;
     app.get(b"/pipeline.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::pipeline_ui::SCRIPT.as_bytes().to_vec()))?;
     app.get(b"/discussion.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::markdown::DISCUSSION.as_bytes().to_vec()))?;
     app.get(b"/refresh.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::markdown::REFRESH.as_bytes().to_vec()))?;
     app.get(b"/editor.js", |_, _| Response::binary(Status::Ok, b"text/javascript; charset=utf-8", crate::editor::JS.as_bytes().to_vec()))?;
     app.get(b"/board.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::board_ui::SCRIPT.as_bytes().to_vec()))?;
     app.get(b"/history.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::history::JS.as_bytes().to_vec()))?;
-    let css = [style::CSS, crate::history::CSS, crate::board_css::CSS, crate::pipeline_ui::CSS, crate::account_ui::CSS, crate::credentials::CSS, crate::i18n::APPEARANCE_CSS].join("\n").into_bytes();
+    let css = [style::CSS, crate::history::CSS, crate::board_css::CSS, crate::pipeline_ui::CSS, crate::power::CSS, crate::account_ui::CSS, crate::credentials::CSS, crate::i18n::APPEARANCE_CSS].join("\n").into_bytes();
     app.get(b"/style.css", move |_, _| Response::binary(Status::Ok, b"text/css; charset=utf-8", css.clone()))?;
     app.get(b"/forge-mark.svg", |_, _| Response::binary(Status::Ok, b"image/svg+xml", crate::icons::FAVICON.as_bytes().to_vec()))?;
     let get = ["/personal","/avatar","/search","/:owner/:project/settings/board","/settings","/appearance","/notifications","/:owner/:project/explore","/:owner/:project/releases","/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/profile", "/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new", "/runners", "/server-runners",
@@ -216,7 +217,7 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     for (method, routes) in [("GET", &get[..]), ("POST", &post[..])] {
         for &path in routes {
             let shared = state.clone();
-            let editor = method == "GET" && (path.ends_with("/explore") || path.ends_with("/runners") || path.ends_with("/releases") || path.contains("/issues") || path.ends_with("/board") || path.ends_with("/commits") || path.contains("/pulls") || path == "/:owner/:project" || path == "/notifications" || path == "/:owner/:project/actions" || path == "/:owner/:project/actions/:number" || path == "/:owner/:project/edit" || path == "/:owner/:project/file");
+            let editor = method == "GET" && (path.ends_with("/explore") || path.ends_with("/runners") || path == "/server-runners" || path.ends_with("/releases") || path.contains("/issues") || path.ends_with("/board") || path.ends_with("/commits") || path.contains("/pulls") || path == "/:owner/:project" || path == "/notifications" || path == "/:owner/:project/actions" || path == "/:owner/:project/actions/:number" || path == "/:owner/:project/edit" || path == "/:owner/:project/file");
             let mut policy = String::from("default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
             if editor {
                 policy.push_str("; script-src 'self'; connect-src 'self'");

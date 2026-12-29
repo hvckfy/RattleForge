@@ -157,7 +157,7 @@ def running(binary, root, password):
         "PATH": "/usr/bin:/bin", "HOME": str(root), "RF_DATA": str(root), "RF_ORIGIN": ORIGIN,
         "RF_SESSION_KEY": secrets.token_hex(32), "RF_INVITE_KEY": secrets.token_hex(32),
         "RF_GIT_KEY": secrets.token_hex(32), "RF_SECRETS_KEY": secrets.token_hex(32),
-        "RF_MCP_KEY": secrets.token_hex(32),
+        "RF_MCP_KEY": secrets.token_hex(32), "RF_VM_TARGETS": str(root / "power.targets"),
     }
     subprocess.run([binary, "bootstrap", "alice"], check=True, timeout=30, cwd=root,
                    env=dict(env, RF_BOOTSTRAP_PASSWORD=password))
@@ -577,11 +577,17 @@ def actions(owner, member, root):
     owner.request(post_runners, {"action": "approve", "id": runner_id, "confirmation": token}, status=403)
     owner.request(post_runners, {"action": "approve", "id": runner_id, "confirmation": pair["confirmation"]},
                   redirect=runners)
+    from power_cases import check_power, power_cycle
+    check_power(owner, member, root, runners, post_runners, runner_id)
+    cycle=power_cycle(owner, root, runners, post_runners, runner_id)
+    next(cycle)  # idle
     runner_post("claim", 204, token)
 
     member.request(post_runs, {"branch": "main", "label": "linux"}, redirect=runs + "/1")
     check("В очереди" in owner.request(runs), "Manual run missing from queue")
+    next(cycle)  # queued
     job = runner_post("claim", 200, token)
+    next(cycle)  # leased
     expected = git(root, "ls-remote", "origin", "refs/heads/main").split()[0].decode()
     check(job == {"id": 1, "attempt": 1, "owner": "alice", "name": "Demo.v1", "branch": "main",
                   "oid": expected, "label": "linux", "env": {}, "secrets": {}}, "Unexpected runner assignment")
@@ -596,9 +602,12 @@ def actions(owner, member, root):
     runner_post("log" + lease + "&offset=0", 204, token, chunk)
     runner_post("log" + lease + f"&offset={len(chunk)}", 204, token, b"Done")
     runner_post("finish" + lease + "&success=1", 204, token)
+    check(next(cycle, "done") == "done", "Controller cycle did not finish")
     runner_post("claim", 204, token)
     page = member.request(runs + "/1")
     check("Успешно" in page and "Сборка &lt;demo&gt;\nDone" in page, "Missing run status or escaped log")
+    from scoped_cases import check_scoped
+    check_scoped(owner, member, runners, generation, root, post_runs, runner_id, expected)
     owner.request(post_runners, {"action": "variable", "name": "REGION", "value": "lab"}, redirect=runners)
     secret_value = secrets.token_hex(18)
     owner.request(post_runners, {"action": "secret", "name": "DEPLOY", "value": secret_value}, redirect=runners)
@@ -674,6 +683,10 @@ def actions(owner, member, root):
                 runner_post(f"finish?id={assignment['id']}&attempt=1&success=1",204,pair["token"])
                 tick(db,root)
                 check("test success" in owner.request(runs),"Pipeline did not complete")
+                from automation_cases import check_automation
+                check_automation(owner, post_runs, db, root, pair["token"])
+                from files_cases import check_files
+                check_files(owner, member, post_runs, db, root, pair["token"])
                 owner.request(post_runs,{"op":"disable"},redirect=runs)
                 tick(db,root)
             finally:

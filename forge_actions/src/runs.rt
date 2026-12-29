@@ -25,6 +25,15 @@ fn decode(row: &[Value]) -> Result<Run, Error> {
     }
 }
 
+// Enrollment in this table is deliberate. A scheduler may replace the
+// rf_ci_jobs link on retry, so absence of that link is not evidence that an
+// older run can safely be launched outside its original workflow.
+fn mark_standalone(tx: &mut Transaction<'_>) -> Result<i64, Error> {
+    let id = integer(&tx.query("SELECT last_insert_rowid()", &[])?)?;
+    tx.execute("INSERT INTO rf_standalone_runs(run) VALUES(?)", &[Value::Integer(id)])?;
+    Ok(id)
+}
+
 impl Actions {
     /// Resolve the selected branch on the server before enqueuing. Never
     /// substitute a later tip for this commit when a worker claims the job.
@@ -37,7 +46,7 @@ impl Actions {
             access(tx, viewer, repo, true)?;
             tx.execute("INSERT INTO rf_runs(repo_id,author_id,branch,oid,label) VALUES(?,?,?,lower(?),?)",
                 &[Value::Integer(repo), Value::Integer(viewer), text(branch), text(oid), text(label)])?;
-            integer(&tx.query("SELECT last_insert_rowid()", &[])?)
+            mark_standalone(tx)
         })
     }
 
@@ -52,17 +61,78 @@ impl Actions {
         })
     }
 
+    /// Invalidate a running lease as well as preventing new claims.
+    pub fn cancel_active(&self, user: i64, repo: i64, id: i64) -> Result<(), Error> {
+        if id <= 0 { return Err(Error::Invalid); }
+        self.transaction(|tx| {
+            crate::owner(tx, user, repo)?;
+            tx.execute("UPDATE rf_runs SET state='cancelled',lease_until=0 WHERE id IN
+                (SELECT id FROM rf_run_state WHERE repo_id=? AND id=? AND status IN ('queued','running'))",
+                &[Value::Integer(repo), Value::Integer(id)])?;
+            changed(tx, Error::Conflict)
+        })
+    }
+
+    /// The caller resolves the current tip, the database pins the original
+    /// branch, SHA and label. Never copy a target, secret or environment.
+    pub fn retry_standalone(&self, user: i64, repo: i64, id: i64, tip: &str) -> Result<i64, Error> {
+        if id <= 0 || !forge_git::valid_oid(tip) { return Err(Error::Invalid); }
+        self.transaction(|tx| {
+            crate::owner(tx, user, repo)?;
+            tx.execute("INSERT INTO rf_runs(repo_id,author_id,branch,oid,label)
+                SELECT q.repo_id,?,q.branch,q.oid,q.label FROM rf_run_state q
+                JOIN rf_standalone_runs m ON m.run=q.id
+                WHERE q.repo_id=? AND q.id=? AND q.status IN ('failed','cancelled')
+                  AND q.secret_id IS NULL AND q.target IS NULL AND q.oid=?
+                  AND NOT EXISTS(SELECT 1 FROM rf_ci_jobs j WHERE j.run=q.id)
+                  AND NOT EXISTS(SELECT 1 FROM rf_run_env e WHERE e.run=q.id)
+                  AND NOT EXISTS(SELECT 1 FROM rf_release_jobs j WHERE j.run=q.id)",
+                &[Value::Integer(user), Value::Integer(repo), Value::Integer(id), text(tip)])?;
+            changed(tx, Error::Conflict)?;
+            mark_standalone(tx)
+        })
+    }
+
     pub fn runs(&self, viewer: i64, repo: i64) -> Result<Vec<Run>, Error> {
+        self.runs_page(viewer, repo, 0, 100)
+    }
+
+    pub fn runs_page(&self, viewer: i64, repo: i64, before: i64, limit: i64) -> Result<Vec<Run>, Error> {
+        if before < 0 || limit < 1 || limit > 100 { return Err(Error::Invalid); }
         self.transaction(|tx| {
             access(tx, viewer, repo, false)?;
             let rows = tx.query("SELECT q.id,q.branch,q.oid,q.label,u.name,
                 CASE WHEN q.status='success' AND EXISTS(SELECT 1 FROM rf_bench_pending b WHERE b.run=q.id)
                     THEN 'running' ELSE q.status END,q.attempt,coalesce(r.name,'')
                 FROM rf_run_state q JOIN rf_users u ON u.id=q.author_id LEFT JOIN rf_runners r ON r.id=q.runner_id
-                WHERE q.repo_id=? ORDER BY q.id DESC LIMIT 100", &[Value::Integer(repo)])?;
+                WHERE q.repo_id=? AND (?=0 OR q.id<?) ORDER BY q.id DESC LIMIT ?",
+                &[Value::Integer(repo), Value::Integer(before), Value::Integer(before), Value::Integer(limit)])?;
             let mut result = Vec::new();
             for row in &rows { result.push(decode(row)?); }
             Ok(result)
+        })
+    }
+
+    /// Cursor is the first unread UTF-8 byte. Only complete chunks are returned.
+    pub fn log_page(&self,viewer:i64,repo:i64,id:i64,attempt:i64,offset:i64)->Result<String,Error>{
+        if id<=0 || attempt<=0 || offset<0 || offset>crate::LOG_BYTES {return Err(Error::Invalid);}
+        self.transaction(|tx|{
+            access(tx,viewer,repo,false)?;
+            let args=[Value::Integer(id),Value::Integer(attempt),Value::Integer(repo)];
+            let existing=tx.query("SELECT a.log FROM rf_run_attempts a JOIN rf_runs q ON q.id=a.run_id
+                WHERE a.run_id=? AND a.attempt=? AND q.repo_id=?",&args)?;
+            let [Value::Text(legacy)]=first(&existing,Error::Missing)? else {return Err(Error::Database);};
+            let rows=tx.query("SELECT offset,data FROM rf_log_chunks WHERE run_id=? AND attempt=?
+                AND offset>=? ORDER BY offset LIMIT 8",
+                &[Value::Integer(id),Value::Integer(attempt),Value::Integer(offset)])?;
+            let mut page=String::new();
+            if offset==0 && rows.is_empty(){return Ok(legacy.clone());}
+            for row in &rows {
+                let [Value::Integer(at),Value::Text(data)]=row.as_slice() else{return Err(Error::Database);};
+                if *at!=offset+page.len() as i64{return Err(Error::Invalid);}
+                page.push_str(data);
+            }
+            Ok(page)
         })
     }
 

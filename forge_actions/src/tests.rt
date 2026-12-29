@@ -316,7 +316,12 @@ fn log_offsets_count_bytes_and_both_limits_are_enforced() {
     for i in 0..8 {
         a.append_log(&token, second, 1, i * CHUNK_BYTES as i64, &chunk).unwrap();
     }
-    assert_eq!(a.get(1, 11, second).unwrap().log.len(), LOG_BYTES as usize);
+    assert_eq!(a.get(1, 11, second).unwrap().log.len(), 65536);
+    a.append_log(&token,second,1,65536,"after the old limit").unwrap();
+    assert_eq!(a.log_page(1,11,second,1,65536).unwrap(),"after the old limit");
+    assert_eq!(a.log_page(1,11,second,1,0).unwrap().len(),65536);
+    assert!(a.log_page(1,11,second,1,3).is_err());
+    assert!(a.log_page(1,12,second,1,0).is_err());
     assert_eq!(a.append_log(&token, second, 1, LOG_BYTES, "x"), Err(Error::Invalid));
     a.finish(&token, id, 1, true).unwrap();
     assert_eq!(a.append_log(&token, id, 1, 3, "late"), Err(Error::Conflict));

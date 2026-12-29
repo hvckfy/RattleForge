@@ -44,6 +44,8 @@ def check_history(owner, root):
             response = client.getresponse()
             check(response.status == 200 and "attachment" in response.getheader("Content-Disposition", ""),
                   "Archive was not delivered as a download")
+            check(response.chunked and response.getheader("Content-Length") is None,
+                  "Archive was buffered instead of streamed")
             data = BytesIO(response.read())
         finally:
             client.close()

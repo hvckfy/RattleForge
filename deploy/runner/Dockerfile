@@ -14,7 +14,7 @@ RUN apt-get update \
 WORKDIR /opt/rattleforge-runner
 COPY --chmod=0644 deploy/runner/install-rootfs.sh ./
 RUN /bin/sh ./install-rootfs.sh
-COPY --chmod=0644 runner/rattleforge_runner.py ./
+COPY --chmod=0644 runner/rattleforge_runner.py runner/native_executor.py runner/masking.py runner/transfers.py ./
 COPY --chmod=0755 runner/linux_executor.py ./
 
 USER 10001:10001

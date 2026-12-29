@@ -39,6 +39,17 @@ pub const CSS:&str=r###"
 .ci-editor .ci-fields label{min-width:0;max-width:100%}.ci-editor .ci-fields label.row{align-items:center;margin:0}
 .ci-editor .ci-fields input[type=number]{width:8em}.ci-editor .ci-fields input[type=text]{min-width:0;width:100%}
 .ci-editor .stack .row{align-items:center;margin:0}.ci-editor .stack small{margin:0}
+.ci-editor .ci-modes small{flex:1 0 100%;color:var(--sub)}
+.ci-editor .ci-modes small:empty{display:none}
+.ci-editor .ci-code{min-height:40px;resize:vertical;overflow:auto}
+.ci-editor .ci-more{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:10px 0}
+.ci-editor .ci-more details{border:0;flex:1 1 16rem;min-width:0;padding:0}
+.ci-editor .ci-more summary{font-size:13px;color:var(--sub);overflow-wrap:anywhere}
+.ci-editor .ci-more code{font:12px var(--mono);color:var(--mid)}
+.ci-editor .ci-more p{margin:6px 0;color:var(--sub);font-size:13px;overflow-wrap:anywhere}
+.ci-editor .ci-more button{min-height:30px;font-size:13px;border-color:transparent;color:var(--link)}
+.ci-editor .ci-more button:hover{background:var(--hover)}
+.ci-editor .ci-job>summary{overflow-wrap:anywhere}
 @media(max-width:600px){
  .ci-run{grid-template-columns:auto minmax(0,1fr) auto;gap:4px 12px}.ci-run code{grid-area:2/2}.ci-run b:last-child{grid-area:1/3}.ci-run span:nth-child(4){text-align:right}
  .ci-enroll form.row{display:grid;grid-template-columns:minmax(0,1fr) 70px 38px;flex:1}.ci-enroll form.row input{width:100%;min-width:0}
@@ -72,25 +83,108 @@ pub const SCRIPT:&str=r###"
  const source=editor.closest('label'),bar=document.createElement('div'),root=document.createElement('div');
  source.before(bar,root);bar.className='ci-modes';
  const builder=make(bar,'button',t('Конструктор','Builder')),yaml=make(bar,'button','YAML');
+ const info=make(bar,'small');
+ info.setAttribute('role','status');
  function mode(raw){
    builder.setAttribute('aria-pressed',String(!raw));yaml.setAttribute('aria-pressed',String(raw));
-   source.hidden=!raw;root.hidden=raw
+   source.hidden=!raw;root.hidden=raw;
+   if(raw)root.replaceChildren()
+ }
+ function jobPosition(text,job){
+   // Workflow definitions may contain an inner jobs map with identical names.
+   let depth=0,jobs=false;
+   for(const hit of text.matchAll(/"(?:\\.|[^"\\])*"|[{}\[\]]/g)){
+     const token=hit[0];
+     if(token==='{'||token==='['){depth++;continue}
+     if(token==='}'||token===']'){depth--;continue}
+     if(depth>2||!/^\s*:/.test(text.slice(hit.index+token.length)))continue;
+     const key=JSON.parse(token);
+     if(depth===1)jobs=key==='jobs';
+     if(depth===2&&jobs&&key===job)return [hit.index,token.length]
+   }
+ }
+ function openSource(job){
+   mode(true);editor.focus();
+   if(job===undefined)return;
+   const pos=jobPosition(editor.value,job);
+   if(!pos)return;
+   const [index,length]=pos;
+   editor.setSelectionRange(index,index+length);
+   const line=editor.value.slice(0,index).split('\n').length;
+   editor.scrollTop=Math.max(0,(line-3)*parseFloat(getComputedStyle(editor).lineHeight))
+ }
+ // The server stores its reviewed snapshot as JSON. Never partially parse
+ // handwritten YAML, drop duplicate fields, or round an i64 credential ID.
+ function readSnapshot(text){
+   const doc=JSON.parse(text);
+   const compact=text.replace(/"(?:\\.|[^"\\])*"|\s+/g,part=>part[0]==='"'?JSON.stringify(JSON.parse(part)):'');
+   if(compact!==JSON.stringify(doc))return null;
+   return doc
  }
  function draw(){
    root.replaceChildren();
    let doc;
-   try{doc=JSON.parse(editor.value)}catch{return false}
+   try{doc=readSnapshot(editor.value)}catch{return false}
    const map=v=>v&&typeof v==='object'&&!Array.isArray(v);
    if(!map(doc?.triggers)||!map(doc?.jobs)||![...Object.values(doc.triggers),...Object.values(doc.jobs)].every(map))return false;
-   const update=()=>{editor.value=JSON.stringify(doc,null,2)};
+   const update=()=>{
+     const pretty=JSON.stringify(doc,null,2);
+     editor.value=new TextEncoder().encode(pretty).length<=16384?pretty:JSON.stringify(doc)
+   };
+   const hints={
+     uses:t('Вызов workflow с отдельными входами и выходами.','Calls a workflow with its own inputs and outputs.'),
+     with:t('Значения входных параметров workflow.','Input values for this workflow call.'),
+     workflows:t('Именованные workflow. Вызывайте их из заданий через uses.','Named workflows called by jobs using uses.'),
+     templates:t('Общие поля заданий. Выберите шаблон через extends.','Shared job defaults selected with extends.'),
+     extends:t('Часть параметров наследуется из шаблона.','Some fields are inherited from a template.'),
+     matrix:t('Запускает отдельное задание для каждой комбинации значений.','Runs a job per combination of axis values.'),
+     approval:t('required требует ручной проверки. Для trusted нужно разрешение оператора.','required needs manual review. trusted needs an operator grant.'),
+     when:t('success, failure или always определяют реакцию на результат зависимостей.','success, failure and always control how dependency results affect this job.'),
+     if:t('Фильтр по ветке, событию или входным параметрам.','Filter by ref, event or input parameters.'),
+     finalize_on_cancel:t('Завершает очистку при отмене запуска.','Finish cleanup after a cancellation.'),
+     concurrency:t('Группа запусков с очередью или отменой предыдущего запуска.','Queue runs or cancel the previous run in the group.'),
+     artifacts:t('Файлы для зависимых заданий.','Files for dependent jobs.'),
+     cache:t('Каталоги, ключи и файлы для проверки версии кэша.','Directories, keys and files for cache invalidation.'),
+     outputs:t('Имена результатов для зависимых заданий.','Named outputs for dependent jobs.'),
+     from:t('Передаёт результаты зависимостей в параметры задания.','Map upstream outputs to job inputs.'),
+     api_scope:t('Публикация релиза требует подтверждения и выделенного раннера.','Publishing requires approval and a dedicated runner.'),
+     import_artifacts:t('Импорт требует разрешения в профиле раннера.','Imports require permission in the runner profile.'),
+     environment:t('Определяет доступные переменные и секреты.','Selects the available variables and secrets.'),
+     benchmarks:t('Сравнение с базовой веткой и пороги регрессии.','Baseline comparison and regression thresholds.')
+   };
+   function advanced(parent,keys,job){
+     if(!keys.length)return;
+     const group=make(parent,'div');group.className='ci-more';
+     const details=make(group,'details');
+     make(details,'summary',t('Дополнительно','Advanced')+' · '+keys.slice(0,4).join(', ')+(keys.length>4?' +'+(keys.length-4):''));
+     for(const k of keys){
+       const p=make(details,'p');make(p,'code',k);
+       if(Object.hasOwn(hints,k))make(p,'span',' — '+hints[k])
+     }
+     const edit=make(group,'button',t('Открыть YAML','Edit YAML'));
+     edit.setAttribute('aria-label',edit.textContent+(job?' · '+job:''));
+     edit.onclick=()=>openSource(job)
+   }
    function field(row,name,obj,key,initial,kind='text'){
      const label=make(row,'label',name);
-     const input=make(label,'input');input.type=kind;
      const value=obj[key]??initial;
+     const multi=key==='run';
+     const input=make(label,multi?'textarea':'input');
+     if(multi){
+       input.rows=Math.min(8,Math.max(1,String(value).split('\n').length));
+       input.className='ci-code';input.spellcheck=false
+     }else input.type=kind;
+     input.dataset.field=key;
      if(kind==='checkbox'){label.className='row';input.checked=Boolean(value)}
      else input.value=Array.isArray(value)?value.join(', '):value;
-     input.onchange=()=>{
+     if(Array.isArray(value)&&value.some(v=>typeof v!=='string'||v.trim()!==v||/[,\r\n]/.test(v))){
+       input.readOnly=true;
+       input.title=t('Этот список редактируется в YAML','Edit this list in YAML');
+       make(label,'small',input.title);return
+     }
+     input[kind==='checkbox'?'onchange':'oninput']=()=>{
        let v=kind==='checkbox'?input.checked:kind==='number'?Number(input.value):input.value;
+       if(kind==='number'&&!input.value)v='';
        if(Array.isArray(initial))v=v.split(',').map(s=>s.trim()).filter(Boolean);
        if(v===''||Array.isArray(v)&&!v.length)delete obj[key];else obj[key]=v;
        update()
@@ -102,6 +196,7 @@ pub const SCRIPT:&str=r###"
    field(prefs,t('Обязательные проверки','Required checks'),doc,'required',[]);
    field(prefs,t('Отменять устаревшие','Cancel stale runs'),doc,'cancel_stale',true,'checkbox');
    field(prefs,t('Приоритет PR','Prefer PR'),doc,'prefer_pr',true,'checkbox');
+   advanced(root,Object.keys(doc).filter(k=>!['triggers','jobs','parallel','cancel_stale','prefer_pr','required'].includes(k)));
    make(root,'h3',t('События','Events'));
    const grid=make(root,'div');grid.className='ci-grid';
    for(const [event,name,defaults] of [
@@ -130,14 +225,29 @@ pub const SCRIPT:&str=r###"
    }
    make(root,'h3',t('Задания','Jobs'));
    for(const [name,job] of Object.entries(doc.jobs)){
-     const d=make(root,'details');make(d,'summary',name+' · '+(job.runner||''));
-     const row=line(d);
-     field(row,t('Раннер','Runner'),job,'runner','linux');field(row,t('Зависимости','Needs'),job,'needs',[]);
-     field(row,t('События','Events'),job,'on',[]);field(row,t('Подтверждение','Approval'),job,'approval',false,'checkbox');
-     field(d,t('Команда','Command'),job,'run','');
-     const caps=line(d);
-     field(caps,t('CPU, с','CPU, s'),job,'cpu',180,'number');field(caps,t('Память, МиБ','Memory, MiB'),job,'memory',512,'number');
-     field(caps,t('Тайм-аут, с','Timeout, s'),job,'timeout',300,'number');
+     const d=make(root,'details');d.className='ci-job';
+     const kind=job.uses?'workflow · '+job.uses:job.extends?t('шаблон','template')+' · '+job.extends:job.runner;
+     const note=[kind,typeof job.approval==='string'?job.approval:'',job.matrix?'matrix':''].filter(Boolean);
+     make(d,'summary',[name,...note].join(' · '));
+     // A workflow call has no runner or command of its own. Never override
+     // inherited fields or flatten an approval policy into a checkbox.
+     const locked='uses' in job||'extends' in job;
+     const basic=[];
+     if(!locked){
+       const row=line(d);
+       field(row,t('Раннер','Runner'),job,'runner','linux');field(row,t('Зависимости','Needs'),job,'needs',[]);
+       field(row,t('События','Events'),job,'on',[]);
+       if(typeof job.approval!=='string'&&!('target' in job)){
+         field(row,t('Подтверждение','Approval'),job,'approval',false,'checkbox');
+         basic.push('approval')
+       }
+       field(d,t('Команда','Command'),job,'run','');
+       const caps=line(d);
+       field(caps,t('CPU, с','CPU, s'),job,'cpu',180,'number');field(caps,t('Память, МиБ','Memory, MiB'),job,'memory',512,'number');
+       field(caps,t('Тайм-аут, с','Timeout, s'),job,'timeout',300,'number');
+       basic.push('runner','run','needs','on','cpu','memory','timeout')
+     }
+     advanced(d,Object.keys(job).filter(k=>!basic.includes(k)),name);
      const del=tool(d,'trash',t('Убрать задание','Remove job')+' · '+name);
      del.onclick=()=>{delete doc.jobs[name];update();draw()}
    }
@@ -152,15 +262,17 @@ pub const SCRIPT:&str=r###"
      }
      doc.jobs[name]={runner:'linux',run:'sh .rattleforge/workflow.sh'};update();draw()
    };
-   if(doc.benchmarks)make(root,'small',t('Замеры настроены в YAML','Benchmarks configured in YAML'));
    return true
  }
- const info=make(bar,'small');
- builder.onclick=()=>{
+ function showBuilder(){
    if(draw()){mode(false);info.textContent=''}
-   else info.textContent=t('Примените YAML и откройте правила снова.','Apply YAML and reopen Rules.')
- };
- yaml.onclick=()=>mode(true);
+   else{
+     mode(true);
+     info.textContent=t('Черновик не изменён. Конструктор открывает только JSON, который можно прочитать без потерь.','Draft unchanged. The builder opens only JSON it can read without rounding or dropping fields.')
+   }
+ }
+ builder.onclick=showBuilder;
+ yaml.onclick=()=>openSource();
  if(editor.dataset.new==='true'){
    const select=make(bar,'select');
    select.setAttribute('aria-label',t('Шаблон','Template'));
@@ -176,9 +288,10 @@ pub const SCRIPT:&str=r###"
        job.run='sh .rattleforge/bench.sh';
        doc.benchmarks={job:'test',baseline:branch,results:'benchmark.json',repeats:3,on_regression:'warn',metrics:{rps:{unit:'req/s',better:'higher',tolerance:2},p99:{unit:'ms',better:'lower',tolerance:2}}}
      }
-     editor.value=JSON.stringify(doc,null,2);draw();mode(idx===4)
+     editor.value=JSON.stringify(doc,null,2);info.textContent='';
+     if(idx===4)openSource();else showBuilder()
    }
  }
- mode(!draw())
+ showBuilder()
 })();
 "###;

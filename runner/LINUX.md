@@ -47,8 +47,8 @@ printf 'Verified README in %s\n' "${RF_INPUT_REGION:-local}"
 
 Select **Actions**, the branch and the matching runner label. Click
 **Запустить**. The executor fetches the branch over HTTPS and verifies
-the assigned commit ID. A changed tip requires a new run. The server
-limits Git HTTP transfers to 8 MiB each way. The executor accepts up to
+the assigned commit ID. A changed tip requires a new run. The isolated
+executor accepts up to
 4096 regular files and 32 MiB of file contents. Symlinks and submodules
 are refused.
 

@@ -1,0 +1,26 @@
+[Unit]
+Description=RattleForge on-demand power for runner %i
+Wants=network-online.target
+After=network-online.target rattleforge.service
+
+[Service]
+Type=exec
+User=rattleforge-vm
+Group=rattleforge-vm
+StateDirectory=rattleforge-vm/%i
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -EsB /opt/rattleforge-ci/vm_controller.py --config /etc/rf-vm/%i.json --targets /etc/rattleforge/vm-targets --data /var/lib/rattleforge --state /var/lib/rattleforge-vm/%i
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

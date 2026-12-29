@@ -2,6 +2,9 @@
 
 // The reverse-proxy and direct HTTPS modes share application routes and limits.
 mod tls;
+mod storage;
+mod power;
+mod automation;
 mod web;
 mod board;
 mod board_css;
@@ -43,6 +46,8 @@ struct State {
     ssh_host: String,
     db: String,
     root: String,
+    git_transfers: forge_git_http::Transfers,
+    files: storage::Store,
     access: Arc<Access>,
     mcp: Option<forge_access::McpAccountAuth>,
     actions: forge_actions::Actions,
@@ -127,21 +132,26 @@ fn main() -> io::Result<()> {
         return Err(invalid("RF_SSH_HOST"));
     }
     let state = Arc::new(State {
+        files: storage::Store::new(&data,&db)?, git_transfers: forge_git_http::Transfers::from_env()?,
         origin, ssh_host, db, root: format!("{}/repos", data), access, mcp, actions, creation: Mutex::new(()),
     });
 
     let mut app = App::new();
+    let transfer = forge_git_http::transfer_timeout()?;
     let config = ServerConfig {
         response_body_limit: forge_git_http::MAX_RESPONSE_BYTES,
         read_timeout: Duration::from_secs(60),
-        write_timeout: Duration::from_secs(60),
+        write_timeout: if transfer > state.files.timeout { transfer } else { state.files.timeout },
         ..ServerConfig::default()
     };
     app.enable_nosniff();
     // Keep Origin on browser form POSTs without sending paths or invitation queries.
     app.enable_referrer_policy(ReferrerPolicy::StrictOrigin);
-    forge_git_http::mount(&mut app, state.access.clone(), &state.root)?;
+    state.git_transfers.mount(&mut app, state.access.clone(), &state.root)?;
     actions::mount(&mut app, state.clone())?;
+    automation::mount(&mut app,state.clone())?;
+    releases::mount(&mut app,state.clone())?;
+    storage::mount(&mut app,state.clone())?;
     mcp::mount(&mut app, state.clone())?;
     web::mount(&mut app, state)?;
     let router = app.into_router()?;
@@ -149,7 +159,7 @@ fn main() -> io::Result<()> {
     let shutdown = Shutdown::new()?;
     let server = Server::bind("127.0.0.1:8080", config)?;
     server.run_concurrent_with_shutdown(&router, &shutdown,
-        ConcurrentConfig { workers: 4, queue_capacity: 32, drain_timeout: Duration::from_secs(30) })
+        ConcurrentConfig { workers: 6, queue_capacity: 32, drain_timeout: Duration::from_secs(30) })
 }
 
 mod pipeline_ui;
