@@ -87,6 +87,31 @@ fn pull_request(repo: &str) {
     let empty = resolve(repo, "empty").unwrap();
     let large = resolve(repo, "large").unwrap();
     let patch = diff(repo, &base, &head).unwrap();
+    let orphan=std::env::args().nth(3).unwrap();
+    assert!(forge_git::visible_commit(repo,&orphan).is_err());
+    assert!(forge_git::archive(repo,&orphan,"zip").is_err());
+    assert!(forge_git::create_at(repo,"detached",&orphan,false).is_err());
+    assert!(forge_git::revision_diff(repo,&base,"").unwrap().contains("+one"));
+    assert_eq!(forge_git::revision_diff(repo,&head,&base).unwrap(),patch);
+    assert_eq!(forge_git::revision_info(repo,&head).unwrap().0,vec![base.clone()]);
+    assert!(forge_git::archive(repo,&head,"zip").unwrap().starts_with(b"PK"));
+    assert!(forge_git::archive(repo,&head,"tar.gz").unwrap().starts_with(&[31,139]));
+    for mode in ["history","blame","line"]{
+        assert!(forge_git::explore(repo,&head,mode,"file","1").unwrap().contains(head.as_str()));
+    }
+    forge_git::create_at(repo,"snapshot",&base,true).unwrap();
+    assert_eq!(forge_git::comparison_base(repo,"snapshot").unwrap(),base);
+    for method in ["merge","squash","rebase"]{
+        forge_git::create_at(repo,method,&base,false).unwrap();
+        assert!(forge_git::merge_as(repo,method,&base,"feature/saved",&next,method,"stale").is_err());
+        assert_eq!(resolve(repo,method).unwrap(),base);
+        forge_git::merge_as(repo,method,&base,"feature/saved",&head,method,"Reviewed").unwrap();
+        let result=resolve(repo,method).unwrap();
+        assert_eq!(blob(repo,&result,"file").unwrap(),b"two\n");
+        assert_eq!(forge_git::revision_info(repo,&result).unwrap().0.len(),if method=="merge"{2}else{1});
+        assert!(forge_git::merge_as(repo,method,&result,"other",&other,method,"Conflict").is_err());
+        assert_eq!(resolve(repo,method).unwrap(),result);
+    }
     assert!(patch.contains("-one\n+two\n"));
     assert_eq!(diff(repo, &base, &large), Err(Error::Limit));
     assert!(is_ancestor(repo, &base, &head).unwrap());

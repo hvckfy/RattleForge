@@ -1,0 +1,92 @@
+//! Web snapshots must be reachable through a branch or tag. Knowing the
+//! object name of a discarded push alone never authorizes reading it.
+use crate::{Error, MAX_LIST_BYTES, parse, repository, valid_branch, valid_oid};
+use crate::process::{run, run_input};
+use rattle_process::Stdio;
+
+fn anchor(repo:&str,oid:&str)->Result<(String,String),Error>{
+    if !valid_oid(oid) {return Err(Error::InvalidInput);}
+    let mut verify=repository(repo)?;
+    verify.arg(b"rev-parse").arg(b"--verify").arg(format!("{}^{{commit}}",oid).as_bytes());
+    if parse::line(&run(&verify,65)?)?!=oid {return Err(Error::InvalidInput);}
+    let mut cmd=repository(repo)?;
+    cmd.arg(b"for-each-ref").arg(b"--count=1").arg(b"--format=%(refname)%00%(objectname)")
+        .arg(format!("--contains={}",oid).as_bytes()).arg(b"refs/heads/").arg(b"refs/tags/");
+    let raw=run(&cmd,4096)?;
+    let (name,tip)=parse::line(&raw)?.split_once('\0').ok_or(Error::InvalidData)?;
+    if !(name.starts_with("refs/heads/") || name.starts_with("refs/tags/")) || !valid_oid(tip) {
+        return Err(Error::InvalidData);
+    }
+    Ok((name.to_string(),tip.to_string()))
+}
+
+pub fn visible_commit(repo:&str,oid:&str)->Result<(),Error>{
+    anchor(repo,oid)?;
+    Ok(())
+}
+
+pub fn create_at(repo:&str,name:&str,oid:&str,tag:bool)->Result<(),Error>{
+    if !valid_branch(name){return Err(Error::InvalidInput);}
+    let (source,tip)=anchor(repo,oid)?;
+    let kind=if tag {"tags"}else{"heads"};
+    let input=format!("start\0verify {}\0{}\0create refs/{}/{}\0{}\0prepare\0commit\0",source,tip,kind,name,oid);
+    let mut cmd=repository(repo)?;
+    cmd.arg(b"update-ref").arg(b"--stdin").arg(b"-z").arg(b"--no-deref").stdin(Stdio::Pipe);
+    run_input(&cmd,input.as_bytes(),128)?;
+    Ok(())
+}
+
+/// Accept only a complete SHA, a literal branch name, or a literal tag name.
+pub fn comparison_base(repo:&str,name:&str)->Result<String,Error>{
+    if valid_oid(name) {
+        visible_commit(repo,name)?;
+        return Ok(name.to_string());
+    }
+    if !valid_branch(name){return Err(Error::InvalidInput);}
+    if let Ok(oid)=crate::resolve(repo,name){return Ok(oid);}
+    let mut cmd=repository(repo)?;
+    cmd.arg(b"rev-parse").arg(b"--verify").arg(format!("refs/tags/{}^{{commit}}",name).as_bytes());
+    let oid=parse::line(&run(&cmd,65)?)?.to_string();
+    visible_commit(repo,&oid)?;
+    Ok(oid)
+}
+
+/// Return parent IDs and the commit message. Author and subject are also
+/// available through log(), but the full message can span several lines.
+pub fn revision_info(repo:&str,oid:&str)->Result<(Vec<String>,String),Error>{
+    visible_commit(repo,oid)?;
+    let mut cmd=repository(repo)?;
+    cmd.arg(b"show").arg(b"-s").arg(b"--format=%P%x00%B").arg(oid.as_bytes()).arg(b"--");
+    let raw=run(&cmd,MAX_LIST_BYTES)?;
+    let (parents,message)=parse::text(&raw)?.split_once('\0').ok_or(Error::InvalidData)?;
+    let mut ids=Vec::new();
+    for parent in parents.split_whitespace(){
+        if !valid_oid(parent){return Err(Error::InvalidData);}
+        ids.push(parent.to_string());
+    }
+    Ok((ids,message.trim_end().to_string()))
+}
+
+pub fn revision_diff(repo:&str,oid:&str,base:&str)->Result<String,Error>{
+    visible_commit(repo,oid)?;
+    if !base.is_empty(){
+        visible_commit(repo,base)?;
+        return crate::diff(repo,base,oid);
+    }
+    // Root commits need --root. Merge commits default to the first parent.
+    let mut cmd=repository(repo)?;
+    cmd.arg(b"show").arg(b"--format=").arg(b"--root").arg(b"--diff-merges=first-parent")
+        .arg(b"--patch").arg(b"--no-ext-diff").arg(b"--no-textconv").arg(b"--no-color")
+        .arg(b"--no-renames").arg(oid.as_bytes()).arg(b"--");
+    String::from_utf8(run(&cmd,MAX_LIST_BYTES)?).map_err(|_|Error::InvalidData)
+}
+
+pub fn archive(repo:&str,oid:&str,format:&str)->Result<Vec<u8>,Error>{
+    if format!="zip" && format!="tar.gz" {return Err(Error::InvalidInput);}
+    visible_commit(repo,oid)?;
+    let mut cmd=repository(repo)?;
+    cmd.arg(b"archive").arg(format!("--format={}",format).as_bytes())
+        .arg(format!("--prefix=source-{}/",&oid[..8]).as_bytes()).arg(oid.as_bytes()).arg(b"--");
+    // Match the server response budget for Git transfers.
+    run(&cmd,8*1024*1024)
+}

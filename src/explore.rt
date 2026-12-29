@@ -13,9 +13,16 @@ fn image(raw:&[u8])->Option<&'static [u8]> {
     else {None}
 }
 
-pub fn file_tools(en:bool,root:&str,branch:&str,path:&str,raw:&[u8])->(String,String) {
-    let target=format!("{}/explore?ref={}&amp;path={}&amp;mode=",root,branch,url(path));
-    let mut bar=format!(r#"<a href="{0}raw">Raw</a><a href="{0}history">{1}</a><a href="{0}blame">Blame</a>"#,target,s(en,"История","History"));
+pub fn file_tools(en:bool,root:&str,oid:&str,path:&str,raw:&[u8])->(String,String) {
+    let target=format!("{}/explore?sha={}&amp;path={}&amp;mode=",root,oid,url(path));
+    let mut bar=format!(r#"<a href="{0}raw" title="{1}">{1}</a>"#,target,s(en,"Исходник","Raw"));
+    if !raw.contains(&0) && std::str::from_utf8(raw).is_ok(){
+        bar.push_str(&format!(r#"<a href="{0}history" title="{1}">{2}</a><a href="{0}blame" title="{3}">{4}</a>"#,
+            target,s(en,"Коммиты, изменившие файл","Commits that changed this file"),s(en,"История","History"),
+            s(en,"Кто последним изменил каждую строку","Who last changed each line"),s(en,"Авторы строк","Blame")));
+    }else{
+        bar.push_str(&format!(r#"<a href="{}history">{}</a>"#,target,s(en,"История","History")));
+    }
     let mut preview=String::new();
     if image(raw).is_some(){
         preview=format!(r#"<div class="picture"><img src="{}image" alt="{}"></div>"#,target,h(path));
@@ -25,22 +32,23 @@ pub fn file_tools(en:bool,root:&str,branch:&str,path:&str,raw:&[u8])->(String,St
     (bar,preview)
 }
 
-pub fn tools(en:bool,r:&Repo,root:&str,branch:&str,oid:&str)->String{
+pub fn tools(en:bool,r:&Repo,root:&str,branch:&str,oid:&str,snapshot:bool)->String{
     use crate::icons::{icon,tool};
+    let key=if snapshot {"sha"}else{"ref"};
     let mut out=format!(r#"<div class="repo-commands"><form class="finder" action="{}/explore">
-<input type="hidden" name="ref" value="{}"><input type="hidden" name="mode" value="files">
+<input type="hidden" name="{}" value="{}"><input type="hidden" name="mode" value="files">
 <label><button class="search-mode" type="button" aria-pressed="false" aria-label="{}" title="{}">{}</button><input type="search" autocomplete="off" name="q" maxlength="200" placeholder="{}" aria-label="{}"><kbd>T</kbd></label>
-<div class="found" hidden></div></form>"#,root,h(branch),s(en,"Искать по коду","Search code"),s(en,"Искать по коду","Search code"),icon("find"),s(en,"Найти файл","Find file"),s(en,"Найти файл","Find file"));
-    out.push_str(&tool(&format!("{}/explore?ref={}&mode=graph",root,url(branch)),"graph",s(en,"Граф","Graph"),false));
+<div class="found" hidden></div></form>"#,root,key,h(branch),s(en,"Искать по коду","Search code"),s(en,"Искать по коду","Search code"),icon("find"),s(en,"Найти файл","Find file"),s(en,"Найти файл","Find file"));
+    out.push_str(&tool(&format!("{}/explore?{}={}&mode=graph",root,key,url(branch)),"graph",s(en,"Граф","Graph"),false));
     if r.write {
-        out.push_str(&tool(&format!("{}/edit?ref={}&at={}",root,url(branch),oid),"new",s(en,"Новый файл","New file"),false));
+        if !snapshot {out.push_str(&tool(&format!("{}/edit?ref={}&at={}",root,url(branch),oid),"new",s(en,"Новый файл","New file"),false));}
         for (kind,label) in [("branch",s(en,"Создать ветку","Create branch")),("tag",s(en,"Создать тег","Create tag"))] {
             out.push_str(&format!(r#"<details class="ref-menu" name="repo-tools"><summary class="icon-tool" title="{0}" aria-label="{0}">{1}</summary>
 <form class="popup" method="post" action="{2}"><input type="hidden" name="branch" value="{3}"><input type="hidden" name="at" value="{4}">
 <div class="ref-source"><strong>{0}</strong><small title="{3}">{3}</small><code>{5}</code></div>
-<div class="ref-entry"><input name="name" aria-label="{0}" required maxlength="200" autocomplete="off" placeholder="{6}"><button class="primary" name="kind" value="{7}" aria-label="{0}">{8}</button></div></form></details>"#,
+<div class="ref-entry"><input name="name" aria-label="{0}" required maxlength="200" autocomplete="off" placeholder="{6}"><button class="primary" name="kind" value="{7}" aria-label="{0}" title="{0}"><svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 10h12M10 4v12"/></svg></button></div></form></details>"#,
                 label,icon(if kind=="branch" {"new-branch"} else {kind}),h(&mutation_path(&format!("{}/explore",root),r.id)),h(branch),oid,&oid[..8],
-                if kind=="branch"{"feature/task"}else{"v1.0.0"},kind,s(en,"Создать","Create")));
+                if kind=="branch"{"feature/task"}else{"v1.0.0"},if snapshot {format!("snapshot-{}",kind)} else {kind.to_string()}));
         }
     }
     out.push_str(r#"</div><script src="/browse.js" defer></script>"#);
@@ -69,12 +77,16 @@ pub fn browse(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
                 .map_err(access)?.map_err(|_|Error::Conflict)?;
             return go(&root);
         }
-        if kind=="branch" || kind=="tag" {
+        if matches!(kind.as_str(),"branch"|"tag"|"snapshot-branch"|"snapshot-tag") {
+            let tag=kind=="tag" || kind=="snapshot-tag";
             let at=value(&form,"at")?;
             let dest=value(&form,"name")?;
-            v.state.access.with_repo_writer(v.token,&r.owner,&r.name,r.id,||git::create_ref(&store,&dest,&name,&at,kind=="tag"))
+            v.state.access.with_repo_writer(v.token,&r.owner,&r.name,r.id,||{
+                if kind.starts_with("snapshot-"){git::create_at(&store,&dest,&at,tag)}
+                else{git::create_ref(&store,&dest,&name,&at,tag)}
+            })
                 .map_err(access)?.map_err(|_|Error::Conflict)?;
-            if kind=="tag" {return go(&format!("{}/releases",root));}
+            if tag {return go(&format!("{}/releases",root));}
             return go(&format!("{}?ref={}",root,url(&dest)));
         }
         if v.user.name!=r.owner {return Err(Error::Forbidden);}
@@ -110,7 +122,7 @@ pub fn browse(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
     }
     if mode=="rules" && v.user.name==r.owner {
         let title=s(en,"Защита веток","Branch protection");
-        let mut html=format!("<h1>{}</h1><p>{}</p>",title,s(en,"Защищённые ветки принимают изменения только через PR после успешного запуска Actions на его исходном коммите.","Protected branches require a PR with a successful Actions run on the source commit."));
+        let mut html=format!("{}<h1>{}</h1><p>{}</p>",crate::settings::repo_tabs(en,r,"rules"),title,s(en,"Защищённые ветки принимают изменения только через PR после успешного запуска Actions на его исходном коммите.","Protected branches require a PR with a successful Actions run on the source commit."));
         let rules=git::protected_refs(&store).map_err(|_|Error::Internal)?;
         for b in git::branches(&store).map_err(|_|Error::Internal)?{
             let locked=rules.contains(&b.name);
@@ -120,7 +132,21 @@ pub fn browse(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
         }
         return page(v,Some(r),title,&html);
     }
-    let oid=git::resolve(&store,&branch).map_err(|_|Error::NotFound)?;
+    let sha=optional(&fields,"sha")?;
+    let snapshot=!sha.is_empty();
+    let oid=if snapshot {
+        if !optional(&fields,"ref")?.is_empty(){return Err(Error::BadRequest);}
+        git::visible_commit(&store,&sha).map_err(|_|Error::NotFound)?;
+        sha
+    }else{git::resolve(&store,&branch).map_err(|_|Error::NotFound)?};
+    if mode=="archive" {
+        let format=optional(&fields,"format")?;
+        let data=git::archive(&store,&oid,&format).map_err(|_|Error::UnprocessableContent)?;
+        let name=format!("source-{}.{}",&oid[..8],format);
+        return Response::attachment(name.as_bytes(),data);
+    }
+    let key=if snapshot{"sha"}else{"ref"};
+    let selected=if snapshot{&oid}else{&branch};
     if mode=="raw" || mode=="image" {
         let data=git::blob(&store,&oid,&path).map_err(|_|Error::NotFound)?;
         if mode=="image" {
@@ -133,12 +159,15 @@ pub fn browse(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
     }
     let title=match mode.as_str(){
         "graph"=>s(en,"Граф коммитов","Commit graph"), "history"=>s(en,"История файла","File history"),
-        "blame"=>"Blame","code"|"files"=>s(en,"Поиск","Search"), _=>return Err(Error::NotFound),
+        "line"=>s(en,"История строки","Line history"),"blame"=>s(en,"Авторы строк","Blame"),"code"|"files"=>s(en,"Поиск","Search"), _=>return Err(Error::NotFound),
     };
-    let mut html=format!("<h1>{}</h1><p><code>{} {}</code></p>",title,h(&branch),h(&path));
+    let mut html=format!(r#"<h1>{}</h1><script src="/history.js" defer></script>"#,title);
+    if !path.is_empty() {
+        html.push_str(&format!(r#"<p><a href="{}/file?sha={}&amp;path={}">{}</a> · <a href="{}/commits?sha={}"><code>{}</code></a></p>"#,root,oid,url(&path),h(&path),root,oid,&oid[..8]));
+    }
     let search=mode=="files" || mode=="code";
     if search {
-        html.push_str(&format!(r#"<form class="row"><input type="hidden" name="ref" value="{}"><input type="search" name="q" value="{}" maxlength="200" autofocus aria-label="{}"><button name="mode" value="files">{}</button><button name="mode" value="code">{}</button></form>"#,h(&branch),h(&query),title,s(en,"Файлы","Files"),s(en,"Код","Code")));
+        html.push_str(&format!(r#"<form class="row"><input type="hidden" name="{}" value="{}"><input type="search" name="q" value="{}" maxlength="200" autofocus aria-label="{}"><button name="mode" value="files">{}</button><button name="mode" value="code">{}</button></form>"#,key,h(selected),h(&query),title,s(en,"Файлы","Files"),s(en,"Код","Code")));
     }
     let output=if mode=="code" && query.is_empty(){String::new()}else{
         git::explore(&store,&oid,&mode,&path,&query).map_err(|_|Error::UnprocessableContent)?
@@ -155,13 +184,14 @@ pub fn browse(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
             if name.is_empty() || name.chars().any(|c|c.is_control()) || (mode=="files" && !name.to_lowercase().contains(needle.as_str())){continue;}
             let number=pieces.next().unwrap_or("");
             let snippet=pieces.next().unwrap_or("");
-            html.push_str(&format!(r#"<a class="item" href="{}/file?ref={}&amp;path={}#L{}"><b>{}</b><code>{} {}</code></a>"#,
-                root,url(&branch),url(name),h(number),h(name),h(number),h(snippet)));
+            html.push_str(&format!(r#"<a class="item" href="{}/file?{}={}&amp;path={}#L{}"><b>{}</b><code>{} {}</code></a>"#,
+                root,key,url(selected),url(name),h(number),h(name),h(number),h(snippet)));
             count+=1;
             if count==200 || html.len()>1_000_000{html.push_str(s(en,"Уточните запрос","Refine your search"));break;}
         }
         if count==0{html.push_str(s(en,"Нет результатов","No results"));}
-    } else if mode=="graph" {html.push_str(&crate::graph::render(&output,en));}
-    else { html.push_str(&format!("<pre>{}</pre>",h(&output))); }
+    } else if mode=="graph" {html.push_str(&crate::graph::render(&output,en,&root));}
+    else if mode=="blame" { html.push_str(&crate::history::blame(en,&root,&oid,&path,&output)); }
+    else { html.push_str(&crate::history::file_log(v,r,&output)); }
     page(v,Some(r),title,&html)
 }

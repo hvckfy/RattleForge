@@ -11,13 +11,18 @@ pub fn explore(repo:&str,oid:&str,mode:&str,path:&str,query:&str) -> Result<Stri
             cmd.arg(b"grep").arg(b"--no-color").arg(b"--no-textconv").arg(b"-I").arg(b"-n").arg(b"-i")
                 .arg(b"-F").arg(b"-z").arg(b"-e").arg(query.as_bytes()).arg(oid.as_bytes()).arg(b"--");
         },
-        "history" | "blame" if validate::relative(path.as_bytes()) => {
-            if mode=="history" {
-                cmd.arg(b"log").arg(b"--no-patch").arg(b"--follow").arg(b"-100").arg(b"--format=%h  %as  %an  %s");
+        "history" | "blame" | "line" if validate::relative(path.as_bytes()) => {
+            if mode=="line" {
+                let n = query.parse::<u32>().map_err(|_|Error::InvalidInput)?;
+                if n==0 || n>1048576 {return Err(Error::InvalidInput);}
+                cmd.arg(b"log").arg(b"--no-patch").arg(b"-100").arg(b"--format=%H%x00%as%x00%an%x00%s")
+                    .arg(b"-L").arg(format!("{},{}:{}",n,n,path).as_bytes()).arg(oid.as_bytes());
+            } else if mode=="history" {
+                cmd.arg(b"log").arg(b"--no-patch").arg(b"--follow").arg(b"-100").arg(b"--format=%H%x00%as%x00%an%x00%s");
             } else {
-                cmd.arg(b"blame").arg(b"--no-textconv").arg(b"--date=short");
+                cmd.arg(b"blame").arg(b"--no-textconv").arg(b"--root").arg(b"--line-porcelain");
             }
-            cmd.arg(oid.as_bytes()).arg(b"--").arg(path.as_bytes());
+            if mode!="line" {cmd.arg(oid.as_bytes()).arg(b"--").arg(path.as_bytes());}
         },
         "graph" => {
             cmd.arg(b"log").arg(b"--topo-order").arg(b"--no-color").arg(b"--decorate=short").arg(b"--branches")

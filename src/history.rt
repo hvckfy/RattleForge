@@ -1,0 +1,371 @@
+//! Repository history and pinned snapshots. Branches are resolved once by
+//! the caller. All subsequent history, file, and archive URLs pin the SHA.
+use crate::i18n::s;
+use crate::views::{base,h,page,url};
+use crate::web::{Reply,Viewer};
+use fang::ApplicationError as Error;
+use fang_sqlite::Value;
+use forge_access::Repo;
+use forge_git as git;
+
+const CLONE:&str=r#"<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 13v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg>"#;
+const COPY:&str=r#"<svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="7" y="7" width="10" height="11" rx="2"/><path d="M4 13H3V2h10v2"/></svg>"#;
+
+fn copy(en:bool,value:&str)->String{
+    format!(r#"<button type="button" class="icon-tool sha-copy" data-copy="{0}" aria-label="{1}" title="{1}" hidden>{2}</button>"#,
+        h(value),s(en,"Копировать","Copy"),COPY)
+}
+
+pub fn header(v:&Viewer,r:&Repo)->String{
+    let en=v.en;
+    let root=base(r);
+    let mut html=format!(r#"<script src="/history.js" defer></script><div class="between"><h1>{}</h1><small>{}</small>
+<details class="clone-menu" name="repo-tools"><summary class="icon-tool" title="{label}" aria-label="{label}">{}</summary><div class="popup">"#,
+        h(&r.name),if r.private{s(en,"Закрытый","Private")}else{s(en,"Внутренний","Internal")},CLONE,label=s(en,"Клонировать","Clone"));
+    for (protocol,remote) in [("HTTPS",format!("{}{}.git",v.state.origin,root)),("SSH",format!("git@{}:{}.git",v.state.ssh_host,&root[1..]))]{
+        html.push_str(&format!(r#"<label>{}<span><input readonly value="{}">{}</span></label>"#,protocol,h(&remote),copy(en,&remote)));
+    }
+    html.push_str(&format!(r#"<a href="/tokens">{}</a></div></details></div>"#,s(en,"Управление доступом","Manage access")));
+    html
+}
+
+pub fn tabs(en:bool,root:&str,oid:&str,files:bool)->String{
+    format!(r#"<div class="snapshot"><a class="snapshot-back" href="{0}/commits">← {1}</a><code title="{2}">{3}</code>{4}
+<div class="tool-group"><a href="{0}/commits?sha={2}" aria-current="{5}">{6}</a><a href="{0}?sha={2}" aria-current="{7}">{8}</a></div>
+<span class="downloads"><a href="{0}/explore?mode=archive&amp;format=zip&amp;sha={2}">ZIP</a>
+<a href="{0}/explore?mode=archive&amp;format=tar.gz&amp;sha={2}">tar.gz</a></span></div>"#,
+        root,s(en,"Коммиты","Commits"),oid,&oid[..8],copy(en,oid),!files,s(en,"Изменения","Changes"),files,s(en,"Файлы","Files"))
+}
+
+fn stamp(epoch:i64)->String{
+    format!(r#"<time data-epoch="{}">{}</time>"#,epoch,epoch)
+}
+
+fn row(en:bool,root:&str,oid:&str,author:&str,subject:&str,date:&str,hint:&str)->String{
+    format!(r#"<div class="history-row"><a href="{0}/commits?sha={1}" class="commit-name"><b>{2}</b><small>{3} · {4}</small></a>
+{5}<a class="history-hash" href="{0}/commits?sha={1}" title="{1}"><code>{6}</code></a>{7}{8}</div>"#,
+        root,oid,h(subject),h(author),date,hint,&oid[..8],copy(en,oid),
+        crate::icons::tool(&format!("{}?sha={}",root,oid),"folder",s(en,"Файлы на момент коммита","Browse this snapshot"),false))
+}
+
+pub fn list(v:&Viewer,r:&Repo,commits:&[git::Commit])->String{
+    let root=base(r);
+    let why=crate::actions::explanations(v,r);
+    let mut html=String::from(r#"<div class="history-list">"#);
+    for c in commits {
+        html.push_str(&row(v.en,&root,&c.oid,&c.author,&c.subject,&stamp(c.timestamp),crate::actions::hint(&why,&c.oid)));
+    }
+    html.push_str("</div>");
+    html
+}
+
+pub fn file_log(v:&Viewer,r:&Repo,raw:&str)->String{
+    let why=crate::actions::explanations(v,r);
+    let root=base(r);
+    let mut html=String::from(r#"<div class="history-list">"#);
+    for line in raw.lines(){
+        let fields:Vec<_>=line.splitn(4,'\0').collect();
+        if let [oid,date,author,subject]=fields.as_slice(){
+            if git::valid_oid(oid){
+                html.push_str(&row(v.en,&root,oid,author,subject,&h(date),crate::actions::hint(&why,oid)));
+            }
+        }
+    }
+    html.push_str("</div>");
+    html
+}
+
+pub fn line_tools(en:bool,root:&str,oid:&str,path:&str)->String{
+    format!(r#"<div class="line-tools" hidden><a data-pin href="{0}/file?sha={1}&amp;path={2}"></a>
+<button type="button" class="copy-lines">{3}</button><a data-track href="{0}/explore?mode=line&amp;sha={1}&amp;path={2}">{4}</a></div>"#,
+        root,oid,url(path),s(en,"Копировать ссылку","Copy link"),s(en,"История строки","Line history"))
+}
+
+pub fn blame(en:bool,root:&str,oid:&str,path:&str,raw:&str)->String{
+    let mut html=String::from(r#"<div class="authors">"#);
+    let mut records=raw.lines();
+    let mut previous="";
+    let target=format!("{}/explore?mode=line&amp;sha={}&amp;path={}",root,oid,url(path));
+    while let Some(header)=records.next(){
+        let mut fields=header.split_whitespace();
+        let id=fields.next().unwrap_or("");
+        let number=fields.nth(1).unwrap_or("");
+        if !git::valid_oid(id) || number.parse::<u32>().is_err(){break;}
+        let mut author="";
+        let mut subject="";
+        for entry in records.by_ref(){
+            if let Some(text)=entry.strip_prefix('\t'){
+                let meta=if previous==id{String::new()}else{
+                    format!(r#"<a href="{}/commits?sha={}" title="{}"><code>{}</code> {}</a>"#,root,id,h(subject),&id[..8],h(author))
+                };
+                html.push_str(&format!(r#"<div id="L{0}"><span>{1}</span><a href="{2}&amp;q={0}" title="{3}">{0}</a><code>{4}</code></div>"#,
+                    number,meta,target,s(en,"История строки","Line history"),h(text)));
+                previous=id;
+                break;
+            }
+            if let Some(value)=entry.strip_prefix("author "){author=value;}
+            if let Some(value)=entry.strip_prefix("summary "){subject=value;}
+        }
+        if html.len()>3_000_000{html.push_str(s(en,"Список сокращён","List truncated"));break;}
+    }
+    html.push_str("</div>");
+    html
+}
+
+pub fn related(v:&Viewer,r:&Repo,oid:&str,pr:i64)->String{
+    let Ok(mut db)=forge_work::open(&v.state.db) else{return String::new();};
+    let root=base(r);
+    let mut html=String::new();
+    let params=[Value::Text(oid.to_string()),Value::Integer(pr),Value::Integer(r.id),Value::Integer(v.user.id)];
+    // Use the viewer's repository grant, even for direct links. Only show
+    // metadata for this project and never select run logs or credentials.
+    let rows=db.query("WITH allowed AS (SELECT id,? AS revision,? AS proposal FROM rf_visible WHERE id=? AND viewer_id=?),
+        latest AS (SELECT j.id,j.state FROM rf_runs j JOIN allowed a ON j.repo_id=a.id AND j.oid=a.revision ORDER BY j.id DESC LIMIT 6)
+        SELECT 'actions',id,state FROM latest
+        UNION ALL SELECT 'issues',l.issue,'' FROM rf_board_links l JOIN allowed a ON l.repo=a.id
+          AND l.linked=1 AND (l.oid=a.revision OR (a.proposal>0 AND l.pr=a.proposal))
+        UNION ALL SELECT 'pulls',p.number,p.title FROM rf_pulls p JOIN allowed a
+          ON p.repo_id=a.id AND p.head_oid=a.revision AND p.number<>a.proposal
+        UNION ALL SELECT 'releases',t.id,t.tag FROM rf_releases t JOIN allowed a ON t.repo_id=a.id AND t.oid=a.revision
+        ORDER BY 2 DESC LIMIT 16",&params);
+    if let Ok(rows)=rows{
+        for row in rows{
+            if let [Value::Text(kind),Value::Integer(n),Value::Text(label)]=row.as_slice(){
+                let caption=match kind.as_str(){
+                    "actions"=>"CI","issues"=>s(v.en,"Задача","Issue"),"pulls"=>"PR","releases"=>s(v.en,"Релиз","Release"),_=>continue,
+                };
+                let suffix=if kind=="releases"{String::new()}else{format!("/{}",n)};
+                html.push_str(&format!(r#"<a href="{}/{}{}">{} #{} {}</a>"#,root,kind,suffix,caption,n,h(label)));
+            }
+        }
+    }
+    if html.is_empty(){html}else{format!(r#"<div class="related">{}</div>"#,html)}
+}
+
+fn images(en:bool,root:&str,old:&str,new:&str,path:&str)->String{
+    let extension=path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if !matches!(extension.as_str(),"png"|"gif"|"webp"|"jpg"|"jpeg"){return String::new();}
+    let mut out=String::from(r#"<div class="image-compare">"#);
+    for (oid,label) in [(old,s(en,"До","Before")),(new,s(en,"После","After"))]{
+        if oid.is_empty(){continue;}
+        out.push_str(&format!(r#"<figure><figcaption>{}</figcaption><img loading="lazy" src="{}/explore?mode=image&amp;sha={}&amp;path={}" alt="{}"></figure>"#,label,root,oid,url(path),h(path)));
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn patch(en:bool,root:&str,old:&str,new:&str,raw:&str)->String{
+    if raw.is_empty(){
+        return format!("<p>{}</p>",s(en,"Нет изменений.","No changes."));
+    }
+    let mut out=String::new();
+    let mut file="";
+    let mut sections=0;
+    let mut added=0;
+    let mut deleted=0;
+    let mut in_hunk=false;
+    let mut add_file=false;
+    let mut del_file=false;
+    let mut rows=raw.lines().enumerate().peekable();
+    while let Some((i,line))=rows.next(){
+        if line.starts_with("diff --git ") {
+            if sections>0 {out.push_str("</pre></details>");}
+            sections+=1;
+            in_hunk=false;
+            let next=rows.peek().map(|(_,text)|*text).unwrap_or("");
+            add_file=next.starts_with("new file mode ");
+            del_file=next.starts_with("deleted file mode ");
+            file="";
+            if let Some(paths)=line.strip_prefix("diff --git a/"){
+                if let Some((a,b))=paths.split_once(" b/"){
+                    if a==b{file=b;}
+                }
+            }
+            let target=if del_file{old}else{new};
+            out.push_str(&format!(r#"<details class="patch" id="D{}" open><summary>{}"#,i+1,h(if file.is_empty(){line}else{file})));
+            if !target.is_empty() && !file.is_empty(){
+                out.push_str(&format!(r#"<a href="{}/file?sha={}&amp;path={}">{}</a>"#,
+                    root,target,url(file),if del_file{s(en,"До удаления","Before deletion")}else{s(en,"Открыть файл","Browse file")}));
+            }
+            out.push_str("</summary><pre>");
+            continue;
+        }
+        if sections==0 {continue;}
+        if line.starts_with("@@ "){in_hunk=true;}
+        let class=if line.starts_with("@@ "){"range"}
+            else if in_hunk && line.starts_with('+'){added+=1;"ins"}
+            else if in_hunk && line.starts_with('-'){deleted+=1;"rm"}
+            else if in_hunk {""} else {"meta"};
+        out.push_str(&format!(r#"<span id="D{}" class="{}">{}</span>"#,i+1,class,h(line)));
+        if !in_hunk && line.starts_with("Binary files ") && sections<=8 {
+            let comparison=images(en,root,if add_file{""}else{old},if del_file{""}else{new},file);
+            if !comparison.is_empty(){out.push_str("</pre>");out.push_str(&comparison);out.push_str("<pre>");}
+        }
+        if out.len()>3_000_000 {
+            out.push_str(s(en,"Сравнение сокращено","Comparison truncated"));
+            break;
+        }
+    }
+    if sections>0 {out.push_str("</pre></details>");}
+    format!(r#"<div class="delta">{} {} <b>+{}</b> <b>−{}</b></div>{}"#,s(en,"Файлов","Files"),sections,added,deleted,out)
+}
+
+pub fn detail(v:&Viewer,r:&Repo,store:&str,oid:&str,compare:&str)->Reply{
+    let en=v.en;
+    let root=base(r);
+    let (parents,message)=git::revision_info(store,oid).map_err(|_|Error::NotFound)?;
+    let against=if compare.is_empty(){String::new()}else{
+        git::comparison_base(store,compare).map_err(|_|Error::NotFound)?
+    };
+    let old=if against.is_empty(){parents.first().map(|p|p.as_str()).unwrap_or("")}else{against.as_str()};
+    let mut html=header(v,r);
+    html.push_str(&tabs(en,&root,oid,false));
+    let log=git::log(store,oid,1).map_err(|_|Error::UnprocessableContent)?;
+    let c=log.first().ok_or(Error::NotFound)?;
+    let why=crate::actions::explanations(v,r);
+    html.push_str(&format!(r#"<section class="commit-note"><h2>{}</h2><small>{} · {}</small> {}"#,
+        h(&c.subject),h(&c.author),stamp(c.timestamp),crate::actions::hint(&why,oid)));
+    if let Some((_,body))=message.split_once("\n\n"){
+        html.push_str(&format!("<pre>{}</pre>",h(body)));
+    }
+    if !parents.is_empty(){
+        html.push_str(&format!(r#"<div class="parents"><small>{}</small>"#,s(en,"Родители","Parents")));
+        for id in parents.iter().take(32){
+            html.push_str(&format!(r#"<a href="{}/commits?sha={}"><code>{}</code></a>"#,root,id,&id[..8]));
+        }
+        html.push_str("</div>");
+    }
+    html.push_str("</section>");
+    html.push_str(&related(v,r,oid,0));
+    html.push_str(&crate::actions::benchmarks(v,r,oid,0));
+    html.push_str(&format!(r#"<form class="compare" action="{}/commits"><input type="hidden" name="sha" value="{}">
+<label>{}<input name="base" autocomplete="off" placeholder="{}" value="{}" maxlength="1024"></label>
+<button>{}</button></form>"#,root,oid,s(en,"Сравнить с","Compare with"),s(en,"Ветка, тег или SHA","Branch, tag or SHA"),h(compare),s(en,"Сравнить","Compare")));
+    if !against.is_empty(){
+        html.push_str(&format!(r#"<div class="parents"><code>{}</code> → <code>{}</code>
+<a href="{}/commits?sha={}&amp;base={}">⇄ {}</a><a href="{}/commits?sha={}">{}</a></div>"#,
+            &against[..8],&oid[..8],root,against,oid,s(en,"Поменять местами","Swap"),root,oid,s(en,"Сбросить","Reset")));
+    }
+    match git::revision_diff(store,oid,&against){
+        Ok(diff)=>html.push_str(&patch(en,&root,old,oid,&diff)),
+        Err(git::Error::Limit)|Err(git::Error::InvalidData)=>html.push_str(s(en,
+            "<p>Сравнение больше 1 МиБ или содержит не UTF-8. Откройте файлы снимка или используйте git diff.</p>",
+            "<p>Comparison exceeds 1 MiB or is not UTF-8. Browse the snapshot or use git diff.</p>")),
+        Err(_)=>return Err(Error::UnprocessableContent),
+    }
+    page(v,Some(r),s(en,"Коммит","Commit"),&html)
+}
+
+pub const JS:&str=r##"(()=>{
+const en=document.documentElement.lang==='en';
+for(const el of document.querySelectorAll('time[data-epoch]')){
+ const d=new Date(Number(el.dataset.epoch)*1000);
+ if(!Number.isFinite(+d))continue;
+ el.dateTime=d.toISOString();el.title=d.toLocaleString();
+ el.textContent=d.toLocaleDateString(en?'en-GB':'ru-RU',{year:'numeric',month:'short',day:'numeric'});
+}
+async function copy(button,value){
+ try{
+   await navigator.clipboard.writeText(value);
+   const original=button.title;
+   button.title=en?'Copied':'Скопировано';button.classList.add('copied');
+   setTimeout(()=>{button.classList.remove('copied');button.title=original},1400);
+ }catch{window.prompt(en?'Copy':'Копировать',value)}
+}
+for(const button of document.querySelectorAll('.sha-copy')){
+ button.hidden=false;button.onclick=()=>copy(button,button.dataset.copy)
+}
+for(const img of document.querySelectorAll('.image-compare img')){
+ img.addEventListener('error',()=>img.closest('figure').hidden=true)
+}
+const source=document.querySelector('.source code'), tools=document.querySelector('.line-tools');
+if(!source || !tools || !source.children.length)return;
+const pin=tools.querySelector('[data-pin]'), track=tools.querySelector('[data-track]');
+const tracked=new URL(track.href);
+let anchor=0;
+function select(){
+ for(const row of source.querySelectorAll('.pinned'))row.classList.remove('pinned');
+ const m=/^#L(\d+)(?:-L?(\d+))?$/.exec(location.hash);
+ tools.hidden=true;
+ if(!m)return;
+ const start=Number(m[1]),end=Number(m[2]||m[1]);
+ if(!Number.isInteger(start)||start<1||start>end||end>source.children.length)return;
+ if(!anchor)anchor=start;
+ for(let i=start-1;i<end;i++)source.children[i].classList.add('pinned');
+ pin.hash=location.hash;pin.textContent=location.hash.slice(1);
+ tracked.searchParams.set('q',String(start));track.href=tracked.href;
+ track.hidden=end!==start;tools.hidden=false;
+}
+tools.querySelector('.copy-lines').onclick=e=>copy(e.currentTarget,pin.href);
+source.addEventListener('click',e=>{
+ const row=e.target.closest('span[id^="L"]');
+ if(!row||e.clientX-row.getBoundingClientRect().left>62)return;
+ const n=Number(row.id.slice(1));
+ if(!e.shiftKey||!anchor)anchor=n;
+ const id=anchor===n?'#L'+n:'#L'+Math.min(anchor,n)+'-L'+Math.max(anchor,n);
+ history.replaceState(null,'',id);select();
+});
+function follow(){
+ select();
+ if(location.hash.includes('-L'))source.querySelector('.pinned')?.scrollIntoView({block:'center'});
+}
+window.addEventListener('hashchange',follow);follow();
+})();"##;
+
+pub const CSS:&str=r##"
+.clone-menu summary{color:var(--link);background:var(--hover)}
+.clone-menu .popup{width:min(420px,calc(100vw - 32px));font-size:13px}
+.clone-menu label span,.snapshot,.parents,.related,.delta,.line-tools,.history-row,.compare,.compare label{display:flex;align-items:center;gap:8px}
+.clone-menu input{font:12px var(--mono);min-width:0}
+.clone-menu label span input{flex:1}
+.history-list{border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.history-row{gap:6px;padding:10px 12px}
+.history-row+.history-row{border-top:1px solid var(--line)}
+.history-row:hover{background:var(--hover)}
+.history-row a.commit-name{display:grid;min-width:0;gap:4px;flex:1;color:var(--ink)}
+.history-row b,.history-row small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.history-row a.commit-name:hover,.revision:hover{color:var(--link);text-decoration:none}
+.history-row .icon-tool,.icon-tool.sha-copy{min-height:28px;width:28px;height:28px;padding:3px}
+.sha-copy[hidden],.line-tools[hidden],.line-tools a[hidden]{display:none}
+.sha-copy.copied,.copy-lines.copied{color:var(--link);background:var(--hover)}
+.history-hash,.snapshot code,.parents code{font:12px var(--mono)}
+a.revision{color:var(--ink)}
+.snapshot,.parents,.related,.delta,.compare{flex-wrap:wrap;font-size:13px;margin:14px 0}
+.snapshot{padding:9px 0;border-bottom:1px solid var(--line)}
+.snapshot .tool-group{gap:0}
+.snapshot .tool-group a,.related a{border-radius:5px;padding:5px 10px;color:var(--sub)}
+.snapshot .tool-group a[aria-current=true],.related a{background:var(--hover);color:var(--link)}
+.downloads{margin-left:auto;display:flex;gap:12px}
+.related a{overflow-wrap:anywhere;max-width:100%}
+.parents{margin:8px 0}
+.commit-note h2{margin-bottom:5px;overflow-wrap:anywhere}
+.commit-note pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:0;background:transparent}
+.compare label{white-space:nowrap;font-weight:500;max-width:100%;margin:0}
+.compare input,.compare button,.line-tools button{min-height:32px;padding:5px 9px;font-size:13px}
+.compare input{width:min(260px,45vw)}
+.delta b:first-child{color:light-dark(#116330,#7ee3ad)}.delta b:last-child{color:light-dark(#a11d2e,#ff8795)}
+.patch{border:1px solid var(--line);border-radius:7px;overflow:hidden;margin:12px 0}
+.patch summary{padding:9px 12px;cursor:pointer;background:var(--panel);overflow-wrap:anywhere;font:13px var(--mono)}
+.patch summary a{float:right;font:12px var(--mono);margin-left:8px}.patch:target summary{background:var(--hover)}
+.patch pre{margin:0;padding:0;background:transparent;border-radius:0;font:13px/1.6 var(--mono)}
+.patch pre span{display:block;width:max-content;min-width:100%;min-height:1.6em;padding:0 12px}
+.patch .ins{background:light-dark(#dcfce7,#143128)}
+.patch .rm{background:light-dark(#ffe4e6,#40242d)}
+.patch .meta{color:var(--sub)}
+.patch .range,.patch span:target{color:var(--link);background:var(--hover)}
+.image-compare{display:flex;flex-wrap:wrap;gap:12px;justify-content:center}
+.image-compare figure{margin:12px;flex:1;min-width:180px}
+.image-compare figcaption{color:var(--sub);margin-bottom:8px}
+.image-compare img{max-width:100%;max-height:440px}
+.authors{overflow:auto;max-height:75vh;border:1px solid var(--line);border-radius:7px}
+.authors>div{display:grid;grid-template-columns:220px 6ch auto;width:max-content;min-width:100%;font:13px/1.65 var(--mono)}
+.authors>div:hover,.authors>div:target{background:var(--hover)}
+.authors span,.authors>div>a{padding:0 9px;background:var(--panel);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.authors>div>a{text-align:right;color:var(--sub)}
+.authors>div>code{white-space:pre;padding:0 12px}
+.source span:before{cursor:pointer}
+.file-frame:has(pre.source[hidden]) .line-tools{display:none}
+.source span.pinned{background:light-dark(#fff2c2,#534821)}
+.line-tools{padding:6px 12px;flex-wrap:wrap;border-bottom:1px solid var(--line);font-size:13px}
+@media(max-width:600px){.history-row{padding:8px 6px;gap:3px}.history-hash code{font-size:11px}.authors>div{grid-template-columns:130px 6ch auto}.snapshot{gap:5px}}
+"##;

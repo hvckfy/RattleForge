@@ -54,18 +54,107 @@ pub fn merge(repo: &str, base_ref: &str, base_oid: &str, head_ref: &str, head_oi
     if !is_ancestor(repo, base_oid, head_oid)? { return Err(Error::Git); }
     if predicate(&compare(repo, base_oid, head_oid, true)?)? { return Err(Error::InvalidInput); }
 
+    advance(repo,base_ref,base_oid,head_ref,head_oid,head_oid)
+}
+
+fn advance(repo:&str,base_ref:&str,base_oid:&str,head_ref:&str,head_oid:&str,result:&str)->Result<(),Error>{
     // Both old values are compared under Git's ref locks. A truncated
     // transaction ending before "commit" aborts. -z keeps refnames literal.
     let transaction = format!(
         "start\0verify refs/heads/{}\0{}\0update refs/heads/{}\0{}\0{}\0prepare\0commit\0",
-        head_ref, head_oid, base_ref, head_oid, base_oid,
+        head_ref, head_oid, base_ref, result, base_oid,
     );
     let mut cmd = repository(repo)?;
     cmd.env(b"GIT_COMMITTER_NAME", b"RattleForge")
         .env(b"GIT_COMMITTER_EMAIL", b"forge@localhost")
         .arg(b"update-ref").arg(b"--stdin").arg(b"-z").arg(b"--no-deref")
-        .arg(b"-m").arg(b"RattleForge fast-forward").stdin(Stdio::Pipe);
+        .arg(b"-m").arg(b"RattleForge merge").stdin(Stdio::Pipe);
     let result = run_input(&cmd, transaction.as_bytes(), 128)?;
     if result.as_slice() != b"start: ok\nprepare: ok\ncommit: ok\n" { return Err(Error::InvalidData); }
     Ok(())
+}
+
+fn object(cmd:&Command)->Result<String,Error>{
+    let value=crate::parse::line(&run(cmd,65)?)?.to_string();
+    if !valid_oid(&value) {return Err(Error::InvalidData);}
+    Ok(value)
+}
+
+fn merged_tree(repo:&str,base:&str,head:&str,parent:&str)->Result<String,Error>{
+    let mut cmd=repository(repo)?;
+    cmd.arg(b"merge-tree").arg(b"--write-tree");
+    if !parent.is_empty() {cmd.arg(format!("--merge-base={}",parent).as_bytes());}
+    cmd.arg(base.as_bytes()).arg(head.as_bytes());
+    // On conflicts Git exits non-zero, no tree from stdout is accepted.
+    object(&cmd)
+}
+
+fn write_commit(repo:&str,tree:&str,base:&str,second:&str,message:&str,original:&str)->Result<String,Error>{
+    let mut cmd=repository(repo)?;
+    cmd.arg(b"commit-tree").arg(tree.as_bytes()).arg(b"-p").arg(base.as_bytes())
+        .env(b"GIT_COMMITTER_NAME",b"RattleForge").env(b"GIT_COMMITTER_EMAIL",b"forge@localhost")
+        .stdin(Stdio::Pipe);
+    if !second.is_empty(){cmd.arg(b"-p").arg(second.as_bytes());}
+    let mut body=message.to_string();
+    if !original.is_empty(){
+        let mut read=repository(repo)?;
+        read.arg(b"show").arg(b"-s").arg(b"--format=%an%x00%ae%x00%aI%x00%B").arg(original.as_bytes()).arg(b"--");
+        let raw=run(&read,MAX_LIST_BYTES)?;
+        let mut fields=crate::parse::text(&raw)?.splitn(4,'\0');
+        for key in ["GIT_AUTHOR_NAME","GIT_AUTHOR_EMAIL","GIT_AUTHOR_DATE"]{
+            let value=fields.next().ok_or(Error::InvalidData)?;
+            if value.len()>4096 || value.chars().any(|c|c.is_control()){return Err(Error::InvalidData);}
+            cmd.env(key.as_bytes(),value.as_bytes());
+        }
+        let source=fields.next().ok_or(Error::InvalidData)?;
+        body=source.strip_suffix('\n').unwrap_or(source).to_string();
+    }else{
+        cmd.env(b"GIT_AUTHOR_NAME",b"RattleForge").env(b"GIT_AUTHOR_EMAIL",b"forge@localhost");
+    }
+    let raw=run_input(&cmd,body.as_bytes(),65)?;
+    let result=crate::parse::line(&raw)?;
+    if !valid_oid(result){return Err(Error::InvalidData);}
+    Ok(result.to_string())
+}
+
+// Rebase a short, linear series in the object database. Preserve authors
+// and messages, and leave the contributor's original branch untouched.
+fn replay(repo:&str,base:&str,head:&str)->Result<String,Error>{
+    let mut cmd=repository(repo)?;
+    cmd.arg(b"rev-list").arg(b"--reverse").arg(b"--parents").arg(b"-33")
+        .arg(format!("{}..{}",base,head).as_bytes()).arg(b"--");
+    let raw=run(&cmd,65536)?;
+    let chain=crate::parse::text(&raw)?;
+    if chain.lines().count()>32 {return Err(Error::Limit);}
+    let mut tip=base.to_string();
+    let mut previous=String::new();
+    for row in chain.lines(){
+        let (oid,parent)=row.split_once(' ').ok_or(Error::InvalidInput)?;
+        if !valid_oid(oid) || !valid_oid(parent) || (!previous.is_empty() && parent!=previous) {
+            return Err(Error::InvalidInput);
+        }
+        let tree=merged_tree(repo,&tip,oid,parent)?;
+        tip=write_commit(repo,&tree,&tip,"","",oid)?;
+        previous=oid.to_string();
+    }
+    if previous!=head{return Err(Error::Git);}
+    Ok(tip)
+}
+
+/// Build the complete result before a single compare-and-swap on both tips.
+/// No checkout or rebase state is created in the shared bare repository.
+pub fn merge_as(repo:&str,base_ref:&str,base:&str,head_ref:&str,head:&str,method:&str,title:&str)->Result<(),Error>{
+    if method=="ff" {return merge(repo,base_ref,base,head_ref,head);}
+    if !matches!(method,"merge"|"squash"|"rebase") || !valid_branch(base_ref) || !valid_branch(head_ref)
+        || base_ref==head_ref || title.is_empty() || title.len()>1024 || title.contains('\0')
+        || crate::resolve(repo,base_ref)?!=base || crate::resolve(repo,head_ref)?!=head
+        || is_ancestor(repo,head,base)? {return Err(Error::InvalidInput);}
+    let result=if method=="rebase" {
+        if is_ancestor(repo,base,head)? {head.to_string()} else {replay(repo,base,head)?}
+    }else{
+        let tree=merged_tree(repo,base,head,"")?;
+        write_commit(repo,&tree,base,if method=="merge"{head}else{""},title,"")?
+    };
+    if predicate(&compare(repo,base,&result,true)?)? {return Err(Error::InvalidInput);}
+    advance(repo,base_ref,base,head_ref,head,&result)
 }

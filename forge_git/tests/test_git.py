@@ -56,7 +56,8 @@ def pull_fixture(base, algorithm):
     commit("other", b"other\n", first)
     commit("empty", b"one\n", first)
     commit("large", b"x" * (1 << 20), first)
-    probe("pull", root)
+    orphan = git(repo, "commit-tree", first + "^{tree}", "-m", "Unpublished")
+    probe("pull", root, orphan)
     assert git(repo, "rev-parse", "refs/heads/main") == head
     assert git(repo, "rev-parse", "refs/heads/feature/saved") == head
 

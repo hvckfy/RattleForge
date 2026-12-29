@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! Same-repository reviews of immutable branch snapshots. The caller
+//! Same-repository reviews with pinned line comments. The caller
 //! supplies the authenticated viewer and resolves both branch tips on the
 //! server. All reads and mutations recheck the project's current ACL.
 mod merge;
@@ -10,7 +10,7 @@ mod schema;
 mod tests;
 
 use fang_sqlite::{Connection, Transaction, Value};
-pub use merge::merge;
+pub use merge::{merge,merge_reviewed};
 pub use read::{comments_before, get, list_before};
 pub use schema::install;
 
@@ -40,6 +40,7 @@ pub struct Pull {
     pub head_ref: String,
     pub head_oid: String,
     pub merged: bool,
+    pub closed: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -49,6 +50,8 @@ pub struct Comment {
     /// Zero for general discussion, otherwise a one-based unified diff row.
     pub line: i64,
     pub body: String,
+    pub base_oid: String,
+    pub head_oid: String,
 }
 
 pub fn open(path: &str) -> Result<Connection, Error> {
@@ -67,7 +70,7 @@ fn require_write(tx: &mut Transaction<'_>, viewer: i64, repo: i64) -> Result<(),
 fn locked_pull(tx: &mut Transaction<'_>, viewer: i64, repo: i64, number: i64) -> Result<Pull, Error> {
     if number <= 0 { return Err(Error::Invalid); }
     require_write(tx, viewer, repo)?;
-    let rows = tx.query("SELECT p.number,p.title,u.name,p.base_ref,p.base_oid,p.head_ref,p.head_oid,p.merged
+    let rows = tx.query("SELECT p.number,p.title,u.name,p.base_ref,p.base_oid,p.head_ref,p.head_oid,p.merged,p.closed
         FROM rf_pulls p JOIN rf_users u ON u.id=p.author_id WHERE p.repo_id=? AND p.number=?",
         &[Value::Integer(repo), Value::Integer(number)])?;
     read::pull_row(rows.first().ok_or(Error::Missing)?)
@@ -103,12 +106,88 @@ pub fn create(db: &mut Connection, viewer: i64, repo: i64, title: &str,
 /// A comment always stays attached to the original pair of commit IDs.
 pub fn comment(db: &mut Connection, viewer: i64, repo: i64, number: i64,
     line: i64, body: &str) -> Result<(), Error> {
+    save_comment(db,viewer,repo,number,line,body,None)
+}
+
+fn check_store(repo:i64,store:&str)->Result<(),Error>{
+    if repo<=0 || !store.starts_with('/') || !store.ends_with(format!("/{}.git",repo).as_str()){
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+fn tips(store:&str,p:&Pull)->Result<(String,String),Error>{
+    let base=forge_git::resolve(store,&p.base_ref).map_err(|_|Error::Conflict)?;
+    let head=forge_git::resolve(store,&p.head_ref).map_err(|_|Error::Conflict)?;
+    Ok((base,head))
+}
+
+/// Review the current pair without modifying state on GET. If either ref has
+/// been deleted, leave the original discussion accessible for closing.
+pub fn current(db:&mut Connection,viewer:i64,repo:i64,number:i64,store:&str)->Result<Pull,Error>{
+    check_store(repo,store)?;
+    let mut p=get(db,viewer,repo,number)?;
+    if !p.merged && !p.closed {
+        if let Ok((base,head))=tips(store,&p){
+            p.base_oid=base;
+            p.head_oid=head;
+        }
+    }
+    Ok(p)
+}
+
+fn save_comment(db:&mut Connection,viewer:i64,repo:i64,number:i64,line:i64,body:&str,
+    reviewed:Option<(&str,&str,&str)>)->Result<(),Error>{
     if line < 0 || line > 1_048_576 || body.len() > BODY_BYTES || body.trim().is_empty() ||
         body.as_bytes().contains(&0) { return Err(Error::Invalid); }
     let mut tx = db.transaction()?;
-    if locked_pull(&mut tx, viewer, repo, number)?.merged { return Err(Error::Conflict); }
-    tx.execute("INSERT INTO rf_pull_comments(repo_id,number,author_id,line,body) VALUES(?,?,?,?,?)",
-        &[Value::Integer(repo), Value::Integer(number), Value::Integer(viewer), Value::Integer(line), text(body)])?;
+    let p=locked_pull(&mut tx,viewer,repo,number)?;
+    if p.merged || p.closed {return Err(Error::Conflict);}
+    let (base,head)=if let Some((store,base,head))=reviewed{
+        let (old,new)=tips(store,&p)?;
+        if old!=base || new!=head{return Err(Error::Conflict);}
+        (old,new)
+    }else{(p.base_oid,p.head_oid)};
+    tx.execute("INSERT INTO rf_pull_comments(repo_id,number,author_id,line,body,base_oid,head_oid) VALUES(?,?,?,?,?,?,?)",
+        &[Value::Integer(repo), Value::Integer(number), Value::Integer(viewer), Value::Integer(line), text(body),
+          text(&base),text(&head)])?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn comment_reviewed(db:&mut Connection,viewer:i64,repo:i64,number:i64,store:&str,
+    base:&str,head:&str,line:i64,body:&str)->Result<(),Error>{
+    check_store(repo,store)?;
+    let p=current(db,viewer,repo,number,store)?;
+    if p.closed || p.merged || p.base_oid!=base || p.head_oid!=head {return Err(Error::Conflict);}
+    if line<0 || (line>0 && line as usize>forge_git::diff(store,base,head).map_err(|_|Error::Git)?.lines().count()){
+        return Err(Error::Invalid);
+    }
+    save_comment(db,viewer,repo,number,line,body,Some((store,base,head)))
+}
+
+pub fn close(db:&mut Connection,viewer:i64,repo:i64,number:i64)->Result<(),Error>{
+    close_pair(db,viewer,repo,number,None)
+}
+
+pub fn close_current(db:&mut Connection,viewer:i64,repo:i64,number:i64,store:&str)->Result<(),Error>{
+    check_store(repo,store)?;
+    close_pair(db,viewer,repo,number,Some(store))
+}
+
+fn close_pair(db:&mut Connection,viewer:i64,repo:i64,number:i64,store:Option<&str>)->Result<(),Error>{
+    let mut tx=db.transaction()?;
+    let mut p=locked_pull(&mut tx,viewer,repo,number)?;
+    if p.merged {return Err(Error::Conflict);}
+    if !p.closed {
+        if let Some(path)=store{
+            if let Ok((base,head))=tips(path,&p){
+                if base!=head {p.base_oid=base;p.head_oid=head;}
+            }
+        }
+        tx.execute("UPDATE rf_pulls SET closed=1,base_oid=?,head_oid=? WHERE repo_id=? AND number=?",
+            &[text(&p.base_oid),text(&p.head_oid),Value::Integer(repo),Value::Integer(number)])?;
+    }
     tx.commit()?;
     Ok(())
 }

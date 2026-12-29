@@ -98,7 +98,7 @@ pub fn members(v: &Viewer, repo: &Repo, req: &Request, post: bool) -> Reply {
         crate::i18n::s(en,"Внутренний репозиторий: все вошедшие пользователи могут читать его. Удаление участника отзывает его явные права, но не этот общий доступ.",
             "Internal repository: all signed-in users can read it. Removing a member revokes their explicit permissions, not this shared access.")
     };
-    let mut body = format!(r#"<h1>{}</h1><p>{}</p>
+    let mut body = format!(r#"{}<h1>{}</h1><p>{}</p>
 <section class="surface"><h2>{}</h2><p>{}</p>
 <form class="row member-tools" method="post" action="{}">
 <input type="hidden" name="action" value="add"><label>{}<input name="member" required maxlength="39" pattern="[a-z0-9][a-z0-9_-]{{0,38}}" autocomplete="off"></label>{}
@@ -107,7 +107,7 @@ pub fn members(v: &Viewer, repo: &Repo, req: &Request, post: bool) -> Reply {
 <form class="row member-tools" method="post" action="{}"><input type="hidden" name="action" value="invite">{}<button>{}</button></form>
 </details>{}</section>
 <h2>{}</h2><div class="item"><b><a href="{}">{}</a></b><small>{}</small></div>"#,
-        title, visibility, crate::i18n::s(en,"Добавить участника","Add a member"),
+        crate::settings::repo_tabs(en,repo,"members"), title, visibility, crate::i18n::s(en,"Добавить участника","Add a member"),
         crate::i18n::s(en,"Введите логин уже зарегистрированного пользователя и выберите права.","Enter the username of an existing account and choose its access."),
         target, crate::i18n::s(en,"Логин","Username"), member_role(en,false), crate::i18n::s(en,"Добавить","Add"),
         crate::i18n::s(en,"Или создать ссылку-приглашение","Or create an invitation link"),
@@ -203,7 +203,7 @@ fn directory(en: bool,store: &str, oid: &str, path: &str, root: &str, branch: &s
                     h(&entry.name), &entry.oid[..8], ui_0=crate::i18n::s(en,"Подмодуль","Submodule")));
                 continue;
             }
-            out.push_str(&format!(r#"<a class="item" href="{}{}?ref={}&amp;path={}">{}<b>{}</b><code>{}</code></a>"#,
+            out.push_str(&format!(r#"<a class="item" href="{}{}?{}&amp;path={}">{}<b>{}</b><code>{}</code></a>"#,
                 root, if folder { "" } else { "/file" }, branch, target,
                 crate::icons::icon(if folder { "folder" } else { crate::icons::kind(&entry.name, &entry.mode) }),
                 h(&entry.name), &entry.oid[..8]));
@@ -232,14 +232,17 @@ pub fn browse(v: &Viewer, repo: &Repo, req: &Request, route: &str) -> Reply {
     let history = route.ends_with("/commits");
     let file = route.ends_with("/file");
     let title = if history { crate::i18n::s(en, "Коммиты", "Commits") } else { crate::i18n::s(en, "Код", "Code") };
-    let mut body = format!(r#"<div class="between"><h1>{}</h1><small>{}</small>
-<details name="repo-tools"><summary class="btn primary">{ui_0}</summary><div class="popup">
-<label>HTTPS<input readonly value="{}{}.git"></label>
-<label>SSH<input readonly value="git@{}:{}.git"></label><a href="/tokens">{ui_1}</a></div></details></div>"#,
-        h(&repo.name), if repo.private { crate::i18n::s(en, "Закрытый", "Private") } else { crate::i18n::s(en, "Внутренний", "Internal") }, h(&v.state.origin), root,
-        h(v.state.origin[8..].split(':').next().ok_or(Error::Internal)?), &root[1..], ui_0=crate::i18n::s(en,"Клонировать","Clone"), ui_1=crate::i18n::s(en,"Управление доступом","Manage access"));
-
-    let branches = git::branches(&store).map_err(failure)?;
+    let sha=optional(&params,"sha")?;
+    let snapshot=!sha.is_empty();
+    if snapshot && !requested.is_empty(){return Err(Error::BadRequest);}
+    if history && snapshot {
+        return crate::history::detail(v,repo,&store,&sha,&optional(&params,"base")?);
+    }
+    let mut body=crate::history::header(v,repo);
+    let branches=if snapshot {
+        git::visible_commit(&store,&sha).map_err(|_|Error::NotFound)?;
+        vec![git::Branch{name:sha.clone(),oid:sha.clone()}]
+    }else{git::branches(&store).map_err(failure)?};
     let default = git::default_branch(&store).map_err(failure)?;
     if branches.is_empty() {
         body.push_str(crate::i18n::s(en, "<h2>Пока нет веток</h2>", "<h2>No branches yet</h2>"));
@@ -263,6 +266,11 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
     };
     let branch = url(&current.name);
     let oid = &current.oid;
+    let selector=if snapshot {format!("sha={}",oid)} else {format!("ref={}",branch)};
+    if snapshot {
+        body.push_str(&crate::history::tabs(en,&root,oid,true));
+        body.push_str(r#"<div class="repo-tools">"#);
+    }else{
 
     let view = if history { "/commits" } else if file { "/file" } else { "" };
     body.push_str(&format!(r#"<div class="repo-tools"><details class="branch-menu" name="repo-tools"><summary class="btn">{}<span class="sr-only">{ui_0}: </span><span>{}</span><b aria-hidden="true">⌄</b></summary>
@@ -283,20 +291,19 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
     body.push_str(&crate::icons::tool(&format!("{}?ref={}",root,branch),"folder",crate::i18n::s(en, "Файлы", "Files"),!history));
     body.push_str(&crate::icons::tool(&format!("{}/commits?ref={}",root,branch),"history",crate::i18n::s(en, "История", "History"),history));
     body.push_str("</div>");
-    body.push_str(&crate::explore::tools(en,repo,&root,&current.name,oid));
+    }
+    body.push_str(&crate::explore::tools(en,repo,&root,&current.name,oid,snapshot));
     body.push_str("</div>");
     if history {
         body.push_str(crate::i18n::s(en, "<h2>Последние коммиты</h2>", "<h2>Recent commits</h2>"));
-        for commit in git::log(&store, oid, 100).map_err(failure)? {
-            body.push_str(&format!(r#"<div class="item"><b>{}</b><span>{}</span><code title="{}">{}</code></div>"#,
-                h(&commit.subject), h(&commit.author), commit.oid, &commit.oid[..8]));
-        }
+        let commits=git::log(&store,oid,100).map_err(failure)?;
+        body.push_str(&crate::history::list(v,repo,&commits));
         return page(v, Some(repo), title, &body);
     }
 
     let mut trail = String::new();
-    body.push_str(&format!(r#"<div class="path-trail" role="navigation" aria-label="{ui_0}"><a href="{}?ref={}">{}</a>"#,
-        root,branch,h(&repo.name), ui_0=crate::i18n::s(en,"Путь к файлу","File path")));
+    body.push_str(&format!(r#"<div class="path-trail" role="navigation" aria-label="{ui_0}"><a href="{}?{}">{}</a>"#,
+        root,selector,h(&repo.name), ui_0=crate::i18n::s(en,"Путь к файлу","File path")));
     if !path.is_empty() {
         let mut parts = path.split('/').peekable();
         while let Some(part) = parts.next() {
@@ -306,7 +313,7 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
             if parts.peek().is_none() {
                 body.push_str(&format!("<strong aria-current=\"page\">{}</strong>",h(part)));
             } else {
-                body.push_str(&format!(r#"<a href="{}?ref={}&amp;path={}">{}</a>"#,root,branch,url(&trail),h(part)));
+                body.push_str(&format!(r#"<a href="{}?{}&amp;path={}">{}</a>"#,root,selector,url(&trail),h(part)));
             }
         }
     }
@@ -317,19 +324,22 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
                 let lines = raw.iter().filter(|b| **b == 10).count() + if raw.is_empty() || raw.ends_with(b"\n") { 0 } else { 1 };
                 body.push_str(&format!(r#"<div class="file-frame"><div class="file-bar"><b>{}</b><small>{} {} · {} B</small>"#,
                     h(path.rsplit_once('/').map(|(_,name)| name).unwrap_or(path.as_str())), crate::i18n::s(en,"Строк","Lines"), lines, raw.len()));
-                let (bar,picture)=crate::explore::file_tools(en,&root,&branch,&path,&raw);
+                let (bar,picture)=crate::explore::file_tools(en,&root,oid,&path,&raw);
                 body.push_str(&bar);
                 if !raw.contains(&0) && std::str::from_utf8(&raw).is_ok() {
                     body.push_str(&format!(r#"<label class="wrap-source"><input type="checkbox">{}</label>"#, crate::i18n::s(en,"Перенос строк","Wrap lines")));
                 }
-                if repo.write && git::editor_text(&raw) {
+                if repo.write && !snapshot && git::editor_text(&raw) {
                     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
                     if git::tree(&store, oid, parent).map(|list| list.iter().any(|e| e.name == name && e.kind == "blob" && (e.mode == "100644" || e.mode == "100755"))).unwrap_or(false) {
                         body.push_str(&crate::icons::tool(&format!("{}/edit?ref={}&path={}&at={}",root,branch,url(&path),oid),"edit",crate::i18n::s(en, "Редактировать файл", "Edit file"),false));
                     }
                 }
                 body.push_str("</div>");
-                if picture.is_empty() {body.push_str(&preview(en,&raw,false));} else {body.push_str(&picture);}
+                if picture.is_empty() {
+                    body.push_str(&crate::history::line_tools(en,&root,oid,&path));
+                    body.push_str(&preview(en,&raw,false));
+                } else {body.push_str(&picture);}
                 if path.to_ascii_lowercase().ends_with(".md") {body.push_str(&crate::markdown::render(&raw));}
                 body.push_str(r#"</div><script src="/editor.js" defer></script>"#);
             },
@@ -339,10 +349,10 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
         }
     } else {
         if let Some(head) = git::log(&store, oid, 1).map_err(failure)?.first() {
-            body.push_str(&format!(r#"<div class="item latest"><b>{}</b><span>{}</span><code>{}</code></div>"#,
-                h(&head.author), h(&head.subject), &oid[..8]));
+            body.push_str(&format!(r#"<a class="item latest" href="{}/commits?sha={}"><b>{}</b><span>{}</span><code>{}</code></a>"#,
+                root,oid,h(&head.author), h(&head.subject), &oid[..8]));
         }
-        match directory(en,&store, oid, &path, &root, &branch) {
+        match directory(en,&store, oid, &path, &root, &selector) {
             Ok(tree) => body.push_str(&tree),
             Err(Error::NotFound) if !path.is_empty() =>
                 body.push_str(crate::i18n::s(en, "<p>Папка недоступна в этой ветке. Выберите «Файлы», чтобы перейти в корень.</p>", "<p>This directory is not available on this branch. Select Files to return to the root.</p>")),

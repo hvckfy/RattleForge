@@ -11,7 +11,7 @@ fn lane<'a>(lanes:&mut Vec<&'a str>,oid:&'a str)->usize{
 }
 fn x(i:usize)->usize{16+i*16}
 
-pub fn render(raw:&str,en:bool)->String{
+pub fn render(raw:&str,en:bool,root:&str)->String{
     let mut lanes:Vec<&str>=Vec::new();
     let mut rows=String::new();
     for row in raw.lines(){
@@ -35,9 +35,9 @@ pub fn render(raw:&str,en:bool)->String{
         }
         svg.push_str(&format!(r#"<circle class="lane{}" cx="{}" cy="21" r="4.3"/>"#,col%6,x(col)));
         let badge=if refs.is_empty(){String::new()}else{format!(r#"<strong title="{}">{}</strong>"#,h(refs),h(refs))};
-        rows.push_str(&format!(r#"<div class="revision"><svg width="{}" height="42" aria-hidden="true">{}</svg>
-<div class="subject">{}<span title="{}">{}</span></div><small>{}</small><code title="{}">{}</code><time>{}</time></div>"#,
-            x(lanes.len()),svg,badge,h(subject),h(subject),h(author),oid,&oid[..8],h(date)));
+        rows.push_str(&format!(r#"<a class="revision" href="{}/commits?sha={}"><svg width="{}" height="42" aria-hidden="true">{}</svg>
+<div class="subject">{}<span title="{}">{}</span></div><small>{}</small><code title="{}">{}</code><time>{}</time></a>"#,
+            root,oid,x(lanes.len()),svg,badge,h(subject),h(subject),h(author),oid,&oid[..8],h(date)));
         if lanes.len()>64 || rows.len()>2_000_000 {
             rows.push_str(s(en,"Граф сокращён","Graph truncated"));
             break;

@@ -3,17 +3,27 @@
 use crate::Error;
 use fang_sqlite::{Connection, Value};
 
-/// Install after forge_access. One immutable comparison per pull request.
+/// Install after forge_access. Each line comment is pinned to its reviewed commits.
 pub fn install(db: &mut Connection) -> Result<(), Error> {
     let mut tx = db.transaction()?;
     tx.execute("CREATE TABLE IF NOT EXISTS rf_pull_schema(version INTEGER PRIMARY KEY) STRICT", &[])?;
     let versions = tx.query("SELECT version FROM rf_pull_schema", &[])?;
-    if let Some(row) = versions.first() {
-        if versions.len() != 1 || !matches!(row.as_slice(), [Value::Integer(1)]) {
-            return Err(Error::Database);
+    let upgrade=if let Some(row)=versions.first(){
+        if versions.len()!=1 {return Err(Error::Database);}
+        match row.as_slice(){
+            [Value::Integer(2)]=>{tx.commit()?;return Ok(());}
+            [Value::Integer(1)]=>true,
+            _=>return Err(Error::Database),
         }
-        tx.commit()?;
-        return Ok(());
+    }else{false};
+    if upgrade {
+        // ALTER TABLE on STRICT tables can invoke a PRAGMA denied by the
+        // sqlite package. Rebuild both sides of the FK in this transaction.
+        // inbox::install restores notification triggers after migration.
+        tx.execute("CREATE TABLE rf_prev_pulls AS SELECT * FROM rf_pulls",&[])?;
+        tx.execute("CREATE TABLE rf_prev_reviews AS SELECT * FROM rf_pull_comments",&[])?;
+        tx.execute("DROP TABLE rf_pull_comments",&[])?;
+        tx.execute("DROP TABLE rf_pulls",&[])?;
     }
     tx.execute("CREATE TABLE rf_pulls(
         repo_id INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
@@ -24,23 +34,37 @@ pub fn install(db: &mut Connection) -> Result<(), Error> {
         base_oid TEXT NOT NULL CHECK(length(base_oid) IN (40,64)),
         head_ref TEXT NOT NULL,
         head_oid TEXT NOT NULL CHECK(length(head_oid)=length(base_oid)),
+        closed INTEGER NOT NULL DEFAULT 0 CHECK(closed IN (0,1)),
         merged INTEGER NOT NULL DEFAULT 0 CHECK(merged IN (0,1)),
         CHECK(base_ref<>head_ref AND base_oid<>head_oid),
         PRIMARY KEY(repo_id,number)
     ) STRICT", &[])?;
     tx.execute("CREATE UNIQUE INDEX rf_pull_open_comparison
-        ON rf_pulls(repo_id,base_ref,base_oid,head_ref,head_oid) WHERE merged=0", &[])?;
+        ON rf_pulls(repo_id,base_ref,base_oid,head_ref,head_oid) WHERE merged=0 AND closed=0", &[])?;
     tx.execute("CREATE TABLE rf_pull_comments(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         repo_id INTEGER NOT NULL,
         number INTEGER NOT NULL,
         author_id INTEGER NOT NULL REFERENCES rf_users(id),
+        base_oid TEXT NOT NULL,
+        head_oid TEXT NOT NULL,
         line INTEGER NOT NULL CHECK(line>=0),
         body TEXT NOT NULL,
         FOREIGN KEY(repo_id,number) REFERENCES rf_pulls(repo_id,number) ON DELETE CASCADE
     ) STRICT", &[])?;
     tx.execute("CREATE INDEX rf_pull_discussion ON rf_pull_comments(repo_id,number,id)", &[])?;
-    tx.execute("INSERT INTO rf_pull_schema(version) VALUES(1)", &[])?;
+    if upgrade {
+        tx.execute("INSERT INTO rf_pulls(repo_id,number,title,author_id,base_ref,base_oid,head_ref,head_oid,merged)
+            SELECT repo_id,number,title,author_id,base_ref,base_oid,head_ref,head_oid,merged FROM rf_prev_pulls",&[])?;
+        tx.execute("INSERT INTO rf_pull_comments(id,repo_id,number,author_id,line,body,base_oid,head_oid)
+            SELECT c.id,c.repo_id,c.number,c.author_id,c.line,c.body,p.base_oid,p.head_oid FROM rf_prev_reviews c
+            LEFT JOIN rf_pulls p ON c.repo_id=p.repo_id AND c.number=p.number",&[])?;
+        tx.execute("DROP TABLE rf_prev_reviews",&[])?;
+        tx.execute("DROP TABLE rf_prev_pulls",&[])?;
+        tx.execute("UPDATE rf_pull_schema SET version=2 WHERE version=1",&[])?;
+    }else{
+        tx.execute("INSERT INTO rf_pull_schema(version) VALUES(2)", &[])?;
+    }
     tx.commit()?;
     Ok(())
 }

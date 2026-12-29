@@ -7,17 +7,17 @@ pub(crate) fn pull_row(row: &[Value]) -> Result<Pull, Error> {
     match row {
         [Value::Integer(number), Value::Text(title), Value::Text(author),
          Value::Text(base_ref), Value::Text(base_oid), Value::Text(head_ref),
-         Value::Text(head_oid), Value::Integer(merged)] if *merged == 0 || *merged == 1 => Ok(Pull {
+         Value::Text(head_oid), Value::Integer(merged), Value::Integer(closed)] if *merged == 0 || *merged == 1 => Ok(Pull {
             number: *number, title: title.clone(), author: author.clone(),
             base_ref: base_ref.clone(), base_oid: base_oid.clone(),
-            head_ref: head_ref.clone(), head_oid: head_oid.clone(), merged: *merged == 1,
+            head_ref: head_ref.clone(), head_oid: head_oid.clone(), merged: *merged == 1, closed: *closed == 1,
         }),
         _ => Err(Error::Database),
     }
 }
 
 fn range(db: &mut Connection, viewer: i64, repo: i64, low: i64, high: i64) -> Result<Vec<Pull>, Error> {
-    let rows = db.query("SELECT p.number,p.title,u.name,p.base_ref,p.base_oid,p.head_ref,p.head_oid,p.merged
+    let rows = db.query("SELECT p.number,p.title,u.name,p.base_ref,p.base_oid,p.head_ref,p.head_oid,p.merged,p.closed
         FROM rf_visible v LEFT JOIN rf_pulls p ON p.repo_id=v.id AND p.number BETWEEN ? AND ?
         LEFT JOIN rf_users u ON u.id=p.author_id
         WHERE v.viewer_id=? AND v.id=? ORDER BY p.number DESC LIMIT ?",
@@ -51,7 +51,7 @@ pub fn comments_before(db: &mut Connection, viewer: i64, repo: i64, number: i64,
     if number <= 0 || before < 0 { return Err(Error::Invalid); }
     let high = if before == 0 { i64::MAX } else { before - 1 };
     let mut result = Vec::new();
-    let rows = db.query("SELECT p.number,c.id,u.name,c.line,c.body FROM rf_visible v
+    let rows = db.query("SELECT p.number,c.id,u.name,c.line,c.body,c.base_oid,c.head_oid FROM rf_visible v
         LEFT JOIN rf_pulls p ON p.repo_id=v.id AND p.number=?
         LEFT JOIN rf_pull_comments c ON c.repo_id=p.repo_id AND c.number=p.number AND c.id<=?
         LEFT JOIN rf_users u ON u.id=c.author_id
@@ -61,11 +61,11 @@ pub fn comments_before(db: &mut Connection, viewer: i64, repo: i64, number: i64,
     if rows.is_empty() { return Err(Error::Denied); }
     for row in &rows {
         match row.as_slice() {
-            [Value::Null, Value::Null, Value::Null, Value::Null, Value::Null] => return Err(Error::Missing),
-            [Value::Integer(_), Value::Null, Value::Null, Value::Null, Value::Null] => (),
+            [Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null] => return Err(Error::Missing),
+            [Value::Integer(_), Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null] => (),
             [Value::Integer(_), Value::Integer(id), Value::Text(author),
-             Value::Integer(line), Value::Text(body)] => {
-                result.push(Comment { id: *id, author: author.clone(), line: *line, body: body.clone() });
+             Value::Integer(line), Value::Text(body), Value::Text(base), Value::Text(head)] => {
+                result.push(Comment { id: *id, author: author.clone(), line: *line, body: body.clone(), base_oid: base.clone(), head_oid: head.clone() });
             },
             _ => return Err(Error::Database),
         }

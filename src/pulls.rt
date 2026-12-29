@@ -1,8 +1,9 @@
 use crate::views::{base, h, mutation_path, page as render};
-use crate::web::{Reply, Viewer, go, param, value};
+use crate::web::{Reply, Viewer, go, param, value, optional};
 use fang::{ApplicationError as Error, MultipartLimits, Request};
 use forge_access::Repo;
 use forge_pull as pulls;
+use crate::i18n::s;
 
 fn title(en: bool) -> &'static str { crate::i18n::s(en, "Запросы на слияние", "Pull requests") }
 const LINES: usize = 200;
@@ -44,7 +45,7 @@ fn index(v: &Viewer, r: &Repo, store: &str, list: &[pulls::Pull]) -> Reply {
     for p in list {
         html.push_str(&format!(r#"<a class="item" href="{}/{}"><span>#{}</span><b>{}</b>
 <code>{} → {}</code><small>{}</small></a>"#, path, p.number, p.number, h(&p.title), h(&p.head_ref),
-            h(&p.base_ref), if p.merged { crate::i18n::s(en, "Влит", "Merged") } else { crate::i18n::s(en, "Открыт", "Open") }));
+            h(&p.base_ref), if p.merged { crate::i18n::s(en, "Влит", "Merged") } else if p.closed {s(en,"Закрыт","Closed")} else { crate::i18n::s(en, "Открыт", "Open") }));
     }
     if let Some(last) = list.last() {
         if list.len() == pulls::PAGE_SIZE && last.number > 1 {
@@ -66,15 +67,15 @@ fn number(req: &Request, key: &[u8]) -> Result<usize, Error> {
     Ok(n as usize)
 }
 
-fn changes(en: bool, html: &mut String, path: &str, diff: &str, offset: usize, selected: usize) {
+fn changes(en: bool, html: &mut String, path: &str, diff: &str, offset: usize, selected: usize, p:&pulls::Pull) {
     html.push_str(crate::i18n::s(en, r#"<h2>Изменения</h2><pre class="diff">"#, r#"<h2>Changes</h2><pre class="diff">"#));
     let mut more = false;
     for (i, line) in diff.lines().enumerate().skip(offset).take(LINES + 1) {
         if i >= offset + LINES { more = true; break; }
         let class = if i + 1 == selected { "selected" } else if line.starts_with('+') { "add" }
             else if line.starts_with('-') { "del" } else { "" };
-        html.push_str(&format!(r#"<a class="{}" href="{}?from={}&amp;line={}#reply"><span>{}</span>{}</a>"#,
-            class, path, offset, i + 1, i + 1, h(line)));
+        html.push_str(&format!(r#"<a class="{}" href="{}?from={}&amp;line={}&amp;base={}&amp;head={}#reply"><span>{}</span>{}</a>"#,
+            class, path, offset, i + 1, p.base_oid, p.head_oid, i + 1, h(line)));
     }
     html.push_str(r#"</pre><div class="row">"#);
     if offset >= LINES {
@@ -86,13 +87,20 @@ fn changes(en: bool, html: &mut String, path: &str, diff: &str, offset: usize, s
     html.push_str("</div>");
 }
 
-fn discussion(en: bool, html: &mut String, path: &str, thread: &[pulls::Comment], write: bool, selected: usize, repo_id: i64) {
+fn discussion(en: bool, html: &mut String, path: &str, thread: &[pulls::Comment], write: bool, selected: usize, r:&Repo, p:&pulls::Pull) {
     html.push_str(crate::i18n::s(en, "<h2>Обсуждение</h2>", "<h2>Discussion</h2>"));
     for c in thread {
         html.push_str(&format!("<b>{}</b> ", h(&c.author)));
         if c.line > 0 {
-            let from = (c.line as usize - 1) / LINES * LINES;
-            html.push_str(&format!(r#"<a href="{}?from={}&amp;line={}">{ui_0} {}</a>"#, path, from, c.line, c.line, ui_0=crate::i18n::s(en,"Строка","Line")));
+            if c.head_oid!=p.head_oid || c.base_oid!=p.base_oid {
+                html.push_str(&format!(r#"<a href="{}/commits?sha={}&amp;base={}#D{}">{} {} · {} <code>{}</code></a>"#,
+                    base(r),h(&c.head_oid),h(&c.base_oid),c.line,s(en,"Строка","Line"),c.line,
+                    s(en,"прежняя версия","outdated"),h(c.head_oid.get(..8).unwrap_or(""))));
+            }else{
+                let from = (c.line as usize - 1) / LINES * LINES;
+                html.push_str(&format!(r#"<a href="{}?from={}&amp;line={}&amp;base={}&amp;head={}">{} {}</a>"#,
+                    path,from,c.line,p.base_oid,p.head_oid,s(en,"Строка","Line"),c.line));
+            }
         }
         html.push_str(&format!("<pre>{}</pre>", h(&c.body)));
     }
@@ -102,7 +110,7 @@ fn discussion(en: bool, html: &mut String, path: &str, thread: &[pulls::Comment]
         }
         html.push_str(&format!(r#"<form id="reply" class="stack" method="post" action="{}" enctype="multipart/form-data">
 <label>{ui_0}<textarea name="body" rows="4" required maxlength="8192"></textarea></label>
-<button class="primary">{ui_1}</button></form>"#, h(&mutation_path(&format!("{}/comment?line={}", path, selected),repo_id)), ui_0=crate::i18n::s(en,"Комментарий","Comment"), ui_1=crate::i18n::s(en,"Отправить","Send")));
+<button class="primary">{ui_1}</button></form>"#, h(&mutation_path(&format!("{}/comment?line={}&base={}&head={}", path, selected,p.base_oid,p.head_oid),r.id)), ui_0=crate::i18n::s(en,"Комментарий","Comment"), ui_1=crate::i18n::s(en,"Отправить","Send")));
     }
 }
 
@@ -133,35 +141,72 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
     let n = param(req, b"number")?.parse::<i64>().map_err(|_| Error::BadRequest)?;
     if n <= 0 { return Err(Error::BadRequest); }
     let link = format!("{}/pulls/{}", base(r), n);
-    if path.ends_with("/merge") {
-        pulls::merge(&mut db, id, r.id, n, &store).map_err(failure)?;
+    if post && path.ends_with("/close") {
+        pulls::close_current(&mut db,id,r.id,n,&store).map_err(failure)?;
         return go(&link);
     }
-    let p = pulls::get(&mut db, id, r.id, n).map_err(failure)?;
-    let diff = forge_git::diff(&store, &p.base_oid, &p.head_oid).map_err(|_| Error::Conflict)?;
-    let line = number(req, b"line")?;
-    if line > diff.lines().count() { return Err(Error::BadRequest); }
+    if post && path.ends_with("/merge") {
+        let form=req.form_values().map_err(|_|Error::BadRequest)?;
+        let head=optional(&form,"head")?;
+        let old=optional(&form,"base")?;
+        let method=optional(&form,"method")?;
+        if head.is_empty() && old.is_empty() && method.is_empty(){
+            // Backwards-compatible forms refer exclusively to the opening pair.
+            pulls::merge(&mut db,id,r.id,n,&store).map_err(failure)?;
+        }else{
+            pulls::merge_reviewed(&mut db,id,r.id,n,&store,&old,&head,&method).map_err(failure)?;
+        }
+        return go(&link);
+    }
+    let p=pulls::current(&mut db,id,r.id,n,&store).map_err(failure)?;
+    let fields=req.query_values().map_err(|_|Error::BadRequest)?;
+    let old=optional(&fields,"base")?;
+    let head=optional(&fields,"head")?;
+    if (!old.is_empty() || !head.is_empty()) && (old!=p.base_oid || head!=p.head_oid){return Err(Error::Conflict);}
+    let diff=forge_git::diff(&store,&p.base_oid,&p.head_oid);
+    let line=number(req,b"line")?;
+    if line>0 && line>diff.as_ref().map(|text|text.lines().count()).unwrap_or(0){return Err(Error::BadRequest);}
     if post {
         let limits = MultipartLimits { fields: 1, files: 0, field_bytes: 8192, file_bytes: 0, total_bytes: 65536 };
         let mut parts = req.multipart(&limits).map_err(|_| Error::BadRequest)?;
         if parts.len() != 1 || parts[0].name.as_slice() != b"body" { return Err(Error::BadRequest); }
         let part = parts.pop().ok_or(Error::BadRequest)?;
         let text = std::str::from_utf8(&part.data).map_err(|_| Error::BadRequest)?;
-        pulls::comment(&mut db, id, r.id, n, line as i64, text).map_err(failure)?;
+        if old.is_empty() && head.is_empty() {
+            let opened=pulls::get(&mut db,id,r.id,n).map_err(failure)?;
+            if p.base_oid!=opened.base_oid || p.head_oid!=opened.head_oid{return Err(Error::Conflict);}
+        }
+        pulls::comment_reviewed(&mut db,id,r.id,n,&store,&p.base_oid,&p.head_oid,line as i64,text).map_err(failure)?;
         return go(&link);
     }
 
-    let mut html = format!(r#"<h1>#{} · {}</h1><p>{} · <code>{} ({}) → {} ({})</code></p>"#,
-        n, h(&p.title), h(&p.author), h(&p.head_ref), h(&p.head_oid), h(&p.base_ref), h(&p.base_oid));
+    let mut html=format!(r#"<h1>#{} · {}</h1><p>{} · <a href="{}/commits?sha={}">{} <code>{}</code></a> → <a href="{}/commits?sha={}">{} <code>{}</code></a></p>"#,
+        n,h(&p.title),h(&p.author),base(r),p.head_oid,h(&p.head_ref),&p.head_oid[..8],base(r),p.base_oid,h(&p.base_ref),&p.base_oid[..8]);
+    html.push_str(&crate::history::related(v,r,&p.head_oid,n));
+    html.push_str(&crate::actions::benchmarks(v,r,&p.head_oid,0));
     if p.merged {
-        html.push_str(crate::i18n::s(en, "<strong>Влит</strong>", "<strong>Merged</strong>"));
+        html.push_str(s(en, "<strong>Влит</strong>", "<strong>Merged</strong>"));
+    } else if p.closed {
+        html.push_str(s(en,"<strong>Закрыт без слияния</strong>","<strong>Closed without merging</strong>"));
     } else if r.write {
-        html.push_str(&format!(r#"<form action="{}" method="post">
-<button class="primary">{ui_0}</button></form>
-<p>{ui_1}</p>"#, h(&mutation_path(&format!("{}/merge",link),r.id)), ui_0=crate::i18n::s(en,"Влить fast-forward","Fast-forward merge"), ui_1=crate::i18n::s(en,"Обе ветки должны остаться на указанных коммитах. Если ветки изменились, откройте новый запрос.","Both branches must still point to the reviewed commits. Open a new request if either one changes.")));
+        html.push_str(r#"<div class="row review-actions">"#);
+        if matches!(&diff,Ok(text) if !text.is_empty()){
+            html.push_str(&format!(r#"<form class="row" action="{}" method="post">
+<input type="hidden" name="base" value="{}"><input type="hidden" name="head" value="{}">
+<select name="method" aria-label="{}"><option value="ff">Fast-forward</option>
+<option value="merge">Merge commit</option><option value="squash">Squash</option><option value="rebase">Rebase</option></select>
+<button class="primary">{}</button></form>"#,h(&mutation_path(&format!("{}/merge",link),r.id)),p.base_oid,p.head_oid,
+                s(en,"Способ слияния","Merge method"),s(en,"Влить","Merge")));
+        }
+        html.push_str(&format!(r#"<form action="{}" method="post"><button>{}</button></form></div>"#,
+            h(&mutation_path(&format!("{}/close",link),r.id)),s(en,"Закрыть без слияния","Close without merging")));
     }
     let from = number(req, b"from")?;
-    changes(en, &mut html, &link, &diff, from, line);
+    match &diff{
+        Ok(text) if !text.is_empty()=>changes(en,&mut html,&link,text,from,line,&p),
+        Ok(_)=>html.push_str(s(en,"<p>Нет изменений.</p>","<p>No changes.</p>")),
+        Err(_)=>html.push_str(s(en,"<p>Не удалось показать сравнение. Проверьте коммиты через Git.</p>","<p>Cannot display comparison. Review these commits in Git.</p>")),
+    }
     let before = cursor(req)?;
     let mut comments = pulls::comments_before(&mut db, id, r.id, n, before).map_err(failure)?;
     if before > 0 {
@@ -174,6 +219,6 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
         }
     }
     comments.reverse();
-    discussion(en, &mut html, &link, &comments, r.write && !p.merged, line, r.id);
+    discussion(en, &mut html, &link, &comments, r.write && !p.merged && !p.closed, line, r, &p);
     render(v, Some(r), title(en), &html)
 }
