@@ -27,7 +27,8 @@ pub fn file_tools(en:bool,root:&str,oid:&str,path:&str,raw:&[u8])->(String,Strin
     if image(raw).is_some(){
         preview=format!(r#"<div class="picture"><img src="{}image" alt="{}"></div>"#,target,h(path));
     }else if !raw.contains(&0) && std::str::from_utf8(raw).is_ok(){
-        bar.push_str(&format!(r#"<button type="button" class="copy-file" hidden data-url="{}raw">{}</button>"#,target,s(en,"Копировать","Copy")));
+        bar.push_str(&format!(r#"<button type="button" class="square-action quiet-icon copy-file" hidden data-url="{0}raw" title="{1}" aria-label="{1}">{2}{3}</button><span class="sr-only" role="status"></span>"#,
+            target,s(en,"Копировать содержимое файла","Copy file contents"),crate::icons::icon("copy"),crate::icons::icon("done")));
     }
     (bar,preview)
 }
@@ -46,9 +47,9 @@ pub fn tools(en:bool,r:&Repo,root:&str,branch:&str,oid:&str,snapshot:bool)->Stri
             out.push_str(&format!(r#"<details class="ref-menu" name="repo-tools"><summary class="icon-tool" title="{0}" aria-label="{0}">{1}</summary>
 <form class="popup" method="post" action="{2}"><input type="hidden" name="branch" value="{3}"><input type="hidden" name="at" value="{4}">
 <div class="ref-source"><strong>{0}</strong><small title="{3}">{3}</small><code>{5}</code></div>
-<div class="ref-entry"><input name="name" aria-label="{0}" required maxlength="200" autocomplete="off" placeholder="{6}"><button class="primary" name="kind" value="{7}" aria-label="{0}" title="{0}"><svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 10h12M10 4v12"/></svg></button></div></form></details>"#,
+<div class="ref-entry"><input name="name" aria-label="{0}" required maxlength="200" autocomplete="off" placeholder="{6}"><button class="primary" name="kind" value="{7}" aria-label="{0}" title="{0}">{8}</button></div></form></details>"#,
                 label,icon(if kind=="branch" {"new-branch"} else {kind}),h(&mutation_path(&format!("{}/explore",root),r.id)),h(branch),oid,&oid[..8],
-                if kind=="branch"{"feature/task"}else{"v1.0.0"},if snapshot {format!("snapshot-{}",kind)} else {kind.to_string()}));
+                if kind=="branch"{"feature/task"}else{"v1.0.0"},if snapshot {format!("snapshot-{}",kind)} else {kind.to_string()},icon("plus")));
         }
     }
     out.push_str(r#"</div><script src="/browse.js" defer></script>"#);

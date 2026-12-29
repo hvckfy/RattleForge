@@ -20,7 +20,7 @@ fn failure(e: pulls::Error) -> Error {
 fn index(v: &Viewer, r: &Repo, store: &str, list: &[pulls::Pull]) -> Reply {
     let en = v.en;
     let path = format!("{}/pulls", base(r));
-    let mut html = format!("<h1>{}</h1>", title(en));
+    let mut html = format!(r#"<div class="quick-head"><h1>{}</h1>"#, title(en));
     if r.write {
         let branches = forge_git::branches(store).map_err(|_| Error::ServiceUnavailable)?;
         if branches.len() < 2 {
@@ -34,13 +34,14 @@ fn index(v: &Viewer, r: &Repo, store: &str, list: &[pulls::Pull]) -> Reply {
                 targets.push_str(&format!(r#"<option value="{}"{}>{}</option>"#, h(&b.name),
                     if b.name == initial { " selected" } else { "" }, h(&b.name)));
             }
-            html.push_str(&format!(r#"<details><summary class="btn primary">{ui_0}</summary>
+            html.push_str(&format!(r#"<details><summary class="icon-tool" title="{ui_0}" aria-label="{ui_0}">{3}</summary>
 <form method="post" action="{}" class="stack"><label>{ui_1}<input name="title" required maxlength="240"></label>
 <div class="row"><label>{ui_2}<select name="head" required><option value="">{ui_3}</option>{}</select></label>
 <label>{ui_4}<select name="base" required>{}</select></label></div>
-<button class="primary">{ui_5}</button></form></details>"#, h(&mutation_path(&path, r.id)), options, targets, ui_0=crate::i18n::s(en,"Создать запрос","New pull request"), ui_1=crate::i18n::s(en,"Название","Name"), ui_2=crate::i18n::s(en,"Из ветки","Source branch"), ui_3=crate::i18n::s(en,"Выберите ветку","Choose a branch"), ui_4=crate::i18n::s(en,"В ветку","Target branch"), ui_5=crate::i18n::s(en,"Открыть запрос","Open pull request")));
+<button class="primary">{ui_5}</button></form></details>"#, h(&mutation_path(&path, r.id)), options, targets,crate::icons::icon("plus"), ui_0=crate::i18n::s(en,"Создать запрос","New pull request"), ui_1=crate::i18n::s(en,"Название","Name"), ui_2=crate::i18n::s(en,"Из ветки","Source branch"), ui_3=crate::i18n::s(en,"Выберите ветку","Choose a branch"), ui_4=crate::i18n::s(en,"В ветку","Target branch"), ui_5=crate::i18n::s(en,"Открыть запрос","Open pull request")));
         }
     }
+    html.push_str("</div>");
     if list.is_empty() { html.push_str(crate::i18n::s(en, "<p>Запросов пока нет.</p>", "<p>No pull requests yet.</p>")); }
     for p in list {
         html.push_str(&format!(r#"<a class="item" href="{}/{}"><span>#{}</span><b>{}</b>
@@ -110,7 +111,7 @@ fn discussion(en: bool, html: &mut String, path: &str, thread: &[pulls::Comment]
         }
         html.push_str(&format!(r#"<form id="reply" class="stack" method="post" action="{}" enctype="multipart/form-data">
 <label>{ui_0}<textarea name="body" rows="4" required maxlength="8192"></textarea></label>
-<button class="primary">{ui_1}</button></form>"#, h(&mutation_path(&format!("{}/comment?line={}&base={}&head={}", path, selected,p.base_oid,p.head_oid),r.id)), ui_0=crate::i18n::s(en,"Комментарий","Comment"), ui_1=crate::i18n::s(en,"Отправить","Send")));
+<button type="submit" class="square-action primary" aria-label="{ui_1}" title="{ui_1}">{1}</button></form>"#, h(&mutation_path(&format!("{}/comment?line={}&base={}&head={}", path, selected,p.base_oid,p.head_oid),r.id)),crate::icons::icon("send"), ui_0=crate::i18n::s(en,"Комментарий","Comment"), ui_1=s(en,"Отправить комментарий","Post comment")));
     }
 }
 

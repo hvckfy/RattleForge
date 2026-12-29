@@ -9,11 +9,10 @@ use forge_access::Repo;
 use forge_git as git;
 
 const CLONE:&str=r#"<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 13v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg>"#;
-const COPY:&str=r#"<svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="7" y="7" width="10" height="11" rx="2"/><path d="M4 13H3V2h10v2"/></svg>"#;
 
 fn copy(en:bool,value:&str)->String{
     format!(r#"<button type="button" class="icon-tool sha-copy" data-copy="{0}" aria-label="{1}" title="{1}" hidden>{2}</button>"#,
-        h(value),s(en,"Копировать","Copy"),COPY)
+        h(value),s(en,"Копировать","Copy"),crate::icons::icon("copy"))
 }
 
 pub fn header(v:&Viewer,r:&Repo)->String{
@@ -77,8 +76,8 @@ pub fn file_log(v:&Viewer,r:&Repo,raw:&str)->String{
 
 pub fn line_tools(en:bool,root:&str,oid:&str,path:&str)->String{
     format!(r#"<div class="line-tools" hidden><a data-pin href="{0}/file?sha={1}&amp;path={2}"></a>
-<button type="button" class="copy-lines">{3}</button><a data-track href="{0}/explore?mode=line&amp;sha={1}&amp;path={2}">{4}</a></div>"#,
-        root,oid,url(path),s(en,"Копировать ссылку","Copy link"),s(en,"История строки","Line history"))
+<button type="button" class="square-action quiet-icon copy-lines" title="{3}" aria-label="{3}">{5}</button><a data-track href="{0}/explore?mode=line&amp;sha={1}&amp;path={2}">{4}</a></div>"#,
+        root,oid,url(path),s(en,"Копировать ссылку на строки","Copy link to lines"),s(en,"История строки","Line history"),crate::icons::icon("copy"))
 }
 
 pub fn blame(en:bool,root:&str,oid:&str,path:&str,raw:&str)->String{
@@ -267,7 +266,7 @@ for(const el of document.querySelectorAll('time[data-epoch]')){
 async function copy(button,value){
  try{
    await navigator.clipboard.writeText(value);
-   const original=button.title;
+   const original=button.getAttribute('aria-label');
    button.title=en?'Copied':'Скопировано';button.classList.add('copied');
    setTimeout(()=>{button.classList.remove('copied');button.title=original},1400);
  }catch{window.prompt(en?'Copy':'Копировать',value)}
@@ -326,8 +325,9 @@ pub const CSS:&str=r##"
 .history-row b,.history-row small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .history-row a.commit-name:hover,.revision:hover{color:var(--link);text-decoration:none}
 .history-row .icon-tool,.icon-tool.sha-copy{min-height:28px;width:28px;height:28px;padding:3px}
-.sha-copy[hidden],.line-tools[hidden],.line-tools a[hidden]{display:none}
-.sha-copy.copied,.copy-lines.copied{color:var(--link);background:var(--hover)}
+.sha-copy[hidden],.line-tools[hidden],.line-tools a[hidden],.copy-file[hidden],.copy-file:not(.copied) .rf-done,.copy-file.copied .rf-copy{display:none}
+.sha-copy.copied,.square-action.copy-lines.copied,.square-action.copy-file.copied{color:var(--link);background:var(--hover)}
+.square-action.copy-file.failed{color:var(--danger)}
 .history-hash,.snapshot code,.parents code{font:12px var(--mono)}
 a.revision{color:var(--ink)}
 .snapshot,.parents,.related,.delta,.compare{flex-wrap:wrap;font-size:13px;margin:14px 0}

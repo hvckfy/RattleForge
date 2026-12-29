@@ -115,14 +115,30 @@ pub const JS: &str = r###"
 
   const copy = document.querySelector('.copy-file');
   if(copy && navigator.clipboard) {
+    const label=copy.title, status=copy.nextElementSibling;
+    let timer;
     copy.hidden=false;
     copy.onclick=async()=>{
+      if(copy.hasAttribute('aria-busy'))return;
+      clearTimeout(timer);
+      copy.setAttribute('aria-busy','true');
+      copy.classList.remove('copied','failed');
+      status.textContent='';
       try {
         const response=await fetch(copy.dataset.url);
         if(!response.ok || response.redirected) throw Error();
         await navigator.clipboard.writeText(await response.text());
-        copy.textContent=ru?'Скопировано':'Copied';
-      } catch {copy.textContent=ru?'Ошибка':'Failed';}
+        copy.title=ru?'Скопировано':'Copied';
+        copy.classList.add('copied');
+      } catch {
+        copy.title=ru?'Не удалось скопировать':'Copy failed';
+        copy.classList.add('failed');
+      }
+      copy.removeAttribute('aria-busy');
+      status.textContent=copy.title;
+      timer=setTimeout(()=>{
+        copy.classList.remove('copied','failed');copy.title=label;status.textContent='';
+      },1800);
     };
   }
   const destination = area?.form.elements.destination;

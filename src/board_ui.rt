@@ -1,3 +1,9 @@
+// Both settings builders clone these inert, server-rendered SVGs into draft controls.
+pub fn builder_icons()->String{
+    format!(r#"<template id="builder-icons">{}{}</template>"#,
+        crate::icons::icon("plus"),crate::icons::icon("trash"))
+}
+
 pub const SCRIPT:&str=r###"
 (()=>{
 "use strict";
@@ -128,8 +134,13 @@ let cfg;
 function el(parent,tag,text="",cls=""){
   const n=document.createElement(tag); n.textContent=text; n.className=cls;parent.append(n);return n;
 }
-function button(parent,text,title,cb,disabled=false){
-  const b=el(parent,"button",text);
+function button(parent,kind,title,cb,disabled=false){
+  const icon=kind==="plus"||kind==="trash";
+  const b=el(parent,"button",icon?"":kind);
+  if(icon){
+    b.className="square-action "+(kind==="plus"?"primary":"remove-icon");
+    b.append(document.getElementById("builder-icons").content.querySelector(".rf-"+kind).cloneNode(true));
+  }
   b.type="button";b.title=title;b.setAttribute("aria-label",title);b.disabled=disabled;b.onclick=cb;
 }
 function pick(parent,label,options,selected,change){
@@ -180,7 +191,7 @@ function render(){
     function move(delta){cfg.stages.splice(i+delta,0,cfg.stages.splice(i,1)[0]);redraw()}
     button(tools,"↑",t("Выше","Up"),()=>move(-1),i===0);
     button(tools,"↓",t("Ниже","Down"),()=>move(1),i===list.length-1);
-    button(tools,"×",t("Удалить этап","Remove stage"),()=>{
+    button(tools,"trash",t("Удалить этап","Remove stage"),()=>{
       if(s.id===cfg.initial||cfg.rules.some(r=>r.to===s.id||r.from===s.id)){
         report(t("Этап используется в правилах или выбран начальным.","This stage is initial or used by a rule."));return;
       }
@@ -188,7 +199,7 @@ function render(){
     },list.length<=2);
   });
   const add=t("Добавить этап","Add stage");
-  button(stages,"+ "+add,add,()=>{
+  button(stages,"plus",add,()=>{
     let n=1;while(cfg.stages.some(s=>s.id==="stage"+n))n++;
     cfg.stages.push({id:"stage"+n,name:t("Этап ","Stage ")+n,closed:false});redraw();
     stagesFocus();
@@ -203,10 +214,10 @@ function render(){
     pick(row,t("Из","From"),[["any",t("Любой открытый","Any open stage")],...list],r.from,x=>r.from=x);
     pick(row,t("В","To"),list,r.to,x=>r.to=x);
     const tools=el(row,"div","","cfg-tools");
-    button(tools,"×",t("Удалить правило","Remove rule"),()=>{cfg.rules.splice(i,1);redraw()});
+    button(tools,"trash",t("Удалить правило","Remove rule")+" · "+(i+1),()=>{cfg.rules.splice(i,1);redraw()});
   });
   const addRule=t("Добавить правило","Add rule");
-  button(rules,"+ "+addRule,addRule,()=>{
+  button(rules,"plus",addRule,()=>{
     const event=["pr_merged",...events.map(e=>e[0])].find(e=>!cfg.rules.some(r=>r.event===e&&r.from==="any"))||"push";
     const dest=cfg.stages.find(s=>event==="pr_merged"?s.closed:!s.closed&&s.id!==cfg.initial);
     cfg.rules.push({event,from:"any",to:dest?.id||cfg.initial});redraw();

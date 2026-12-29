@@ -185,9 +185,8 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
 <div class="ci-enroll"><form class="row" method="post" action="{}">
 <label>{}<input name="label" value="linux" maxlength="64" required></label>
 <label>{}<input type="number" name="slots" min="1" max="16" value="1" required></label>
-<button name="action" value="invite" class="primary ci-icon" title="{}" aria-label="{}">
-<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></button></form>"#,
-        title,caption,target,s(en,"Метка","Label"),s(en,"Слоты","Slots"),invite,invite));
+<button type="submit" name="action" value="invite" class="primary ci-icon" title="{5}" aria-label="{5}">{6}</button></form>"#,
+        title,caption,target,s(en,"Метка","Label"),s(en,"Слоты","Slots"),invite,crate::icons::icon("plus")));
     if count>0 {
         html.push_str(&format!(r#"<details class="ci-revoke"><summary class="ci-icon" title="{}" aria-label="{}">{}</summary>
 <form method="post" action="{}"><span>{} ({})?</span><button class="danger" name="action" value="invalidate">{}</button></form></details>"#,
@@ -212,10 +211,15 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
 <button name="action" value="approve">Подтвердить</button>"#, r#"<label>Code from the runner<input type="password" name="confirmation" autocomplete="off"></label>
 <button name="action" value="approve">Confirm</button>"#));
         } else {
+            let (action,label,icon)=if runner.paused {
+                ("resume",s(en,"Возобновить","Resume"),"play")
+            } else {
+                ("pause",s(en,"Приостановить","Pause"),"pause")
+            };
             html.push_str(&format!(r#"<span>{ui_0} {} {ui_1} {}</span>
-<button name="action" value="{}">{}</button>"#,runner.active, runner.slots,
-                if runner.paused { "resume" } else { "pause" },
-                if runner.paused { crate::i18n::s(en, "Возобновить", "Resume") } else { crate::i18n::s(en, "Приостановить", "Pause") }, ui_0=crate::i18n::s(en,"Занято","In use:"), ui_1=crate::i18n::s(en,"из","of")));
+<button type="submit" name="action" value="{}" class="square-action quiet-icon" title="{3}" aria-label="{3}">{4}</button>"#,
+                runner.active,runner.slots,action,format!("{} · {}",label,h(&runner.name)),crate::icons::icon(icon),
+                ui_0=s(en,"Занято","In use:"), ui_1=s(en,"из","of")));
         }
         html.push_str(crate::i18n::s(en, r#"<button name="action" value="revoke">Отключить</button></form>"#, r#"<button name="action" value="revoke">Disconnect</button></form>"#));
     }
@@ -361,8 +365,8 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
                 h(&mutation_path(&format!("{}/{}",root,id),r.id)), crate::i18n::s(en,"Отменить запуск","Cancel run")));
         }
         html.push_str(&benchmarks(v,r,&run.oid,id));
-        html.push_str(&format!(r#"<h2>{ui_0}</h2><pre>{}</pre><a href="{}/{}">{ui_1}</a>"#,
-            h(&run.log), root, id, ui_0=crate::i18n::s(en,"Журнал","Log"), ui_1=crate::i18n::s(en,"Обновить","Refresh")));
+        html.push_str(&format!(r#"<div class="ci-log-title"><h2>{ui_0}</h2><a class="icon-tool" href="{0}/{1}" title="{ui_1}" aria-label="{ui_1}">{2}</a></div><pre>{3}</pre>"#,
+            root,id,crate::icons::icon("refresh"),h(&run.log),ui_0=s(en,"Журнал","Log"),ui_1=s(en,"Обновить журнал","Refresh log")));
         if run.status=="queued" || run.status=="running" {html.push_str(r#"<script src="/refresh.js" defer></script>"#);}
         return render(v, Some(r), "Actions", &html);
     }
@@ -378,7 +382,8 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
     }else{
         html.push_str(r#"<div class="ci-top"><h1>Actions</h1>"#);
         if r.write && tab!="launch" {
-            html.push_str(&format!(r#"<a class="btn primary ci-launch" href="{}?tab=launch">{}</a>"#,root,s(en,"Запустить","Run")));
+            html.push_str(&format!(r#"<a class="icon-tool ci-launch" href="{0}?tab=launch" title="{1}" aria-label="{1}">{2}</a>"#,
+                root,s(en,"Параметры запуска","Run options"),crate::icons::icon("play")));
         }
         html.push_str("</div>");
         if owner || tab=="launch" {
@@ -516,6 +521,7 @@ fn pipeline_panel(v:&Viewer,r:&Repo,root:&str,html:&mut String,tab:&str,default:
         let escaped=default.replace('\\',"\\\\").replace('"',"\\\"");
         let example=r#"{"triggers":{"push":{"branches":["@default"]},"manual":{},"pull_request":{"target":"@default"}},"jobs":{"test":{"runner":"linux","run":"sh .rattleforge/workflow.sh"}}}"#.replace("@default",&escaped);
         let source=if config.is_empty(){example.as_str()}else{config.as_str()};
+        html.push_str(&crate::board_ui::builder_icons());
         html.push_str(&format!(r#"<section class="pipelines ci-editor">
 <form method="post" class="row ci-import" action="{}"><label>{}<input name="arg" value="{}" required></label>
 <button name="op" value="import">{}</button></form>

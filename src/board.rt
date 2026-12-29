@@ -55,6 +55,7 @@ pub fn page(v:&Viewer,repo:&Repo,req:&Request,post:bool)->Reply{
     }
     let cfg=work::board(&mut db,v.user.id,repo.id).map_err(|_|Error::ServiceUnavailable)?;
     let mut html=crate::settings::repo_tabs(en,repo,"board");
+    html.push_str(&crate::board_ui::builder_icons());
     html.push_str(&format!(r#"<form id="board-config" method="post" enctype="multipart/form-data" action="{}?repo_id={}">
 <input name="revision" type="hidden" value="{}">
 <div class="between"><h2>{}</h2><div class="issue-view" id="board-mode" hidden>

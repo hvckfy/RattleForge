@@ -1,6 +1,7 @@
 pub const CSS:&str=r###"
 .ci-top,.ci-tabs,.ci-enroll,.ci-pref,.ci-skip{display:flex;align-items:center;gap:12px}
-.ci-top{justify-content:space-between;margin-bottom:16px}.ci-top h1{margin:0}
+.ci-top{margin-bottom:16px}.ci-top h1,.ci-log-title h2{margin:0}
+.ci-launch{color:var(--link)}.ci-log-title{display:flex;align-items:center;gap:8px;margin:24px 0 10px}
 .ci-tabs{gap:4px 18px}.ci-tabs a:last-child:not([aria-current]){margin-left:auto}
 .ci-tabs a{display:inline-flex;align-items:center}
 .ci-sub,.ci-help,.ci-pipes,.ci-bench p{color:var(--sub);font-size:13px}
@@ -60,6 +61,13 @@ pub const SCRIPT:&str=r###"
    const node=document.createElement(tag);node.textContent=text||'';parent.append(node);
    if(tag==='button')node.type='button';
    return node
+ };
+ const tool=(parent,icon,label)=>{
+   const button=make(parent,'button');
+   button.className='square-action '+(icon==='plus'?'primary':'remove-icon');
+   button.title=label;button.setAttribute('aria-label',label);
+   button.append(document.getElementById('builder-icons').content.querySelector('.rf-'+icon).cloneNode(true));
+   return button
  };
  const source=editor.closest('label'),bar=document.createElement('div'),root=document.createElement('div');
  source.before(bar,root);bar.className='ci-modes';
@@ -130,12 +138,12 @@ pub const SCRIPT:&str=r###"
      const caps=line(d);
      field(caps,t('CPU, с','CPU, s'),job,'cpu',180,'number');field(caps,t('Память, МиБ','Memory, MiB'),job,'memory',512,'number');
      field(caps,t('Тайм-аут, с','Timeout, s'),job,'timeout',300,'number');
-     const del=make(d,'button',t('Убрать задание','Remove job'));
+     const del=tool(d,'trash',t('Убрать задание','Remove job')+' · '+name);
      del.onclick=()=>{delete doc.jobs[name];update();draw()}
    }
    const form=line(root),jobName=make(form,'input');jobName.placeholder=t('Имя задания','Job name');
    jobName.setAttribute('aria-label',jobName.placeholder);
-   const add=make(form,'button',t('Добавить задание','Add job'));
+   const add=tool(form,'plus',t('Добавить задание','Add job'));
    add.onclick=()=>{
      const name=jobName.value.trim();
      if(!/^[a-zA-Z0-9._-]{1,64}$/.test(name)||name in doc.jobs){

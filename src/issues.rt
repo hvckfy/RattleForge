@@ -162,14 +162,18 @@ fn editor(en: bool, path: &str, repo_id: i64, title: Option<&str>, body: &str, e
             s(en,"Заголовок","Title"),h(t),work::TITLE_BYTES));
     }
     let field = if title.is_none() { s(en,"Комментарий","Comment") } else { s(en,"Описание","Description") };
-    let submit = if expected.is_some() { s(en,"Сохранить изменения","Save changes") }
-        else if title.is_some() { s(en,"Создать задачу","Create issue") }
-        else { s(en,"Отправить комментарий","Post comment") };
+    let submit = if title.is_none() {
+        format!(r#"<button class="square-action primary" type="submit" title="{0}" aria-label="{0}">{1}</button>"#,
+                s(en,"Отправить комментарий","Post comment"),crate::icons::icon("send"))
+    }else{
+        let label=if expected.is_some(){s(en,"Сохранить изменения","Save changes")}else{s(en,"Создать задачу","Create issue")};
+        format!(r#"<button class="primary" type="submit">{}</button>"#,label)
+    };
     form.push_str(&format!(r#"<label>{}<textarea name="body" rows="4" maxlength="{}"{}>
 {}</textarea></label>
-<div class="row"><button type="button" class="insert-path" title="[[src/main.rt]]">{}</button><button class="primary" type="submit">{}</button></div></form>"#,
+<div class="row"><button type="button" class="square-action quiet-icon insert-path" title="{4} · [[src/main.rt]]" aria-label="{4}">{5}</button>{6}</div></form>"#,
         field,work::BODY_BYTES,if title.is_none() { " required" } else { "" },h(body),
-        s(en,"Ссылка на файл","Link file"),submit));
+        s(en,"Вставить ссылку на файл","Insert file link"),crate::icons::icon("link"),submit));
     form.push_str(r#"<script src="/discussion.js" defer></script>"#);
     form
 }
@@ -242,16 +246,16 @@ fn index(v: &Viewer, repo: &Repo, items: &[Issue], cfg: &Board, board: bool, bef
     let en = v.en;
     let root = base(repo);
     let title=s(en,"Задачи","Issues");
-    let mut html=format!(r#"<div class="between issues-head"><h1>{}</h1>
-<div class="issue-view" role="group" aria-label="{}">{}{}</div></div>"#,title,
-        s(en,"Вид задач","View issues"),
-        crate::icons::tool(&collection(&root,false,before),"todo",s(en,"Список","List"),!board),
-        crate::icons::tool(&collection(&root,true,before),"board",s(en,"Доска","Board"),board));
+    let mut html=format!(r#"<div class="quick-head issues-head"><h1>{}</h1>"#,title);
     if repo.write {
         let path = if board { format!("{}/issues?board=1",root) } else { format!("{}/issues",root) };
-        html.push_str(&format!(r#"<details><summary class="btn primary">{}</summary>{}</details>"#,
-            s(en,"Новая задача","New issue"),editor(en,&path,repo.id,Some(""),"",None)));
+        html.push_str(&format!(r#"<details><summary class="icon-tool" title="{0}" aria-label="{0}">{1}</summary>{2}</details>"#,
+            s(en,"Новая задача","New issue"),crate::icons::icon("plus"),editor(en,&path,repo.id,Some(""),"",None)));
     }
+    html.push_str(&format!(r#"<div class="issue-view" role="group" aria-label="{}">{}{}</div></div>"#,
+        s(en,"Вид задач","View issues"),
+        crate::icons::tool(&collection(&root,false,before),"todo",s(en,"Список","List"),!board),
+        crate::icons::tool(&collection(&root,true,before),"board",s(en,"Доска","Board"),board)));
     if before > 0 {
         html.push_str(&format!(r#"<p><a href="{}">{}</a></p>"#,collection(&root,board,0),s(en,"К новым задачам","Newest issues")));
     }
@@ -325,9 +329,9 @@ fn issue_page(v: &Viewer, repo: &Repo, issue: &Issue, cfg: &Board, thread: &[Com
     html.push_str(&attributes(en,&root,issue));
     if !issue.body.is_empty() { html.push_str(&format!(r#"<div class="issue-text">{}</div>"#,rich(&root,&issue.body,false))); }
     if repo.write {
-        html.push_str(&format!(r#"<div class="row issue-actions">{}<details><summary class="btn">{}</summary>{}</details>{}</div>"#,
+        html.push_str(&format!(r#"<div class="row issue-actions">{}<details><summary class="icon-tool" title="{1}" aria-label="{1}">{2}</summary>{3}</details>{4}</div>"#,
             moves(en,cfg,&path,repo.id,issue),
-            s(en,"Редактировать задачу","Edit issue"),editor(en,&path,repo.id,Some(&issue.title),&issue.body,Some(issue.version)),
+            s(en,"Редактировать задачу","Edit issue"),crate::icons::icon("edit"),editor(en,&path,repo.id,Some(&issue.title),&issue.body,Some(issue.version)),
             metadata(en,&path,repo.id,issue)));
     }
     html.push_str(&format!("<h2>{}</h2>",s(en,"Обсуждение","Discussion")));

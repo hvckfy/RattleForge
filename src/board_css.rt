@@ -1,5 +1,15 @@
 pub const CSS:&str=r###"
-.issues-head h1,#board-config h2{margin:0}
+.quick-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:18px}
+.quick-head h1,#board-config h2{margin:0}
+.quick-head>p{flex-basis:100%;margin:0}
+.quick-head>.issue-view{margin-inline-start:auto}
+.quick-head>details{display:contents}
+.quick-head summary.icon-tool{list-style:none;color:var(--link)}
+.quick-head summary::-webkit-details-marker{display:none}
+.quick-head>details[open]::details-content{order:3;flex:0 0 100%;min-width:0}
+.quick-head>details[open]>form{order:3;flex:0 0 100%;min-width:0}
+.quick-head>details[open] summary,.issue-actions>details[open] summary.icon-tool{background:var(--hover);color:var(--link)}
+#reply>.square-action{justify-self:end}
 .issue-view{display:inline-flex;align-items:center;gap:2px;border-radius:8px;padding:3px;border:1px solid var(--line);background:var(--panel)}
 .issue-view .icon-tool,.issue-view button{border:0;border-radius:5px;min-height:30px;padding:5px 9px;background:transparent;color:var(--sub);font-size:13px}
 .issue-view :is([aria-current],[aria-pressed=true],:hover){background:var(--hover);color:var(--link)}
@@ -33,6 +43,7 @@ form.meta-form{margin:16px 0 0}.meta-form label{flex:1 1 175px}
 #board-builder .cfg-tools button{border:0;background:none;color:var(--sub);font-size:18px;padding:3px 7px}
 #board-builder .cfg-tools button:disabled{opacity:.3}
 #board-builder .cfg-tools button:not(:disabled):hover{background:var(--hover);color:var(--ink)}
+#board-builder .cfg-tools .remove-icon:not(:disabled):hover{color:var(--danger)}
 #board-builder p{color:var(--sub);font-size:13px;margin:8px 0}
 @media(max-width:850px){
 #board-builder .cfg-stage,#board-builder .cfg-rule{grid-template-columns:1fr 1fr}

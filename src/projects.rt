@@ -102,18 +102,19 @@ pub fn members(v: &Viewer, repo: &Repo, req: &Request, post: bool) -> Reply {
 <section class="surface"><h2>{}</h2><p>{}</p>
 <form class="row member-tools" method="post" action="{}">
 <input type="hidden" name="action" value="add"><label>{}<input name="member" required maxlength="39" pattern="[a-z0-9][a-z0-9_-]{{0,38}}" autocomplete="off"></label>{}
-<button class="primary">{}</button></form>
+{}</form>
 <details><summary>{}</summary><p>{}</p>
-<form class="row member-tools" method="post" action="{}"><input type="hidden" name="action" value="invite">{}<button>{}</button></form>
+<form class="row member-tools" method="post" action="{}"><input type="hidden" name="action" value="invite">{}{}</form>
 </details>{}</section>
 <h2>{}</h2><div class="item"><b><a href="{}">{}</a></b><small>{}</small></div>"#,
         crate::settings::repo_tabs(en,repo,"members"), title, visibility, crate::i18n::s(en,"Добавить участника","Add a member"),
         crate::i18n::s(en,"Введите логин уже зарегистрированного пользователя и выберите права.","Enter the username of an existing account and choose its access."),
-        target, crate::i18n::s(en,"Логин","Username"), member_role(en,false), crate::i18n::s(en,"Добавить","Add"),
+        target, crate::i18n::s(en,"Логин","Username"), member_role(en,false),
+        crate::views::icon_button("plus",crate::i18n::s(en,"Добавить участника","Add member")),
         crate::i18n::s(en,"Или создать ссылку-приглашение","Or create an invitation link"),
         crate::i18n::s(en,"Одноразовая ссылка действует 24 часа. Приглашение даёт указанную роль и не понижает существующие права записи.",
             "A one-use link lasts 24 hours. An invitation grants the selected role and never downgrades existing write access."),
-        target, member_role(en,false), crate::i18n::s(en,"Создать приглашение","Create invitation"), invitation,
+        target, member_role(en,false), crate::views::icon_button("plus",crate::i18n::s(en,"Создать приглашение","Create invitation")), invitation,
         crate::i18n::s(en,"Текущий доступ","Current access"), h(&crate::views::profile(&repo.owner)), h(&repo.owner),
         crate::i18n::s(en,"Владелец","Owner"));
     for m in auth.members(v.token,&repo.owner,&repo.name).map_err(access)? {
