@@ -599,6 +599,8 @@ def actions(owner, member, root):
     runner_post("claim", 204, token)
     page = member.request(runs + "/1")
     check("Успешно" in page and "Сборка &lt;demo&gt;\nDone" in page, "Missing run status or escaped log")
+    from scoped_cases import check_scoped
+    check_scoped(owner, member, runners, generation, root, post_runs, runner_id, expected)
     owner.request(post_runners, {"action": "variable", "name": "REGION", "value": "lab"}, redirect=runners)
     secret_value = secrets.token_hex(18)
     owner.request(post_runners, {"action": "secret", "name": "DEPLOY", "value": secret_value}, redirect=runners)
@@ -676,6 +678,8 @@ def actions(owner, member, root):
                 check("test success" in owner.request(runs),"Pipeline did not complete")
                 from automation_cases import check_automation
                 check_automation(owner, post_runs, db, root, pair["token"])
+                from files_cases import check_files
+                check_files(owner, member, post_runs, db, root, pair["token"])
                 owner.request(post_runs,{"op":"disable"},redirect=runs)
                 tick(db,root)
             finally:

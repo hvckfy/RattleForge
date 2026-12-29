@@ -1,5 +1,10 @@
 use crate::views::{base,h,page,mutation_path};
-use crate::web::{Viewer,Reply,go};
+use crate::web::{Viewer,Reply,go,value,optional};
+use crate::{State,storage};
+use std::io;
+use std::sync::Arc;
+use fang::{App,JsonArray,JsonError,JsonLimits,JsonWriter,Status};
+use fang_sqlite::Value::{Integer as I,Text as T};
 use crate::i18n::s;
 use fang::{ApplicationError as Error, MultipartLimits, Request,Response};
 use fang_sqlite::{Connection,Value};
@@ -9,11 +14,26 @@ pub fn install(db:&mut Connection)->Result<(),fang_sqlite::Error>{
     db.execute("CREATE TABLE IF NOT EXISTS rf_releases(
         id INTEGER PRIMARY KEY AUTOINCREMENT,repo_id INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
         tag TEXT NOT NULL,oid TEXT NOT NULL,notes TEXT NOT NULL,filename TEXT NOT NULL,data BLOB NOT NULL,
-        UNIQUE(repo_id,tag)) STRICT",&[])
+        UNIQUE(repo_id,tag)) STRICT",&[])?;
+    db.execute("CREATE TABLE IF NOT EXISTS rf_release_flags(
+        release INTEGER PRIMARY KEY REFERENCES rf_releases(id) ON DELETE CASCADE,
+        state TEXT NOT NULL CHECK(state IN ('draft','prerelease','published','latest'))
+    ) STRICT",&[])?;
+    db.execute("INSERT OR IGNORE INTO rf_release_flags(release,state)
+        SELECT id,CASE WHEN instr(tag,'-')>0 THEN 'prerelease' ELSE 'published' END FROM rf_releases",&[])?;
+    db.execute("CREATE VIEW IF NOT EXISTS rf_public_releases AS SELECT r.* FROM rf_releases r
+        JOIN rf_release_flags f ON f.release=r.id WHERE f.state<>'draft'",&[])
 }
 
 pub fn publish(db:&mut Connection,user:i64,repo:i64,store:&str,tag:String,source:&str,oid:&str,
     notes:String,name:String,bytes:Vec<u8>)->Result<(),Error>{
+    let state=if tag.contains('-'){"prerelease"}else{"latest"};
+    create(db,user,repo,store,tag,source,oid,notes,name,bytes,state).map(|_|())
+}
+
+fn create(db:&mut Connection,user:i64,repo:i64,store:&str,tag:String,source:&str,oid:&str,
+    notes:String,name:String,bytes:Vec<u8>,state:&str)->Result<i64,Error>{
+    if !matches!(state,"draft"|"prerelease"|"published"|"latest"){return Err(Error::BadRequest);}
     if !forge_git::valid_branch(&tag) || !forge_git::valid_oid(oid) || notes.len()>8192{return Err(Error::BadRequest);}
     if name.is_empty()!=bytes.is_empty() || bytes.len()>49152 || name.len()>128 ||
         (!name.is_empty() && (!name.as_bytes()[0].is_ascii_alphanumeric() ||
@@ -26,9 +46,16 @@ pub fn publish(db:&mut Connection,user:i64,repo:i64,store:&str,tag:String,source
         tx.execute("INSERT INTO rf_releases(repo_id,tag,oid,notes,filename,data) VALUES(?,?,?,?,?,?)",
             &[Value::Integer(repo),Value::Text(tag.clone()),Value::Text(oid.to_string()),Value::Text(notes),Value::Text(name),Value::Blob(bytes)])
             .map_err(|_|Error::Conflict)?;
-        forge_git::create_tag(store,&tag,source,oid).map_err(|_|Error::Conflict)?;
+        let row=tx.query("SELECT last_insert_rowid()",&[]).map_err(|_|Error::Internal)?;
+        let [I(id)]=row[0].as_slice() else{return Err(Error::Internal);};
+        flags(&mut tx,repo,*id,state)?;
+        if source.is_empty() {
+            if forge_git::resolve_tag(store,&tag).map_err(|_|Error::Conflict)?!=oid{return Err(Error::Conflict);}
+        }else{
+            forge_git::create_tag(store,&tag,source,oid).map_err(|_|Error::Conflict)?;
+        }
         tx.commit().map_err(|_|Error::Internal)?;
-    Ok(())
+    Ok(*id)
 }
 
 pub fn show(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
@@ -40,12 +67,19 @@ pub fn show(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
     let id=Value::Integer(r.id);
     if post{
         if !r.write || req.query_u64(b"repo_id").map_err(|_|Error::BadRequest)?!=Some(r.id as u64){return Err(Error::Forbidden);}
+        if req.query_u64(b"publish").map_err(|_|Error::BadRequest)?==Some(1){
+            let form=req.form_values().map_err(|_|Error::BadRequest)?;
+            let n=value(&form,"id")?.parse::<i64>().map_err(|_|Error::BadRequest)?;
+            change(&mut db,r.id,v.user.id,n,&store,&value(&form,"state")?,None)?;
+            return go(&link);
+        }
+        let mut state=String::new();
         let mut tag=String::new();
         let mut notes=String::new();
         let mut branch=String::new();
         let mut name=String::new();
         let mut bytes=Vec::new();
-        let limits=MultipartLimits{fields:3,files:1,field_bytes:8192,file_bytes:49152,total_bytes:61000};
+        let limits=MultipartLimits{fields:4,files:1,field_bytes:8192,file_bytes:49152,total_bytes:61000};
         for part in req.multipart(&limits).map_err(|_|Error::UnprocessableContent)?{
             if part.name.as_slice()==b"asset" {
                 if !part.data.is_empty(){
@@ -55,36 +89,55 @@ pub fn show(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
                 continue;
             }
             let val=String::from_utf8(part.data).map_err(|_|Error::BadRequest)?;
-            match part.name.as_slice(){b"tag"=>tag=val,b"notes"=>notes=val,b"branch"=>branch=val,_=>return Err(Error::BadRequest)}
+            match part.name.as_slice(){b"tag"=>tag=val,b"notes"=>notes=val,b"branch"=>branch=val,b"state"=>state=val,_=>return Err(Error::BadRequest)}
         }
-        let (source,oid)=branch.split_once(':').ok_or(Error::BadRequest)?;
-        if !forge_git::valid_branch(&tag) || !forge_git::valid_oid(oid){return Err(Error::BadRequest);}
-        publish(&mut db,v.user.id,r.id,&store,tag,source,oid,notes,name,bytes)?;
+        if state.is_empty(){state=String::from(if tag.contains('-'){"prerelease"}else{"latest"});}
+        let existing;
+        let (source,oid)=if branch=="existing"{
+            existing=forge_git::resolve_tag(&store,&tag).map_err(|_|Error::NotFound)?;
+            ("",existing.as_str())
+        }else{branch.split_once(':').ok_or(Error::BadRequest)?};
+        create(&mut db,v.user.id,r.id,&store,tag,source,oid,notes,name,bytes,&state)?;
         return go(&link);
     }
+    if req.query_u64(b"file").map_err(|_|Error::BadRequest)?.is_some(){
+        let release=storage::number(req,b"file")?;
+        if !r.write && db.query("SELECT 1 FROM rf_public_releases WHERE repo_id=? AND id=?",
+            &[I(r.id),I(release)]).map_err(|_|Error::Internal)?.is_empty(){return Err(Error::NotFound);}
+        let name=value(&req.query_values().map_err(|_|Error::BadRequest)?,"name")?;
+        return storage::asset(v.state,r.id,release,&name);
+    }
     if let Some(asset)=req.query_u64(b"asset").map_err(|_|Error::BadRequest)?{
-        let rows=db.query("SELECT filename,data FROM rf_releases WHERE repo_id=? AND id=? AND filename<>''",
-            &[id,Value::Integer(asset as i64)]).map_err(|_|Error::Internal)?;
+        let rows=db.query("SELECT filename,data FROM rf_releases WHERE repo_id=? AND id=? AND filename<>''
+            AND (?=1 OR id IN(SELECT id FROM rf_public_releases))",
+            &[id,Value::Integer(asset as i64),I(if r.write{1}else{0})]).map_err(|_|Error::Internal)?;
         let [Value::Text(name),Value::Blob(bytes)]=rows.first().ok_or(Error::NotFound)?.as_slice() else{return Err(Error::Internal);};
         return Response::attachment(name.as_bytes(),bytes.clone());
     }
     let tab=crate::web::optional(&req.query_values().map_err(|_|Error::BadRequest)?,"tab")?;
     let mut html=format!(r#"<div class="release-title"><h1>{}</h1>"#,title);
     let branches=forge_git::branches(&store).map_err(|_|Error::Internal)?;
-    if r.write && !branches.is_empty(){
+    if r.write {
         let label=s(en,"Новый релиз","New release");
         html.push_str(&format!(r#"<a href="{0}?tab=new" title="{1}" aria-label="{1}" class="release-add">{2}</a>"#,
             link,label,crate::icons::icon("plus")));
     }
     html.push_str("</div>");
-    if tab=="new" && r.write && !branches.is_empty(){
+    if tab=="new" && r.write {
         html.push_str(&format!(r#"<form method="post" class="stack" enctype="multipart/form-data" action="{}"><label>{}<select name="branch">"#,
-            h(&mutation_path(&link,r.id)),s(en,"Ветка","Branch")));
+            h(&mutation_path(&link,r.id)),s(en,"Источник","Source")));
+        html.push_str(&format!(r#"<option value="existing">{}</option>"#,s(en,"Существующий тег","Existing tag")));
         for b in &branches{html.push_str(&format!(r#"<option value="{}:{}">{} · {}</option>"#,h(&b.name),b.oid,h(&b.name),&b.oid[..8]));}
+        html.push_str(&format!(r#"</select></label><label>{}<select name="state">
+<option value="draft">{}</option><option value="published">{}</option><option value="prerelease">Prerelease</option>
+<option value="latest">Latest</option>"#,s(en,"Статус","Status"),s(en,"Черновик","Draft"),s(en,"Опубликован","Published")));
         html.push_str(&format!(r#"</select></label><label>{}<input name="tag" required placeholder="v1.0.0" maxlength="128"></label>
-<label>{}<textarea name="notes" maxlength="2000"></textarea></label><label>{}<input type="file" name="asset"></label>
+<label>{}<textarea name="notes" maxlength="2000"></textarea></label>
+<small>{}</small><noscript><label>{}<input type="file" name="asset"></label></noscript>
 <div class="row"><button class="primary">{}</button><a href="{}">{}</a></div></form>"#,s(en,"Тег","Tag"),s(en,"Описание","Notes"),
-            s(en,"Вложение до 48 КиБ · имя латиницей","Attachment up to 48 KiB · ASCII filename"),s(en,"Опубликовать","Publish"),link,s(en,"Отмена","Cancel")));
+            s(en,"Сохраните черновик, чтобы добавить файлы перед публикацией.","Save a draft to add files before publishing."),
+            s(en,"Без JavaScript можно вложить один файл до 48 КиБ.","Without JavaScript, attach one file up to 48 KiB."),
+            s(en,"Создать","Create"),link,s(en,"Отмена","Cancel")));
         return page(v,Some(r),title,&html);
     }
     let tags_tab=tab=="tags";
@@ -100,18 +153,193 @@ pub fn show(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
         }
         return page(v,Some(r),title,&html);
     }
-    let rows=db.query("SELECT id,tag,oid,notes,filename FROM rf_releases WHERE repo_id=? ORDER BY id DESC LIMIT 50",&[id]).map_err(|_|Error::Internal)?;
+    let rows=db.query("SELECT r.id,r.tag,r.oid,r.notes,r.filename,f.state FROM rf_releases r
+        JOIN rf_release_flags f ON r.id=f.release WHERE r.repo_id=? AND (?=1 OR f.state<>'draft')
+        ORDER BY r.id DESC LIMIT 50",&[id,I(if r.write{1}else{0})]).map_err(|_|Error::Internal)?;
     if rows.is_empty(){html.push_str(s(en,"<p>Релизов пока нет.</p>","<p>No releases yet.</p>"));}
-    for (index,row) in rows.iter().enumerate(){
-        if let [Value::Integer(n),Value::Text(tag),Value::Text(oid),Value::Text(notes),Value::Text(name)]=row.as_slice(){
-            let label=if tag.contains('-'){s(en,"Предварительный","Prerelease")}else if index==0{s(en,"Последний","Latest")}else{""};
+    for row in &rows{
+        if let [Value::Integer(n),Value::Text(tag),Value::Text(oid),Value::Text(notes),Value::Text(name),T(state)]=row.as_slice(){
+            let label=match state.as_str(){"draft"=>s(en,"Черновик","Draft"),"prerelease"=>s(en,"Предварительный","Prerelease"),
+                "latest"=>s(en,"Последний","Latest"),_=>""};
             html.push_str(&format!(r#"<article class="release-row"><h2>{}<span class="release-label">{}</span></h2>
 <a href="{}/commits?sha={}"><code>{}</code></a> · <a href="{}/explore?mode=archive&amp;sha={}&amp;format=zip">ZIP</a>"#,
                 h(tag),label,base(r),h(oid),h(oid),base(r),h(oid)));
             if !notes.is_empty(){html.push_str(&format!("<pre>{}</pre>",h(notes)));}
             if !name.is_empty(){html.push_str(&format!(r#"<a href="{}?asset={}">↓ {}</a>"#,link,n,h(name)));}
+            let files=linked_files(&mut db,r.id,*n)?;
+            for item in &files{
+                if let [T(filename),I(size),T(digest)]=item.as_slice(){
+                    html.push_str(&format!(r#"<p><a href="{}?file={}&amp;name={}">↓ {} · {} B</a> <code>{}</code></p>"#,
+                        link,n,h(filename),h(filename),size,h(digest)));
+                }
+            }
+            if r.write {
+                html.push_str(&format!(r#"<form class="row" data-files="/api/v1/releases/files?repo_id={}&amp;release={}">
+                    <input type="file" multiple required aria-label="{}"><button>{}</button><output></output></form>"#,
+                    r.id,n,s(en,"Вложения","Attachments"),s(en,"Загрузить","Upload")));
+                if state=="draft"{
+                    html.push_str(&format!(r#"<form class="row" method="post" action="{}&amp;publish=1">
+                    <input type="hidden" name="id" value="{}"><select name="state" aria-label="Status">
+                    <option value="published">{}</option><option value="prerelease">Prerelease</option><option value="latest">Latest</option>
+                    </select><button>{}</button></form>"#,h(&mutation_path(&link,r.id)),n,s(en,"Обычный","Published"),s(en,"Опубликовать","Publish")));
+                }
+            }
             html.push_str("</article>");
         }
     }
+    if r.write {html.push_str(r#"<script src="/release-files.js" defer></script>"#);}
     page(v,Some(r),title,&html)
 }
+
+fn flags(tx:&mut fang_sqlite::Transaction<'_>,repo:i64,id:i64,state:&str)->Result<(),Error>{
+    if !matches!(state,"draft"|"prerelease"|"published"|"latest"){return Err(Error::BadRequest);}
+    if state=="latest"{
+        tx.execute("UPDATE rf_release_flags SET state='published' WHERE state='latest' AND release IN
+            (SELECT id FROM rf_releases WHERE repo_id=?)",&[I(repo)]).map_err(|_|Error::Internal)?;
+    }
+    tx.execute("INSERT INTO rf_release_flags(release,state) VALUES(?,?)
+        ON CONFLICT(release) DO UPDATE SET state=excluded.state",&[I(id),T(state.to_string())]).map_err(|_|Error::Internal)
+}
+
+fn change(db:&mut Connection,repo:i64,user:i64,id:i64,store:&str,state:&str,notes:Option<String>)->Result<(),Error>{
+    let mut tx=db.transaction().map_err(|_|Error::Internal)?;
+    let row=tx.query("SELECT r.tag,r.oid FROM rf_releases r JOIN rf_visible v ON r.repo_id=v.id
+        WHERE r.repo_id=? AND r.id=? AND v.viewer_id=? AND v.can_write=1",
+        &[I(repo),I(id),I(user)]).map_err(|_|Error::Internal)?;
+    let Some([T(tag),T(oid)])=row.first().map(|r|r.as_slice()) else{return Err(Error::NotFound);};
+    if !state.is_empty(){
+        if state=="draft" || forge_git::resolve_tag(store,tag).map_err(|_|Error::Conflict)?!=*oid{return Err(Error::Conflict);}
+        flags(&mut tx,repo,id,state)?;
+    }
+    if let Some(text)=notes{
+        if text.len()>8192{return Err(Error::BadRequest);}
+        tx.execute("UPDATE rf_releases SET notes=? WHERE id=?",&[T(text),I(id)]).map_err(|_|Error::Internal)?;
+    }
+    tx.commit().map_err(|_|Error::Internal)
+}
+
+fn api(s:&State,req:&Request)->Reply{
+    let (repo,owner)=s.actions.api_grant(storage::bearer(req)?,"release").map_err(|_|Error::Forbidden)?;
+    let mut db=forge_work::open(&s.db).map_err(|_|Error::Internal)?;
+    let path=forge_git::repo_path(&s.root,repo).map_err(|_|Error::Internal)?;
+    let fields=req.form_values().map_err(|_|Error::BadRequest)?;
+    let op=value(&fields,"op")?;
+    let id=if op=="create" {
+        let tag=value(&fields,"tag")?;
+        let source=optional(&fields,"branch")?;
+        let oid=value(&fields,"sha")?;
+        let state=optional(&fields,"state")?;
+        create(&mut db,owner,repo,&path,tag,&source,&oid,optional(&fields,"notes")?,String::new(),Vec::new(),
+            if state.is_empty(){"draft"}else{&state})?
+    }else{
+        let id=value(&fields,"release")?.parse::<i64>().map_err(|_|Error::BadRequest)?;
+        match op.as_str(){
+            "update"=>change(&mut db,repo,owner,id,&path,"",Some(value(&fields,"notes")?))?,
+            "publish"=>{
+                let state=value(&fields,"state")?;
+                if state.is_empty(){return Err(Error::BadRequest);}
+                change(&mut db,repo,owner,id,&path,&state,None)?;
+            },
+            "attach"=>{
+                let run=value(&fields,"run")?.parse::<i64>().map_err(|_|Error::BadRequest)?;
+                let name=value(&fields,"name")?;
+                if !storage::filename(&name){return Err(Error::BadRequest);}
+                let mut tx=db.transaction().map_err(|_|Error::Internal)?;
+                tx.execute("INSERT INTO rf_release_files(release,file,name)
+                    SELECT r.id,f.id,? FROM rf_releases r JOIN rf_run_state q ON r.repo_id=q.repo_id AND q.oid=r.oid
+                    JOIN rf_files f ON f.run=q.id AND f.attempt=q.attempt AND f.repo=r.repo_id
+                    WHERE r.id=? AND r.repo_id=? AND q.id=? AND q.status='success' AND f.kind='artifact'
+                    AND f.owner=? AND f.digest IS NOT NULL AND f.expires>unixepoch()
+                    AND (SELECT count(*) FROM rf_release_files WHERE release=r.id)<64",
+                    &[T(name),I(id),I(repo),I(run),I(owner)]).map_err(|_|Error::Conflict)?;
+                if !matches!(tx.query("SELECT changes()",&[]).map_err(|_|Error::Internal)?[0].as_slice(),[I(1)]){
+                    return Err(Error::Conflict);
+                }
+                tx.commit().map_err(|_|Error::Internal)?;
+            },
+            _=>return Err(Error::BadRequest)
+        }
+        id
+    };
+    let body=JsonWriter::new().integer("id",id).map_err(|_|Error::Internal)?.finish();
+    Response::json(Status::Ok,body).map_err(|_|Error::Internal)
+}
+
+fn linked_files(db:&mut Connection,repo:i64,id:i64)->Result<Vec<Vec<Value>>,Error>{
+    db.query("SELECT a.name,f.size,f.digest FROM rf_release_files a JOIN rf_files f ON a.file=f.id
+        WHERE a.release=? AND f.repo=? ORDER BY a.name",&[I(id),I(repo)]).map_err(|_|Error::Internal)
+}
+
+fn encode(_:JsonError)->Error{Error::Internal}
+
+fn metadata(s:&State,req:&Request)->Reply{
+    let (repo,_)=s.actions.api_grant(storage::bearer(req)?,"release").map_err(|_|Error::Forbidden)?;
+    let mut db=forge_work::open(&s.db).map_err(|_|Error::ServiceUnavailable)?;
+    let selected=if req.query_u64(b"release").map_err(|_|Error::BadRequest)?.is_some(){
+        storage::number(req,b"release")?
+    }else{0};
+    // Keep notes and file metadata out of the index. Never read inline bytes here.
+    let rows=db.query("SELECT r.id,r.tag,r.oid,f.state,CASE WHEN ?=0 THEN '' ELSE r.notes END,r.filename
+        FROM rf_releases r JOIN rf_release_flags f ON f.release=r.id
+        WHERE r.repo_id=? AND (?=0 OR r.id=?) ORDER BY r.id DESC LIMIT 50",
+        &[I(selected),I(repo),I(selected),I(selected)]).map_err(|_|Error::ServiceUnavailable)?;
+    let limits=JsonLimits::new(256*1024).ok_or(Error::Internal)?;
+    let mut index=JsonArray::with_limits(limits);
+    for row in &rows{
+        let [I(id),T(tag),T(oid),T(state),T(notes),T(legacy)]=row.as_slice() else{return Err(Error::Internal);};
+        let item=JsonWriter::with_limits(limits).integer("id",*id).map_err(encode)?
+            .string("tag",tag.as_bytes()).map_err(encode)?
+            .string("sha",oid.as_bytes()).map_err(encode)?
+            .string("state",state.as_bytes()).map_err(encode)?;
+        if selected!=0{
+            let mut files=JsonArray::new();
+            for entry in linked_files(&mut db,repo,*id)?{
+                let [T(name),I(size),T(digest)]=entry.as_slice() else{return Err(Error::Internal);};
+                let file=JsonWriter::new().string("name",name.as_bytes()).map_err(encode)?
+                    .integer("size",*size).map_err(encode)?
+                    .string("sha256",digest.as_bytes()).map_err(encode)?;
+                files=files.object(file).map_err(encode)?;
+            }
+            let doc=item.string("notes",notes.as_bytes()).map_err(encode)?
+                .string("legacy_filename",legacy.as_bytes()).map_err(encode)?
+                .array("files",files).map_err(encode)?;
+            return Response::json_with_limits(Status::Ok,doc.finish(),limits).map_err(encode);
+        }
+        index=index.object(item).map_err(encode)?;
+    }
+    if selected!=0{return Err(Error::NotFound);}
+    Response::json_with_limits(Status::Ok,index.finish(),limits).map_err(encode)
+}
+
+pub fn mount(app:&mut App,state:Arc<State>)->io::Result<()>{
+    for method in ["GET","POST"] {
+        let s=state.clone();
+        app.route(method.as_bytes(),b"/api/v1/releases",move|req,_|{
+            let mut response=if method=="GET"{metadata(&s,req)}else{api(&s,req)}?;
+            response.add_header(b"Cache-Control",b"no-store").map_err(|_|Error::Internal)?;
+            Ok(response)
+        })?;
+    }
+    app.get(b"/release-files.js",|_,_|Response::binary(Status::Ok,b"text/javascript; charset=utf-8",FILES.as_bytes().to_vec()))?;
+    Ok(())
+}
+
+const FILES:&str=r#"
+for(const form of document.querySelectorAll('form[data-files]')){
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    const button=form.querySelector('button'), files=form.querySelector('input').files;
+    const message=form.querySelector('output');
+    button.disabled=true;
+    try{
+      for(const file of files) {
+        message.textContent=file.name;
+        const result=await fetch(form.dataset.files+'&name='+encodeURIComponent(file.name),
+          {method:'POST',redirect:'error',headers:{'Content-Type':'application/octet-stream'},body:file});
+        if(!result.ok)throw new Error('HTTP '+result.status);
+      }
+      location.reload();
+    }catch(error){message.textContent+=' · '+error.message;button.disabled=false;}
+  };
+}
+"#;

@@ -110,6 +110,8 @@ def check_automation(owner, post_runs, db, root, worker):
     check(first == part * 8 and cursor == len(first) and second == part * 5 and end == len(part) * 13,
           "Log paging must preserve UTF-8 bytes beyond 64 KiB")
     check(call(f"runs/log{lease}&offset={end}") == (b"", end), "Unexpected page after end of log")
+    preview = owner.request(PRIVATE + f"/actions/{job['id']}?log={job['attempt']}&offset={cursor}")
+    check(preview.encode() == second, "UI log paging disagrees with API")
     tick(db, root)
     call(f"pipelines/retry?id={pid}", {}, 202)
     tick(db, root)
