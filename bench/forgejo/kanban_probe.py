@@ -94,7 +94,14 @@ def rattleforge(req,post,Form,generation):
             if not fixture_query(parse_qsl(split.query,strict_parsing=True),generation):continue
             versions=[a.get("value") for t,a in controls if t=="input" and a.get("name")=="version" and a.get("type")=="hidden"]
             if len(versions)!=1 or not positive(versions[0]):continue
-            buttons=[a.get("value") for t,a in controls if t=="button" and a.get("name")=="stage"]
+            # Earlier releases render only the two destinations. The icon
+            # switch also renders the current stage as a disabled button.
+            stages=[a for t,a in controls if t=="button" and a.get("name")=="stage"]
+            disabled=[a for a in stages if "disabled" in a]
+            if disabled:
+                if len(disabled)!=1 or disabled[0].get("value")!=current[n]:continue
+                if any(a.get("aria-pressed")!=("true" if "disabled" in a else "false") for a in stages):continue
+            buttons=[a.get("value") for a in stages if "disabled" not in a]
             if set(buttons)!=set(STAGES)-{current[n]} or len(buttons)!=2 or target not in buttons:continue
             # This is the ordinary HTML form; retain its exact repository/generation/issue/version.
             matches.append((action,{"version":versions[0],"stage":target}))
