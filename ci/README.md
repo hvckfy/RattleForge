@@ -165,6 +165,34 @@ its operator profile. A job may request up to 604800 CPU seconds per process
 are optional. The worker controls permission, quotas and available tools.
 Keep benchmark jobs on the isolated Linux adapter.
 
+## Owner and environment inputs
+
+The owner can share an input with up to 32 explicitly selected owned repositories
+at a time. Each destination receives an independent copy with its own generation
+ID. To update every copy, select all destinations again. Adding another repository
+to the account does not grant it access. Optionally limit the input to one
+environment named with 1–48 ASCII letters, digits, dots, underscores or hyphens.
+For example, an input scoped to `production` is available only
+to a job declaring `environment: production` with that name listed under
+`environments`. Matching is exact and case sensitive.
+
+| Input | Named pipeline | Direct workflow |
+| --- | --- | --- |
+| Ordinary repository variable | Included | Included |
+| Owner variable without environment | Included in all jobs of selected repositories | Excluded |
+| Owner variable with environment | Included only in the matching environment | Excluded |
+| Scoped secret | Explicit local generation ID and a dedicated project runner required | Excluded |
+
+Even when the environment restriction is empty, a shared secret requires
+the normal protected tag, environment and approval checks. Specify the exact
+project registration as `target`. User and server pools cannot claim it.
+Choose secret IDs for this repository, including any secondary entries in
+`secrets`. Granting access to a secret does not inject it automatically.
+Keep each worker's input allowlist up to date. A run can receive up to
+16 plain variables and 8 secrets, all under distinct `RF_INPUT_` names.
+Conflicting names fail dispatch. Rotating a bound secret invalidates queued
+and running jobs. Update the policy and any operator grants to the new IDs.
+
 ## Optional preapproved deployments
 
 The operator can preapprove a specific release without clicking **Approve**
@@ -212,14 +240,17 @@ Replace the example values. Check the **full commit ID** independently,
 including the deployment script. For an annotated tag use the peeled commit
 ID. Review `rf_ci.config` for the specified repository, owner and revision.
 `policy_sha256` hashes its exact stored UTF-8 bytes, without adding a trailing
-newline. Use the job's secret IDs in order, and all repository plain variable
-IDs in ascending order (or `[]`). Review their values and the worker profile.
+newline. Use the job's secret IDs in order. Supply all effective plain variable
+IDs in ascending order (or `[]`), including repository variables, owner
+variables shared with the repository and variables for this environment.
+Exclude other environments. Review their values and the worker profile.
 Use an exact ref and an isolated deployment runner with `--allow-secrets`.
 
 The scheduler rechecks the tag at dispatch. `expires` is a Unix timestamp
 in seconds applying to dispatch. Removing a grant prevents future approvals.
 Cancel an already queued or running job explicitly. Rotating a bound secret
-or changing the plain variables invalidates the run. The database ledger
+or changing any plain variable in the repository invalidates the run,
+even if the changed variable targets another environment. The database ledger
 `rf_ci_auto_deploy` records the run ID, repository, grant digest and time.
 The same grant cannot authorize a second run, even with a later expiration.
 A failed job retry requires manual review. A lost worker lease can still be

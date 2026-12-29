@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 from planner import cron, matches, parse, plan
-from scheduler import deployment_grants, parse_grants, tick
+from scheduler import deployment_grants, parse_grants, pipeline_variables, tick
 
 RULES="""
 triggers:
@@ -62,7 +62,7 @@ class Cases(unittest.TestCase):
         CREATE TABLE rf_pulls(repo_id,number,head_ref,base_ref,merged,head_oid,closed DEFAULT 0);
         CREATE TABLE rf_runs(id INTEGER PRIMARY KEY,repo_id,author_id,branch,oid,label,state DEFAULT 'queued',lease_until,secret_id,target,attempt DEFAULT 1,runner_id);
         CREATE TABLE rf_run_attempts(run_id,attempt,runner_id,log,PRIMARY KEY(run_id,attempt));
-        CREATE TABLE rf_action_inputs(id INTEGER PRIMARY KEY,repo_id,plain);
+        CREATE TABLE rf_action_inputs(id INTEGER PRIMARY KEY,repo_id,plain,name TEXT NOT NULL);
         CREATE VIEW rf_run_state AS SELECT *,state AS status FROM rf_runs;
         """)
         src=(Path(__file__).parent.parent/"forge_actions/src/pipelines.rt").read_text()
@@ -402,9 +402,9 @@ class Cases(unittest.TestCase):
     def test_multiple_secret_generations(self):
         db = self.db
         db.executescript("""
-        INSERT INTO rf_action_inputs VALUES(4,1,NULL),(8,1,NULL),(9,2,NULL);
-        CREATE TABLE rf_targets(id INTEGER PRIMARY KEY,project,label,paused);
-        INSERT INTO rf_targets VALUES(3,1,'linux',0);
+        INSERT INTO rf_action_inputs VALUES(4,1,NULL,'A'),(8,1,NULL,'B'),(9,2,NULL,'C');
+        CREATE TABLE rf_targets(id INTEGER PRIMARY KEY,project,label,paused,scope);
+        INSERT INTO rf_targets VALUES(3,1,'linux',0,1);
         """)
         source = """
         triggers: {tag: {pattern: '**'}}
@@ -445,7 +445,7 @@ class Cases(unittest.TestCase):
 
     def prepare_deploy(self, policy=DEPLOY):
         self.db.executescript("""
-        INSERT INTO rf_action_inputs VALUES(4,1,NULL),(8,1,NULL),(9,1,'us');
+        INSERT INTO rf_action_inputs VALUES(4,1,NULL,'A'),(8,1,NULL,'B'),(9,1,'us','REGION');
         CREATE TABLE rf_targets(id INTEGER PRIMARY KEY,project,label,paused,scope);
         INSERT INTO rf_targets VALUES(3,1,'dedicated',0,1);
         """)
@@ -464,6 +464,113 @@ class Cases(unittest.TestCase):
     def grant_step(self, grant):
         with patch("scheduler.deployment_grants", return_value=parse_grants(json.dumps([grant]).encode())):
             self.step()
+
+    def scoped_variables(self):
+        self.db.executescript("""
+        INSERT INTO rf_action_inputs VALUES
+            (10,1,'fr','@:LOCALE'),(11,1,'a','@prod:URL'),(12,1,'b','@dev:URL'),
+            (13,2,'other-project','@prod:OTHER'),(14,1,'old-owner','@prod:OLD'),
+            (15,1,'orphan','@:ORPHAN'),(16,1,'invalid','@dev:MISMATCH');
+        INSERT INTO rf_input_scopes VALUES
+            (10,1,'','LOCALE'), (11,1,'prod','URL'), (12,1,'dev','URL'),
+            (13,1,'prod','OTHER'), (14,2,'prod','OLD'), (16,1,'prod','MISMATCH');
+        """)
+
+    def test_pipeline_env_is_explicit_even_when_empty(self):
+        self.scoped_variables()
+        self.start("""
+        triggers: {manual: {}}
+        environments: [dev]
+        jobs:
+          build: {runner: linux, run: build}
+          preview: {runner: linux, run: preview, environment: dev}
+        """)
+        db = self.db
+        cfg = db.execute("SELECT * FROM rf_ci").fetchone()
+        self.assertEqual([tuple(r) for r in pipeline_variables(db, cfg, "")], [(10,"LOCALE")])
+        self.assertEqual([tuple(r) for r in pipeline_variables(db, cfg, "dev")], [(10,"LOCALE"),(12,"URL")])
+        self.assertEqual([tuple(r) for r in pipeline_variables(db, cfg, "DEV")], [(10,"LOCALE")])
+        self.assertEqual(dict(db.execute("SELECT run,environment FROM rf_run_env")), {1:""})
+        db.execute("UPDATE rf_runs SET state='success'")
+        self.step()
+        self.send("approve",1)
+        self.assertEqual(dict(db.execute("SELECT run,environment FROM rf_run_env")), {1:"",2:"dev"})
+
+    def test_trusted_grants_pin_only_effective_variable_generations(self):
+        grant = self.prepare_deploy()
+        self.scoped_variables()
+        db = self.db
+        db.execute("UPDATE rf_action_inputs SET name='@prod:DEPLOY_KEY' WHERE id=4")
+        db.execute("UPDATE rf_action_inputs SET name='@:CREDENTIAL' WHERE id=8")
+        db.execute("INSERT INTO rf_input_scopes VALUES(4,1,'prod','DEPLOY_KEY'),(8,1,'','CREDENTIAL')")
+        for ids in ([9], [9,10], [9,10,11,12], [9,10,11,13], [9,10,11,14]):
+            self.grant_step({**grant, "variables":ids})
+            self.assertEqual(self.statuses(), {"deploy":"approval"})
+        self.grant_step({**grant, "variables":[9,10,11]})
+        self.assertEqual(self.statuses(), {"deploy":"queued"})
+        self.assertEqual(tuple(db.execute("SELECT run,environment FROM rf_run_env").fetchone()), (1,"prod"))
+        db.execute("DELETE FROM rf_action_inputs WHERE id=8")
+        self.assertEqual(self.statuses(), {"deploy":"cancelled"})
+        self.assertIsNone(db.execute("SELECT * FROM rf_input_scopes WHERE input=8").fetchone())
+
+    def test_scoped_secret_rechecks_at_dispatch(self):
+        self.prepare_deploy()
+        db = self.db
+        db.execute("UPDATE rf_action_inputs SET name='@prod:KEY' WHERE id=4")
+        db.execute("UPDATE rf_action_inputs SET name='@:PASSWORD' WHERE id=8")
+        db.execute("INSERT INTO rf_input_scopes VALUES(4,1,'prod','KEY'),(8,1,'','PASSWORD')")
+        for change in (
+            "UPDATE rf_input_scopes SET environment='dev' WHERE input=4; UPDATE rf_action_inputs SET name='@dev:KEY' WHERE id=4",
+            "UPDATE rf_input_scopes SET owner=2 WHERE input=8",
+            "UPDATE rf_targets SET scope=0",
+            "UPDATE rf_targets SET scope=-1",
+            "UPDATE rf_action_inputs SET repo_id=2 WHERE id=8",
+            "UPDATE rf_input_scopes SET name='REGION' WHERE input=8; UPDATE rf_action_inputs SET name='@:REGION' WHERE id=8",
+            "UPDATE rf_input_scopes SET name='KEY' WHERE input=8; UPDATE rf_action_inputs SET name='@:KEY' WHERE id=8",
+            "UPDATE rf_action_inputs SET name='@prod:BAD_ALIAS' WHERE id=8",
+            "UPDATE rf_targets SET paused=1",
+        ):
+            with self.subTest(change=change):
+                db.executescript(change)
+                self.send("approve",1)
+                self.assertEqual(self.statuses(), {"deploy":"failed"})
+                self.assertEqual(db.execute("SELECT count(*) FROM rf_runs").fetchone()[0],0)
+                db.execute("UPDATE rf_input_scopes SET owner=1,environment='prod' WHERE input=4")
+                db.execute("UPDATE rf_input_scopes SET owner=1,name='PASSWORD' WHERE input=8")
+                db.execute("UPDATE rf_action_inputs SET name='@prod:KEY' WHERE id=4")
+                db.execute("UPDATE rf_action_inputs SET name='@:PASSWORD',repo_id=1 WHERE id=8")
+                db.execute("UPDATE rf_targets SET scope=1,paused=0")
+                self.send("retry",1)
+        self.send("approve",1)
+        self.assertEqual(self.statuses(), {"deploy":"queued"})
+
+    def test_unscoped_secrets_keep_existing_approved_target_policy(self):
+        self.prepare_deploy()
+        self.db.execute("UPDATE rf_targets SET scope=-1")
+        self.send("approve",1)
+        self.assertEqual(self.statuses(), {"deploy":"queued"})
+
+    def test_owner_transfer_invalidates_pending_deployment(self):
+        grant = self.prepare_deploy()
+        db = self.db
+        db.execute("UPDATE rf_action_inputs SET name='@prod:KEY' WHERE id=4")
+        db.execute("INSERT INTO rf_input_scopes VALUES(4,1,'prod','KEY')")
+        db.execute("UPDATE rf_repos SET owner_id=2 WHERE id=1")
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(), {})
+        self.assertEqual(db.execute("SELECT count(*) FROM rf_runs").fetchone()[0],0)
+
+    def test_combined_variable_budget(self):
+        db = self.db
+        db.executemany("INSERT INTO rf_action_inputs VALUES(?,1,'value',?)",
+                       [(i, f"ITEM_{i}") for i in range(1,18)])
+        db.execute("UPDATE rf_action_inputs SET name='@:EXTRA' WHERE id=17")
+        db.execute("INSERT INTO rf_input_scopes VALUES(17,1,'','EXTRA')")
+        self.start("triggers: {manual: {}}\njobs: {build: {runner: linux, run: build}}")
+        self.assertEqual(self.statuses(), {"build":"failed"})
+        db.execute("DELETE FROM rf_action_inputs WHERE id=17")
+        self.send("retry",1)
+        self.assertEqual(self.statuses(), {"build":"queued"})
 
     def test_operator_deployment_is_single_use_and_pinned(self):
         grant = self.prepare_deploy()

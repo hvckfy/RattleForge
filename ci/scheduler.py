@@ -283,6 +283,17 @@ def parse_grants(raw):
     return grants
 
 
+def pipeline_variables(db, cfg, environment):
+    """Mirror the claim-time effective set without reading any values."""
+    return db.execute("""SELECT a.id, coalesce(s.name,a.name)
+        FROM rf_action_inputs a JOIN rf_repos r ON r.id=a.repo_id AND r.owner_id=? AND r.ready=1
+        LEFT JOIN rf_input_scopes s ON s.input=a.id
+        WHERE a.repo_id=? AND a.plain IS NOT NULL AND
+          ((s.input IS NULL AND a.name NOT LIKE '@%') OR
+           (s.owner=r.owner_id AND s.environment IN ('',?) AND a.name='@'||s.environment||':'||s.name))
+        ORDER BY a.id""", (cfg["owner"], cfg["repo"], environment)).fetchall()
+
+
 def authorize_deployment(db, path, cfg, p, data, name):
     job = data["jobs"][name]
     if (job["approval"] != "trusted" or job.get("when","success") != "success"
@@ -297,8 +308,7 @@ def authorize_deployment(db, path, cfg, p, data, name):
     ref = "refs/tags/" + p["ref"]
     # Exact comparisons only, including the immutable generations of all
     # inputs. JSON string comparison distinguishes true from 1, 1.0, etc.
-    variables = [row[0] for row in db.execute("""SELECT id FROM rf_action_inputs
-        WHERE repo_id=? AND plain IS NOT NULL ORDER BY id""", (repo,))]
+    variables = [key for key, _ in pipeline_variables(db, cfg, job["environment"])]
     key = json.dumps(dict(
         repo=repo, owner=cfg["owner"], revision=cfg["revision"],
         policy_sha256=hashlib.sha256(cfg["config"].encode()).hexdigest(),
@@ -341,11 +351,24 @@ def dispatch(db, cfg, p, data, name, bench, states, runs, outputs):
     j = data["jobs"][name]
     repo = cfg["repo"]
     task = job_task(data, name, bench)
+    environment = j.get("environment", "")
+    variables = pipeline_variables(db, cfg, environment)
+    names = {field for _, field in variables}
+    check(len(names) == len(variables) <= 16, "conflicting or excessive variables")
     if "secret" in j:
         for key in j.get("secrets", [j["secret"]]):
-            check(db.execute("""SELECT 1 FROM rf_targets t JOIN rf_action_inputs s ON t.project=s.repo_id
-                WHERE s.repo_id=? AND s.plain IS NULL AND s.id=? AND t.id=? AND t.label=? AND t.paused=0""",
-                (repo, key, j["target"], j["runner"])).fetchone(), "secret unavailable")
+            secret = db.execute("""SELECT coalesce(s.name,a.name) FROM rf_targets t
+                JOIN rf_repos r ON r.id=t.project AND r.owner_id=? AND r.ready=1
+                JOIN rf_action_inputs a ON a.repo_id=t.project
+                LEFT JOIN rf_input_scopes s ON s.input=a.id
+                WHERE a.repo_id=? AND a.plain IS NULL AND a.id=?
+                  AND t.id=? AND t.label=? AND t.paused=0
+                  AND ((s.input IS NULL AND a.name NOT LIKE '@%') OR (s.owner=r.owner_id
+                       AND s.environment IN ('',?) AND a.name='@'||s.environment||':'||s.name
+                       AND t.scope=t.project))""",
+                (cfg["owner"], repo, key, j["target"], j["runner"], environment)).fetchone()
+            check(secret and secret[0] not in names, "secret unavailable or conflicting")
+            names.add(secret[0])
     else:
         for param, ref in j.get("from", {}).items():
             producer, _, key = ref.rpartition(".")
@@ -361,6 +384,8 @@ def dispatch(db, cfg, p, data, name, bench, states, runs, outputs):
     rid = db.execute("""INSERT INTO rf_runs(repo_id,author_id,branch,oid,label,secret_id,target)
          VALUES(?,?,?,?,?,?,?)""", (repo, cfg["owner"], p["ref"], p["oid"], j["runner"],
                                     j.get("secret"), j.get("target"))).lastrowid
+    # Even "" is explicit: direct jobs have no row and cannot use scoped inputs.
+    db.execute("INSERT INTO rf_run_env(run,environment) VALUES(?,?)", (rid, environment))
     db.execute("UPDATE rf_ci_jobs SET run=?,spec=? WHERE pipe=? AND name=?", (rid, spec, p["id"], name))
     if len(j.get("secrets", [])) > 1:
         db.executemany("INSERT INTO rf_extra_secrets(run,input) VALUES(?,?)",
