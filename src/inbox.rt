@@ -32,19 +32,7 @@ pub fn show(v:&Viewer,req:&Request,post:bool)->Reply{
     }
     let en=v.en;
     let title=s(en,"Уведомления","Notifications");
-    let rows=db.query("SELECT e.id,v.owner,v.name,e.kind,e.number,u.name,e.stamp,coalesce(i.title,p.title),
-        coalesce(ic.body,pc.body,i.body,p.title),coalesce(i.author_id,p.author_id),coalesce(seen.last_id,0)
-        FROM rf_events e JOIN rf_visible v ON v.id=e.repo AND v.viewer_id=?
-        JOIN rf_users u ON u.id=e.actor LEFT JOIN rf_seen seen ON seen.viewer=v.viewer_id
-        LEFT JOIN rf_issues i ON e.kind='issues' AND i.repo_id=e.repo AND i.number=e.number
-        LEFT JOIN rf_pulls p ON e.kind='pulls' AND p.repo_id=e.repo AND p.number=e.number
-        LEFT JOIN rf_issue_comments ic ON e.kind='issues' AND ic.id=e.comment AND ic.repo_id=e.repo
-        LEFT JOIN rf_pull_comments pc ON e.kind='pulls' AND pc.id=e.comment AND pc.repo_id=e.repo
-        WHERE e.actor<>v.viewer_id AND (i.number IS NOT NULL OR p.number IS NOT NULL)
-        AND (e.comment=0 OR ic.id IS NOT NULL OR pc.id IS NOT NULL)
-        AND (coalesce(i.author_id,p.author_id)=v.viewer_id OR instr(coalesce(ic.body,pc.body,i.body,p.title),'@'||?)>0
-            OR (e.comment=0 AND instr(coalesce(i.title,p.title),'@'||?)>0))
-        ORDER BY e.id DESC LIMIT 100",&[user,Value::Text(v.user.name.clone()),Value::Text(v.user.name.clone())]).map_err(|_|Error::Internal)?;
+    let rows=visible(&mut db,v.user.id,&v.user.name)?;
     let mut html=format!("<h1>{}</h1>",title);
     let mut newest=0;
     for row in rows{
@@ -63,4 +51,37 @@ pub fn show(v:&Viewer,req:&Request,post:bool)->Reply{
     else{html.push_str(s(en,"Здесь появятся упоминания и ответы на ваши задачи и PR.","Mentions and replies to your issues and PRs will appear here."));}
     html.push_str(r#"<script src="/refresh.js" defer></script>"#);
     page(v,None,title,&html)
+}
+
+fn visible(db:&mut Connection,viewer:i64,name:&str)->Result<Vec<Vec<Value>>,Error>{
+    let user=Value::Integer(viewer);
+    let rows=db.query("SELECT e.id,v.owner,v.name,e.kind,e.number,u.name,e.stamp,coalesce(i.title,p.title),
+        coalesce(ic.body,pc.body,i.body,p.title),coalesce(i.author_id,p.author_id),coalesce(seen.last_id,0)
+        FROM rf_events e JOIN rf_visible v ON v.id=e.repo AND v.viewer_id=?
+        JOIN rf_users u ON u.id=e.actor LEFT JOIN rf_seen seen ON seen.viewer=v.viewer_id
+        LEFT JOIN rf_issues i ON e.kind='issues' AND i.repo_id=e.repo AND i.number=e.number
+        LEFT JOIN rf_pulls p ON e.kind='pulls' AND p.repo_id=e.repo AND p.number=e.number
+        LEFT JOIN rf_issue_comments ic ON e.kind='issues' AND ic.id=e.comment AND ic.repo_id=e.repo
+        LEFT JOIN rf_pull_comments pc ON e.kind='pulls' AND pc.id=e.comment AND pc.repo_id=e.repo
+        WHERE e.actor<>v.viewer_id AND (i.number IS NOT NULL OR p.number IS NOT NULL)
+        AND (e.comment=0 OR ic.id IS NOT NULL OR pc.id IS NOT NULL)
+        AND (coalesce(i.author_id,p.author_id)=v.viewer_id OR instr(coalesce(ic.body,pc.body,i.body,p.title),'@'||?)>0
+            OR (e.comment=0 AND instr(coalesce(i.title,p.title),'@'||?)>0))
+        ORDER BY e.id DESC LIMIT 100",&[user,Value::Text(name.to_string()),Value::Text(name.to_string())]).map_err(|_|Error::Internal)?;
+    Ok(rows)
+}
+
+pub fn messages(db:&mut Connection,viewer:i64,name:&str)->Result<String,Error>{
+    let rows=visible(db,viewer,name)?;
+    let mut text=String::new();
+    for row in rows{
+        if let [Value::Integer(id),Value::Text(owner),Value::Text(repo),Value::Text(kind),Value::Integer(n),Value::Text(actor),
+            Value::Text(stamp),Value::Text(subject),Value::Text(body),Value::Integer(author),Value::Integer(seen)]=row.as_slice(){
+            let mentioned=[body,subject].iter().any(|text|text.split('@').skip(1).any(|rest|
+                rest.split(|c:char|!c.is_ascii_alphanumeric() && c!='-' && c!='_').next()==Some(name)));
+            if !mentioned && *author!=viewer{continue;}
+            text.push_str(&format!("{}{} {}/{}/{}/{} @{} · {} {}\n",id,if id>seen{"*"}else{""},owner,repo,kind,n,actor,stamp,subject));
+        }
+    }
+    Ok(text)
 }

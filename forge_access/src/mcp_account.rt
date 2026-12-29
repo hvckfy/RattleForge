@@ -1,4 +1,4 @@
-//! Account-scoped read authorization, separate from sessions and Git.
+//! Account-scoped MCP authorization, separate from sessions and Git.
 use crate::{Access, Error, TokenKey, digest, flag, issue, one, text};
 use fang_sqlite::{Transaction, Value};
 
@@ -8,7 +8,7 @@ const WIRE_PREFIX: &str = "rfm1_";
 pub struct McpAccountAuth { key: TokenKey }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct McpTokenStatus { pub id: i64, pub expires: i64 }
+pub struct McpTokenStatus { pub id: i64, pub expires: i64, pub writable: bool }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpRepo { pub id: i64, pub owner: String, pub name: String, pub private: bool }
@@ -62,17 +62,21 @@ impl McpAccountAuth {
                 [v] if matches!(v.as_slice(),[Value::Integer(1)]) => (),
                 _ => return Err(Error::Unavailable),
             }
+            // Legacy credentials stay read-only. A rotation never inherits the flag.
+            tx.execute("CREATE TABLE IF NOT EXISTS rf_mcp_write(
+                credential INTEGER PRIMARY KEY REFERENCES rf_mcp_account_tokens(id) ON DELETE CASCADE
+            ) STRICT",&[])?;
             Ok(())
         })
     }
 
     pub fn status(&self,a: &Access,session: &str) -> Result<Option<McpTokenStatus>,Error> {
         a.as_user(session,|tx,actor| {
-            let rows=tx.query("SELECT id,expires FROM rf_mcp_account_tokens WHERE user_id=? AND expires>unixepoch()",
+            let rows=tx.query("SELECT id,expires,EXISTS(SELECT 1 FROM rf_mcp_write WHERE credential=id) FROM rf_mcp_account_tokens WHERE user_id=? AND expires>unixepoch()",
                 &[Value::Integer(actor.id)])?;
             if rows.is_empty(){return Ok(None);}
             match one(&rows)? {
-                [Value::Integer(id),Value::Integer(expires)] => Ok(Some(McpTokenStatus{id:*id,expires:*expires})),
+                [Value::Integer(id),Value::Integer(expires),Value::Integer(w)] => Ok(Some(McpTokenStatus{id:*id,expires:*expires,writable:flag(*w)?})),
                 _ => Err(Error::Unavailable),
             }
         })
@@ -82,6 +86,10 @@ impl McpAccountAuth {
     /// invalidated atomically. Existing secure random/HMAC provider does all
     /// token generation and hashing; the new prefix is only type separation.
     pub fn issue(&self,a: &Access,session: &str,expected: i64) -> Result<String,Error> {
+        self.issue_with_access(a,session,expected,false)
+    }
+
+    pub fn issue_with_access(&self,a:&Access,session:&str,expected:i64,write:bool)->Result<String,Error>{
         if expected<0 {return Err(Error::Invalid);}
         a.as_user(session,|tx,actor| {
             let rows=tx.query("SELECT id FROM rf_mcp_account_tokens WHERE user_id=? AND expires>unixepoch()",
@@ -94,6 +102,10 @@ impl McpAccountAuth {
             tx.execute("DELETE FROM rf_mcp_account_tokens WHERE user_id=?",&[Value::Integer(actor.id)])?;
             tx.execute("INSERT INTO rf_mcp_account_tokens(user_id,digest,expires) VALUES(?,?,unixepoch()+86400)",
                 &[Value::Integer(actor.id),tag])?;
+            if write {
+                tx.execute("INSERT INTO rf_mcp_write(credential) SELECT id FROM rf_mcp_account_tokens WHERE user_id=?",
+                    &[Value::Integer(actor.id)])?;
+            }
             Ok(format!("{}{}",WIRE_PREFIX,wire))
         })
     }
@@ -128,6 +140,46 @@ impl McpAccountAuth {
 
     pub fn identity(&self, a: &Access, wire: &str) -> Result<(i64, i64), Error> {
         self.as_reader(a, wire, |_, credential, viewer| Ok((credential, viewer)))
+    }
+
+    pub fn writable(&self,a:&Access,wire:&str)->Result<bool,Error>{
+        self.as_reader(a,wire,|tx,id,_| {
+            Ok(!tx.query("SELECT 1 FROM rf_mcp_write WHERE credential=?",&[Value::Integer(id)])?.is_empty())
+        })
+    }
+
+    // Only the final ref update is executed under the ACL lock.
+    pub fn publish<T,F:FnOnce()->T>(&self,a:&Access,wire:&str,grant:&McpReadGrant,update:F)->Result<T,Error>{
+        self.as_reader(a,wire,|tx,id,user| {
+            if user!=grant.viewer_id || id!=grant.credential_id {return Err(Error::Denied);}
+            one(&tx.query("SELECT 1 FROM rf_visible JOIN rf_mcp_write ON credential=?
+                WHERE viewer_id=? AND id=? AND can_write=1 AND owner=? AND name=?",
+                &[Value::Integer(id),Value::Integer(user),Value::Integer(grant.repo.id),text(&grant.repo.owner),text(&grant.repo.name)])?)?;
+            Ok(update())
+        })
+    }
+
+    pub fn reserve(&self,a:&Access,wire:&str,name:&str,private:bool)->Result<i64,Error>{
+        if !crate::projects::valid_repo(name){return Err(Error::Invalid);}
+        self.as_reader(a,wire,|tx,id,user| {
+            one(&tx.query("SELECT 1 FROM rf_mcp_write WHERE credential=?",&[Value::Integer(id)])?)?;
+            tx.execute("INSERT INTO rf_repos(owner_id,name,private) VALUES(?,?,?) ON CONFLICT(owner_id,name) DO NOTHING",
+                &[Value::Integer(user),text(name),crate::bit(private)])?;
+            match one(&tx.query("SELECT id FROM rf_repos WHERE owner_id=? AND name=? AND private=? AND ready=0",
+                &[Value::Integer(user),text(name),crate::bit(private)])?)?{
+                [Value::Integer(repo)]=>Ok(*repo),_=>Err(Error::Conflict)
+            }
+        })
+    }
+
+    pub fn finish_repo(&self,a:&Access,wire:&str,repo:i64)->Result<(),Error>{
+        self.as_reader(a,wire,|tx,id,user| {
+            tx.execute("UPDATE rf_repos SET ready=1 WHERE id=? AND owner_id=? AND ready=0
+                AND EXISTS(SELECT 1 FROM rf_mcp_write WHERE credential=?)",
+                &[Value::Integer(repo),Value::Integer(user),Value::Integer(id)])?;
+            if !matches!(one(&tx.query("SELECT changes()",&[])?)?,[Value::Integer(1)]){return Err(Error::Denied);}
+            Ok(())
+        })
     }
 
     /// Fixed-size page, using the same current rf_visible relation as the

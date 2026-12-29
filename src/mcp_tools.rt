@@ -1,0 +1,378 @@
+//! Explicit account tools. Neither RPC arguments nor the client choose an actor,
+//! filesystem path, command, secret grant, or web endpoint.
+use crate::{State,account_ui,mcp::string};
+use fang::JsonText;
+use fang_sqlite::{Connection,Value};
+use forge_access::{McpAccountAuth,McpReadGrant};
+use forge_git as git;
+use forge_pull as pr;
+use forge_work as work;
+
+type Result<T> = std::result::Result<T,&'static str>;
+const INVALID:&str="Проверьте поля и их типы. Обновите версию задачи или SHA, если данные изменились.";
+const DENIED:&str="Операция недоступна с текущими правами или данные изменились. Обновите данные и проверьте доступ.";
+const READ_ONLY:&str="Скажите пользователю, что нужен токен с записью. В настройках профиля откройте «Токен MCP», выдайте новый токен с правом записи и обновите его в клиенте. Не отправляйте токен в чат.";
+const HELP:&str="Скажите пользователю, что удаление и администрирование доступны только вручную. В репозитории откройте настройки нужного раздела. Удаление задачи находится у её названия, ветки — в списке веток, файла — в редакторе. Попросите пользователя самостоятельно подтвердить действие.";
+fn guide(action:&str)->&'static str{
+    if action.contains("user") || action.contains("admin"){return "Скажите пользователю обратиться к администратору сервера и открыть «Пользователи». MCP не изменяет аккаунты и роли.";}
+    if action.contains("member") || action.contains("invite"){return "Скажите владельцу открыть «Настройки → Участники» и изменить доступ вручную.";}
+    if action.contains("runner"){return "Скажите пользователю открыть «Настройки → Раннеры» в проекте или «Мои раннеры» в профиле. Регистрацию и отзыв нужно подтвердить вручную.";}
+    if action.contains("protect"){return "Скажите владельцу перейти в «Настройки → Защита веток» и самостоятельно настроить правило.";}
+    if action.contains("secret"){return "Скажите владельцу перейти в «Настройки → Переменные и секреты». Значения секретов через MCP недоступны.";}
+    if action.contains("token") || action.contains("password") || action.contains("key"){return "Скажите пользователю открыть настройки аккаунта и самостоятельно изменить ключ, пароль или токен. Не запрашивайте значение в чате.";}
+    if action.contains("repository") || action=="delete_repo"{return "Скажите владельцу открыть «Настройки → Основные → Удаление репозитория», проверить имя проекта и подтвердить удаление вручную.";}
+    if action.contains("comment"){return "Скажите пользователю открыть обсуждение задачи, выбрать значок удаления у комментария и подтвердить действие.";}
+    if action.contains("issue"){return "Скажите владельцу открыть задачу, нажать корзину рядом с заголовком и подтвердить номер задачи.";}
+    if action.contains("branch"){return "Скажите пользователю открыть список веток на вкладке «Код» и выбрать корзину у нужной ветки. Основную и защищённые ветки удалить нельзя.";}
+    if action.contains("approv"){return "Скажите владельцу проверить SHA, действия и полномочия запуска в Actions и подтвердить его лично.";}
+    HELP
+}
+
+// name, writes, repository-scoped, description, fields (optional suffix '?').
+// A single allowlist defines discovery and execution, including the write gate.
+const EXTRA:&[(&str,bool,bool,&str,&str)]=&[
+    ("manual_help",false,false,"Explain a restricted action and relay the result to the user","action"),
+    ("my_profile",false,false,"Account identity and profile",""),
+    ("profile",false,false,"Display name, biography and repositories visible to this account","name"),
+    ("my_activity",false,false,"Daily SSH push activity in visible repositories, UTC",""),
+    ("my_runners",false,false,"Personal runner status and capacity",""),
+    ("notifications",false,false,"Latest visible notifications",""),
+    ("explore",false,true,"mode: tags, graph, files, code, history, blame or line. branch accepts a tag or full visible SHA. Use query for search or line number.","mode branch? path? query?"),
+    ("diff",false,true,"Compare visible revisions. Defaults to the first parent of the given commit.","sha base?"),
+    ("board",false,true,"Board revision, portable YAML and automation rules",""),
+    ("issue_comments",false,true,"Issue discussion, oldest first","number after?"),
+    ("pulls",false,true,"List pull requests","before?"),
+    ("pull",false,true,"Current refs, SHAs, state and review comments. Use diff with head and base to inspect changes.","number before?"),
+    ("releases",false,true,"List release notes and attachment names",""),
+    ("runs",false,true,"List Actions runs. Supply number for the job log and benchmarks.","number?"),
+    ("ci_decisions",false,true,"Explain skipped Actions events",""),
+    ("pipeline",false,true,"Actions configuration, report and recent pipelines (owner)",""),
+    ("runners",false,true,"Runner status and capacity (owner)",""),
+    ("variables",false,true,"Plain Actions variables and secret names only (owner)",""),
+    ("members",false,true,"Repository members and their roles, repository owner only","after?"),
+    ("settings",false,true,"Description, pinned state and protected branches",""),
+    ("pin_repository",true,false,"Pin a visible repository to your home directory (use id from repository)","owner repo repo_id"),
+    ("update_profile",true,false,"Set your display name and biography","display bio"),
+    ("create_repository",true,false,"Create your own repository. Visibility private (default) or internal.","repo branch? visibility?"),
+    ("mark_seen",true,false,"Mark notifications through the given event number as read","number"),
+    ("create_issue",true,true,"Open an issue","title body?"),
+    ("edit_issue",true,true,"Update title and body at the read version","number version title body"),
+    ("issue_comment",true,true,"Add an issue comment","number body"),
+    ("move_issue",true,true,"Move an issue to a configured stage key","number version stage"),
+    ("issue_metadata",true,true,"Replace assignee, comma-separated labels and link to a PR or branch. Use pr=0 for branch only.","number version assignee labels branch pr"),
+    ("configure_board",true,true,"Apply portable board YAML at the current revision (owner)","revision yaml"),
+    ("create_branch",true,true,"Create a branch at a visible commit","name sha"),
+    ("create_tag",true,true,"Create a lightweight tag at a visible commit","name sha"),
+    ("create_file",true,true,"Commit a new UTF-8 file at the exact current branch SHA","branch sha path body message"),
+    ("edit_file",true,true,"Commit an existing UTF-8 file at the exact current branch SHA","branch sha path body message"),
+    ("create_pull",true,true,"Open a PR between the named branches at the supplied SHAs","title base_branch base head_branch head"),
+    ("review",true,true,"Comment on an exact PR pair. Line is the unified diff row or zero for general discussion.","number base head line? body"),
+    ("merge_pull",true,true,"Merge the reviewed PR subject to current branch rules. Method ff, merge, squash or rebase.","number base head method"),
+    ("close_pull",true,true,"Close a PR without merging or deleting its branch","number"),
+    ("publish_release",true,true,"Create a release and new tag at the specified branch SHA","name branch sha notes"),
+    ("launch_run",true,true,"Start a normal Actions job on the exact branch SHA and runner label","branch sha label"),
+    ("cancel_run",true,true,"Cancel an Actions job","number"),
+    ("update_pipeline",true,true,"Apply a pipeline definition or simulate, run, retry or cancel. arg is the same JSON/YAML source or event JSON or decimal pipeline ID as the UI. Owner only.","operation arg"),
+    ("set_variable",true,true,"Set a plain Actions variable (owner). Never pass secrets.","name value"),
+    ("set_description",true,true,"Update the repository description (owner)","description"),
+    ("explain_ci",true,true,"Set skipped-event hints to on or off (owner)","mode"),
+];
+
+fn numeric(key:&str)->bool{
+    matches!(key,"number"|"after"|"before"|"version"|"revision"|"pr"|"line"|"repo_id")
+}
+
+pub fn catalog(core:&str,writable:bool)->String{
+    let mut list=core.trim_end_matches("]}").to_string();
+    for &(name,write,scope,description,fields) in EXTRA {
+        if write && !writable {continue;}
+        let prefix=if !scope{""}else if write{"owner repo repo_id "}else{"owner repo "};
+        let spec=format!("{}{}",prefix,fields);
+        let mut properties=Vec::new();
+        let mut required=Vec::new();
+        for field in spec.split_whitespace(){
+            let key=field.trim_end_matches('?');
+            let ty=if numeric(key){"integer"}else{"string"};
+            properties.push(format!(r#""{}":{{"type":"{}"}}"#,key,ty));
+            if key==field {required.push(format!(r#""{}""#,key));}
+        }
+        // All interpolated text here is compile-time schema metadata.
+        list.push_str(&format!(r#",{{"name":"{}","description":"{}","inputSchema":{{"type":"object","properties":{{{}}},"required":[{}],"additionalProperties":false}},"annotations":{{"readOnlyHint":{}}}}}"#,
+            name,description,properties.join(","),required.join(","),!write));
+    }
+    list.push_str("]}");
+    list
+}
+
+fn input(args:&JsonText<'_>,key:&str)->Result<String>{
+    if matches!(key,"body"|"bio"|"yaml"|"arg"|"notes"|"value"){
+        let Some(field)=args.field(key).map_err(|_|INVALID)? else{return Ok(String::new());};
+        let data=field.decode_string().map_err(|_|INVALID)?;
+        if data.len()>32768 || data.contains(&0){return Err(INVALID);}
+        String::from_utf8(data).map_err(|_|INVALID)
+    }else{string(args,key,1024).map_err(|_|INVALID)}
+}
+fn number(args:&JsonText<'_>,key:&str)->Result<i64>{
+    let n=args.field_i64(key).map_err(|_|INVALID)?.unwrap_or(0);
+    if n<0{return Err(INVALID);}
+    Ok(n)
+}
+
+fn rows(db:&mut Connection,sql:&str,values:&[Value])->Result<String>{
+    let mut out=String::new();
+    for row in db.query(sql,values).map_err(|_|DENIED)? {
+        let mut cols=Vec::new();
+        for val in row{
+            cols.push(match val{
+                Value::Integer(n)=>n.to_string(),Value::Text(t)=>t,_=>String::new()
+            });
+        }
+        out.push_str(&cols.join("\t"));
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+pub fn call(state:&State,auth:&McpAccountAuth,token:&str,identity:(i64,i64),tool:&str,args:&JsonText<'_>)->Result<String>{
+    let Some(&(_,write,scope,_,fields))=EXTRA.iter().find(|spec|spec.0==tool) else{return Err(guide(tool));};
+    if write && !auth.writable(&state.access,token).map_err(|_|DENIED)? {return Err(READ_ONLY);}
+    for field in fields.split_whitespace(){
+        let key=field.trim_end_matches('?');
+        if key==field && args.field(key).map_err(|_|INVALID)?.is_none(){return Err(INVALID);}
+        if numeric(key){number(args,key)?;}else{input(args,key)?;}
+    }
+    let user=identity.1;
+    let mut db=work::open(&state.db).map_err(|_|DENIED)?;
+    if !scope{
+        let name=rows(&mut db,"SELECT name FROM rf_users WHERE id=?",&[Value::Integer(user)])?.trim().to_string();
+        if name.is_empty(){return Err(DENIED);}
+        return account(state,auth,token,user,&name,&mut db,tool,args);
+    }
+    let owner=string(args,"owner",39).map_err(|_|INVALID)?;
+    let repo=string(args,"repo",60).map_err(|_|INVALID)?;
+    let grant=auth.repo(&state.access,token,&owner,&repo).map_err(|_|DENIED)?;
+    if write {
+        if number(args,"repo_id")?!=grant.repo.id{return Err("Используйте актуальный id из repository в поле repo_id.");}
+        auth.publish(&state.access,token,&grant,||()).map_err(|_|DENIED)?;
+    }
+    let out=project(state,auth,token,&grant,&mut db,tool,args);
+    auth.recheck(&state.access,token,&grant).map_err(|_|DENIED)?;
+    out
+}
+
+fn account(state:&State,auth:&McpAccountAuth,token:&str,user:i64,name:&str,db:&mut Connection,tool:&str,a:&JsonText<'_>)->Result<String>{
+    match tool{
+        "manual_help"=>Ok(guide(&input(a,"action")?).to_string()),
+        "my_profile"|"profile"=>{
+            let target=if tool=="profile"{input(a,"name")?}else{name.to_string()};
+            let rows=rows(db,"SELECT owner,name FROM rf_visible WHERE viewer_id=? AND owner=? ORDER BY id LIMIT 100",
+                &[Value::Integer(user),Value::Text(target.clone())])?;
+            if name!=target && rows.is_empty(){return Err(DENIED);}
+            let (display,bio,_)=account_ui::details(&state.db,&target).map_err(|_|DENIED)?;
+            Ok(format!("@{} · {}\n{}\n{}",target,display,bio,rows))
+        }
+        "my_activity"=>rows(db,"SELECT date(c.day*86400,'unixepoch'),count(*) FROM rf_push_commits c
+            JOIN rf_visible v ON v.id=c.repo_id AND v.viewer_id=c.user_id
+            WHERE c.user_id=? AND c.day BETWEEN unixepoch()/86400-364 AND unixepoch()/86400
+            GROUP BY c.day ORDER BY c.day",&[Value::Integer(user)]),
+        "my_runners"=>runner_list(state,user,-user),
+        "pin_repository"=>{
+            let g=auth.repo(&state.access,token,&input(a,"owner")?,&input(a,"repo")?).map_err(|_|DENIED)?;
+            if g.repo.id!=number(a,"repo_id")?{return Err(INVALID);}
+            account_ui::pin(&state.db,user,g.repo.id,"1").map_err(|_|DENIED)?;
+            Ok("OK".to_string())
+        }
+        "update_profile"=>{
+            account_ui::save_profile(&state.db,user,&input(a,"display")?,&input(a,"bio")?,None).map_err(|_|DENIED)?;
+            Ok("OK".to_string())
+        }
+        "notifications"=>crate::inbox::messages(db,user,name).map_err(|_|DENIED),
+        "mark_seen"=>{
+            db.execute("INSERT INTO rf_seen(viewer,last_id) VALUES(?,min(?,coalesce((SELECT max(id) FROM rf_events),0)))
+                ON CONFLICT(viewer) DO UPDATE SET last_id=max(last_id,excluded.last_id)",&[Value::Integer(user),Value::Integer(number(a,"number")?)]).map_err(|_|DENIED)?;
+            Ok("OK".to_string())
+        }
+        "create_repository"=>{
+            let mut initial=input(a,"branch")?;
+            if initial.is_empty(){initial="main".to_string();}
+            if initial.len()>200 || !git::valid_branch(&initial) ||
+                !initial.bytes().all(|b|b.is_ascii_alphanumeric() || b"-_./".contains(&b)){return Err(INVALID);}
+            let private=match input(a,"visibility")?.as_str(){""|"private"=>true,"internal"=>false,_=>return Err(INVALID)};
+            let _guard=state.creation.lock().map_err(|_|DENIED)?;
+            let id=auth.reserve(&state.access,token,&input(a,"repo")?,private).map_err(|_|DENIED)?;
+            let store=git::repo_path(&state.root,id).map_err(|_|DENIED)?;
+            git::init_bare(&store,&initial).map_err(|_|DENIED)?;
+            auth.finish_repo(&state.access,token,id).map_err(|_|DENIED)?;
+            Ok(format!("repo_id={}",id))
+        }
+        _=>Err(HELP)
+    }
+}
+
+fn project(state:&State,auth:&McpAccountAuth,token:&str,g:&McpReadGrant,db:&mut Connection,tool:&str,a:&JsonText<'_>)->Result<String>{
+    let repo=g.repo.id;
+    let user=g.viewer_id;
+    let store=git::repo_path(&state.root,repo).map_err(|_|DENIED)?;
+    let actions=&state.actions;
+    let n=number(a,"number")?;
+    let version=number(a,"version")?;
+    let branch=input(a,"branch")?;
+    let sha=input(a,"sha")?;
+    let arg=|k:&str|input(a,k);
+    let mut out=String::new();
+    match tool{
+        "members"=>{
+            let owner=rows(db,"SELECT owner FROM rf_visible WHERE viewer_id=? AND id=? AND owner=(SELECT name FROM rf_users WHERE id=?)",
+                &[Value::Integer(user),Value::Integer(repo),Value::Integer(user)])?;
+            if owner.is_empty(){return Err(DENIED);}
+            out=rows(db,"SELECT m.user_id,u.name,CASE WHEN m.can_write=1 THEN 'write' ELSE 'read' END FROM rf_members m
+                JOIN rf_users u ON u.id=m.user_id WHERE m.repo_id=? AND m.user_id>? ORDER BY m.user_id LIMIT 100",
+                &[Value::Integer(repo),Value::Integer(number(a,"after")?)])?;
+        }
+        "settings"=>{
+            let prefs=account_ui::preferences(&state.db,user).map_err(|_|DENIED)?;
+            let info=prefs.iter().find(|x|x.0==repo);
+            let rules=git::protected_refs(&store).map_err(|_|DENIED)?;
+            out=format!("description: {}\npinned: {}\nprotected: {}",info.map(|x|x.2.as_str()).unwrap_or(""),
+                info.map(|x|x.1).unwrap_or(false),rules.join(", "));
+        }
+        "set_description"=>account_ui::set_description(&state.db,user,repo,&arg("description")?).map_err(|_|DENIED)?,
+        "board"=>{
+            let cfg=work::board(db,user,repo).map_err(|_|DENIED)?;
+            out=format!("# revision {}\n{}",cfg.revision,work::yaml(&cfg));
+        }
+        "configure_board"=>{
+            let cfg=work::parse_board(&arg("yaml")?).map_err(|_|INVALID)?;
+            work::configure_board(db,user,repo,number(a,"revision")?,&cfg).map_err(|_|DENIED)?;
+        }
+        "issue_comments"=>{
+            for c in work::comments(db,user,repo,n,number(a,"after")?).map_err(|_|DENIED)?{
+                out.push_str(&format!("#{} @{}\n{}\n",c.id,c.author,c.body));
+            }
+        }
+        "create_issue"=>out=format!("#{}",work::create(db,user,repo,&arg("title")?,&arg("body")?).map_err(|_|DENIED)?),
+        "edit_issue"=>work::edit_issue(db,user,repo,n,version,&arg("title")?,&arg("body")?).map_err(|_|DENIED)?,
+        "move_issue"=>work::move_issue(db,user,repo,n,version,&arg("stage")?).map_err(|_|DENIED)?,
+        "issue_comment"=>work::comment(db,user,repo,n,&arg("body")?).map_err(|_|DENIED)?,
+        "issue_metadata"=>{
+            let pull=number(a,"pr")?;
+            let link=if pull==0{branch}else{pr::get(db,user,repo,pull).map_err(|_|DENIED)?.head_ref};
+            let oid=if link.is_empty(){String::new()}else{git::resolve(&store,&link).map_err(|_|DENIED)?};
+            work::set_metadata(db,user,repo,n,version,&arg("assignee")?,&arg("labels")?,&link,&oid,pull).map_err(|_|DENIED)?;
+        }
+        "explore"=>{
+            let mode=arg("mode")?;
+            if !matches!(mode.as_str(),"tags"|"files"|"code"|"blame"|"history"|"graph"|"line"){return Err(INVALID);}
+            let oid=if mode=="tags"{String::new()}else{
+                let target=if branch.is_empty(){git::default_branch(&store).map_err(|_|DENIED)?}else{branch};
+                git::comparison_base(&store,&target).map_err(|_|DENIED)?
+            };
+            let sep=if mode=="files"{"\n"}else{"\t"};
+            out=git::explore(&store,&oid,&mode,&arg("path")?,&arg("query")?).map_err(|_|DENIED)?.replace('\0',sep);
+        }
+        "diff"=>{
+            let head=git::comparison_base(&store,&sha).map_err(|_|DENIED)?;
+            let mut base=arg("base")?;
+            if !base.is_empty(){base=git::comparison_base(&store,&base).map_err(|_|DENIED)?;}
+            out=git::revision_diff(&store,&head,&base).map_err(|_|DENIED)?;
+        }
+        "create_branch"|"create_tag"=>{
+            let name=arg("name")?;
+            auth.publish(&state.access,token,g,||git::create_at(&store,&name,&sha,tool=="create_tag"))
+                .map_err(|_|DENIED)?.map_err(|_|DENIED)?;
+        }
+        "create_file"|"edit_file"=>{
+            let username=rows(db,"SELECT name FROM rf_users WHERE id=?",&[Value::Integer(user)])?;
+            let path=arg("path")?;
+            if path.is_empty(){return Err(INVALID);}
+            let from=if tool=="create_file"{""}else{path.as_str()};
+            let edit=git::prepare_change(&store,&branch,&sha,from,&path,&arg("body")?,&arg("message")?,username.trim())
+                .map_err(|_|DENIED)?;
+            auth.publish(&state.access,token,g,||{
+                if git::protected(&store,&branch).map_err(|_|DENIED)?{return Err("Ветка защищена. Создайте отдельную ветку и запрос на слияние.");}
+                edit.publish().map_err(|_|DENIED)
+            }).map_err(|_|DENIED)??;
+        }
+        "pulls"=>{
+            for p in pr::list_before(db,user,repo,number(a,"before")?).map_err(|_|DENIED)?{
+                out.push_str(&format!("#{} @{} {} -> {} · {} · {}\n",p.number,p.author,p.head_ref,p.base_ref,
+                    if p.merged{"merged"}else if p.closed{"closed"}else{"open"},p.title));
+            }
+        }
+        "pull"=>{
+            let p=pr::current(db,user,repo,n,&store).map_err(|_|DENIED)?;
+            out=format!("#{} @{} {} · merged={} closed={}\nbase {} {}\nhead {} {}\n",n,p.author,p.title,p.merged,p.closed,p.base_ref,p.base_oid,p.head_ref,p.head_oid);
+            for c in pr::comments_before(db,user,repo,n,number(a,"before")?).map_err(|_|DENIED)?{
+                out.push_str(&format!("#{} @{} {}..{} L{}\n{}\n",c.id,c.author,c.base_oid,c.head_oid,c.line,c.body));
+            }
+        }
+        "create_pull"=>{
+            let (base,head)=(arg("base_branch")?,arg("head_branch")?);
+            let (b,h)=(git::resolve(&store,&base).map_err(|_|DENIED)?,git::resolve(&store,&head).map_err(|_|DENIED)?);
+            if b!=arg("base")? || h!=arg("head")?{return Err(INVALID);}
+            out=format!("#{}",pr::create(db,user,repo,&arg("title")?,&base,&b,&head,&h).map_err(|_|DENIED)?);
+        }
+        "review"=>pr::comment_reviewed(db,user,repo,n,&store,&arg("base")?,&arg("head")?,number(a,"line")?,&arg("body")?).map_err(|_|DENIED)?,
+        "close_pull"=>pr::close_current(db,user,repo,n,&store).map_err(|_|DENIED)?,
+        "merge_pull"=>pr::merge_reviewed(db,user,repo,n,&store,&arg("base")?,&arg("head")?,&arg("method")?).map_err(|_|DENIED)?,
+        "releases"=>out=rows(db,"SELECT tag,oid,notes,filename FROM rf_releases WHERE repo_id=? ORDER BY id DESC LIMIT 50",&[Value::Integer(repo)])?,
+        "publish_release"=>crate::releases::publish(db,user,repo,&store,arg("name")?,&branch,&sha,arg("notes")?,String::new(),Vec::new()).map_err(|_|DENIED)?,
+        "runs"=>{
+            if n==0{
+                for r in actions.runs(user,repo).map_err(|_|DENIED)?{
+                    out.push_str(&format!("#{} {} {} {} {} @{}\n",r.id,r.branch,r.oid,r.label,r.status,r.author));
+                }
+            }else{
+                let run=actions.get(user,repo,n).map_err(|_|DENIED)?;
+                out=format!("#{} {} {} {} {} · {}\n{}\n",n,run.branch,run.oid,run.label,run.status,run.runner,run.log);
+                for row in actions.benchmark_report(user,repo,&run.oid,n).map_err(|_|DENIED)?{
+                    out.push_str(&row.join("\t"));out.push('\n');
+                }
+            }
+        }
+        "launch_run"=>{
+            if git::resolve(&store,&branch).map_err(|_|DENIED)?!=sha{return Err(INVALID);}
+            out=format!("#{}",actions.enqueue(user,repo,&branch,&sha,&arg("label")?).map_err(|_|DENIED)?);
+        }
+        "cancel_run"=>actions.cancel(user,repo,n).map_err(|_|DENIED)?,
+        "runners"=>out=runner_list(state,user,repo)?,
+        "variables"=>{
+            for item in actions.inputs(user,repo).map_err(|_|DENIED)?{
+                out.push_str(&format!("{}={}\n",item.name,item.value.as_deref().unwrap_or("[secret]")));
+            }
+        }
+        "set_variable"=>actions.set_input(user,repo,&arg("name")?,&arg("value")?,false).map_err(|_|DENIED)?,
+        "ci_decisions"=>{
+            for (oid,msg) in actions.decisions(user,repo).map_err(|_|DENIED)?{out.push_str(&format!("{} {}\n",oid,msg));}
+        }
+        "explain_ci"=>{
+            let enabled=match arg("mode")?.as_str(){"on"=>true,"off"=>false,_=>return Err(INVALID)};
+            actions.explain(user,repo,Some(enabled)).map_err(|_|DENIED)?;
+        }
+        "pipeline"|"update_pipeline"=>{
+            let (op,body)=(arg("operation")?,arg("arg")?);
+            let request=if tool=="pipeline"{None}else{
+                if !matches!(op.as_str(),"apply"|"simulate"|"manual"|"retry"|"cancel"){return Err(guide(&op));}
+                Some((op.as_str(),body.as_str()))
+            };
+            let (config,msg,list)=actions.pipeline(user,repo,request).map_err(|_|DENIED)?;
+            if request.is_some(){out="Queued. Read pipeline again for the scheduler result.".to_string();}
+            else{
+                out=format!("{}\n{}\n",config,msg);
+                for (id,label) in list{out.push_str(&format!("#{} {}\n",id,label));}
+            }
+        }
+        _=>return Err(HELP)
+    }
+    if out.len()>400_000{return Err("Результат слишком большой. Ограничьте запрос.");}
+    if out.is_empty(){out="OK".to_string();}
+    Ok(out)
+}
+
+fn runner_list(state:&State,user:i64,repo:i64)->Result<String>{
+    let mut out=String::new();
+    for r in state.actions.runners(user,repo).map_err(|_|DENIED)?{
+        out.push_str(&format!("{} · {} {}/{} paused={} pending={}\n",r.name,r.label,r.active,r.slots,r.paused,r.pending));
+    }
+    Ok(out)
+}
