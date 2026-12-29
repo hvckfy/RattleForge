@@ -143,7 +143,7 @@ class Client:
         self.token = None
 
     def post(self, operation, params=None, body=b""):
-        if operation not in {"register", "claim", "heartbeat", "log", "finish"}:
+        if operation not in {"register", "claim", "heartbeat", "log", "finish", "job-token"}:
             raise Failure("Unknown runner operation")
         path = "/_runner/" + operation
         if params:
@@ -168,7 +168,7 @@ class Client:
             res = conn.getresponse()
             if res.status == 204 and operation != "register":
                 return None
-            if res.status == 200 and operation in ("register", "claim"):
+            if res.status == 200 and operation in ("register", "claim", "job-token"):
                 if res.headers.get_content_type() != "application/json":
                     raise Failure("Expected a JSON response")
                 raw = res.read(MAX_REPLY + 1)
@@ -316,6 +316,18 @@ class Lease:
         self.offset = 0
         self.pending = bytearray()
         self.masker = None
+        self._file_token = None
+
+    def file_token(self):
+        if self.protected:
+            raise Failure("Protected jobs cannot use file transfers")
+        if self._file_token is None:
+            result = self.client.post("job-token", self.params)
+            if (type(result) is not dict or set(result) != {"token"}
+                    or not isinstance(result["token"], str) or not TOKEN.fullmatch(result["token"])):
+                raise Failure("Invalid job credential")
+            self._file_token = result["token"]
+        return self._file_token
 
     @property
     def logs_enabled(self):

@@ -40,7 +40,7 @@ pub fn param<'a>(req: &'a Request, name: &[u8]) -> Result<&'a str, Error> {
     std::str::from_utf8(req.param(name).ok_or(Error::BadRequest)?).map_err(|_| Error::BadRequest)
 }
 
-fn session(req: &Request) -> Result<&str, Error> {
+pub(crate) fn session(req: &Request) -> Result<&str, Error> {
     let mut found = None;
     for (name, bytes) in req.cookies().map_err(|_| Error::BadRequest)? {
         if name == COOKIE {

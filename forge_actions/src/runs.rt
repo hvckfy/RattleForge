@@ -66,6 +66,29 @@ impl Actions {
         })
     }
 
+    /// Cursor is the first unread UTF-8 byte. Only complete chunks are returned.
+    pub fn log_page(&self,viewer:i64,repo:i64,id:i64,attempt:i64,offset:i64)->Result<String,Error>{
+        if id<=0 || attempt<=0 || offset<0 || offset>crate::LOG_BYTES {return Err(Error::Invalid);}
+        self.transaction(|tx|{
+            access(tx,viewer,repo,false)?;
+            let args=[Value::Integer(id),Value::Integer(attempt),Value::Integer(repo)];
+            let existing=tx.query("SELECT a.log FROM rf_run_attempts a JOIN rf_runs q ON q.id=a.run_id
+                WHERE a.run_id=? AND a.attempt=? AND q.repo_id=?",&args)?;
+            let [Value::Text(legacy)]=first(&existing,Error::Missing)? else {return Err(Error::Database);};
+            let rows=tx.query("SELECT offset,data FROM rf_log_chunks WHERE run_id=? AND attempt=?
+                AND offset>=? ORDER BY offset LIMIT 8",
+                &[Value::Integer(id),Value::Integer(attempt),Value::Integer(offset)])?;
+            let mut page=String::new();
+            if offset==0 && rows.is_empty(){return Ok(legacy.clone());}
+            for row in &rows {
+                let [Value::Integer(at),Value::Text(data)]=row.as_slice() else{return Err(Error::Database);};
+                if *at!=offset+page.len() as i64{return Err(Error::Invalid);}
+                page.push_str(data);
+            }
+            Ok(page)
+        })
+    }
+
     pub fn get(&self, viewer: i64, repo: i64, id: i64) -> Result<Run, Error> {
         if id <= 0 { return Err(Error::Invalid); }
         self.transaction(|tx| {

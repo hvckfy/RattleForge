@@ -213,7 +213,7 @@ fn write(s: &State, repo: i64, owner: i64, route: &str, req: &Request) -> Reply 
         "/api/v1/variables/delete" => {
             let mut db = Connection::file(&s.db, 1500).map_err(database)?;
             let mut tx = db.transaction().map_err(database)?;
-            tx.execute("DELETE FROM rf_action_inputs WHERE repo_id=? AND id=? AND plain IS NOT NULL
+            tx.execute("DELETE FROM rf_action_inputs WHERE repo_id=? AND id=? AND plain IS NOT NULL AND name NOT LIKE '@%'
                 AND EXISTS(SELECT 1 FROM rf_repos WHERE id=? AND owner_id=? AND ready=1)",
                 &[I(repo), I(number(req,b"id")?), I(repo), I(owner)]).map_err(database)?;
             let rows = tx.query("SELECT changes()", &[]).map_err(database)?;

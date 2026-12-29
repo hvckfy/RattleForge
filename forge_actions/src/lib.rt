@@ -22,7 +22,7 @@ use std::sync::Mutex;
 pub const LEASE_SECONDS: i64 = 90;
 pub const MAX_ATTEMPTS: i64 = 3;
 pub const MAX_SLOTS: i64 = 16;
-pub const LOG_BYTES: i64 = 65_536;
+pub const LOG_BYTES: i64 = 64 * 1024 * 1024;
 pub const CHUNK_BYTES: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +74,7 @@ pub struct Job {
     pub spec: String,
     pub env: Vec<(String, String)>,
     pub secret: Option<(String, Vec<u8>)>,
+    pub additional_secrets: Vec<(String, Vec<u8>)>,
 }
 
 impl std::fmt::Debug for Job {
@@ -84,6 +85,7 @@ impl std::fmt::Debug for Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
+        for (_, value) in &mut self.additional_secrets { fang_tls_openssl::cleanse(value); }
         if let Some((_, plain)) = &mut self.secret {
             fang_tls_openssl::cleanse(plain);
         }
@@ -170,4 +172,13 @@ impl Actions {
         let wire = std::str::from_utf8(token.as_bytes()).map_err(|_| Error::Unavailable)?;
         Ok((String::from(wire), self.tag(&token)?))
     }
+}
+
+/// Only call on a server-generated name below the private data directory.
+pub fn file_digest(path:&str)->Result<String,Error>{
+    let mut name=path.as_bytes().to_vec();
+    name.push(0);
+    let mut result=vec![0u8;64];
+    if !ffi::rf_blob_digest(&name,&mut result){return Err(Error::Unavailable);}
+    String::from_utf8(result).map_err(|_|Error::Invalid)
 }

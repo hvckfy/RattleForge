@@ -74,3 +74,31 @@ bool rf_vault_open(const uint8_t *key, size_t key_len, const uint8_t *aad, size_
     if (!ok) OPENSSL_cleanse(plain, plain_len);
     return ok;
 }
+
+// Temporary adapter until fang-crypto exposes an incremental file digest.
+// Input is an application-owned path to an exclusively created staged file.
+#include <stdio.h>
+bool rf_blob_digest(const uint8_t *path, size_t len, uint8_t *out, size_t cap) {
+    if (!path || !out || cap != 64 || len < 2 || len > 4096 ||
+        path[len-1] != 0 || memchr(path,0,len-1)) return false;
+    FILE *f = fopen((const char *)path, "rb");
+    if (!f) return false;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    bool ok = ctx && EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1;
+    unsigned char buf[16384], digest[EVP_MAX_MD_SIZE];
+    unsigned int size = 0;
+    while (ok) {
+        size_t n = fread(buf, 1, sizeof(buf), f);
+        if (n == 0) { ok = feof(f) && !ferror(f); break; }
+        ok = EVP_DigestUpdate(ctx, buf, n) == 1;
+    }
+    ok = ok && EVP_DigestFinal_ex(ctx, digest, &size) == 1 && size == 32;
+    EVP_MD_CTX_free(ctx);
+    if (fclose(f) != 0 || !ok) return false;
+    const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32; ++i) {
+        out[i*2] = hex[digest[i] >> 4];
+        out[i*2+1] = hex[digest[i] & 15];
+    }
+    return true;
+}

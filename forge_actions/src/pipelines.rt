@@ -5,6 +5,31 @@ use fang_sqlite::{Connection,Value};
 pub fn install(db:&mut Connection)->Result<(),Error>{
     let mut tx=db.transaction()?;
     for sql in [
+        "CREATE TABLE IF NOT EXISTS rf_input_scopes(
+         input INTEGER PRIMARY KEY REFERENCES rf_action_inputs(id) ON DELETE CASCADE,
+         owner INTEGER NOT NULL,environment TEXT NOT NULL,name TEXT NOT NULL) STRICT",
+        "CREATE TABLE IF NOT EXISTS rf_run_env(
+         run INTEGER PRIMARY KEY REFERENCES rf_runs(id) ON DELETE CASCADE,environment TEXT NOT NULL) STRICT",
+        "CREATE TABLE IF NOT EXISTS rf_job_tokens(
+         run INTEGER PRIMARY KEY REFERENCES rf_runs(id) ON DELETE CASCADE,
+         attempt INTEGER NOT NULL,runner INTEGER NOT NULL,digest BLOB NOT NULL UNIQUE,
+         FOREIGN KEY(run,attempt) REFERENCES rf_run_attempts(run_id,attempt) ON DELETE CASCADE)",
+        "CREATE TRIGGER IF NOT EXISTS rf_drop_job_token AFTER UPDATE OF state,attempt ON rf_runs
+         WHEN NEW.state!='running' OR OLD.attempt!=NEW.attempt BEGIN
+         DELETE FROM rf_job_tokens WHERE run=NEW.id; END",
+        "CREATE TABLE IF NOT EXISTS rf_log_chunks(
+         run_id INTEGER NOT NULL, attempt INTEGER NOT NULL, offset INTEGER NOT NULL CHECK(offset>=0), data TEXT NOT NULL,
+         PRIMARY KEY(run_id,attempt,offset), FOREIGN KEY(run_id,attempt) REFERENCES rf_run_attempts(run_id,attempt) ON DELETE CASCADE
+         ) WITHOUT ROWID",
+        "CREATE TABLE IF NOT EXISTS rf_ci_downloads(
+         run INTEGER NOT NULL REFERENCES rf_runs(id) ON DELETE CASCADE,
+         source INTEGER NOT NULL REFERENCES rf_runs(id) ON DELETE CASCADE, PRIMARY KEY(run,source))",
+        "CREATE TABLE IF NOT EXISTS rf_extra_secrets(
+         run INTEGER NOT NULL REFERENCES rf_runs(id) ON DELETE CASCADE,
+         input INTEGER NOT NULL REFERENCES rf_action_inputs(id) ON DELETE CASCADE,PRIMARY KEY(run,input))",
+        "CREATE TRIGGER IF NOT EXISTS rf_extra_secret_loss BEFORE DELETE ON rf_action_inputs BEGIN
+         UPDATE rf_runs SET state='cancelled',lease_until=0 WHERE id IN (SELECT run FROM rf_extra_secrets WHERE input=OLD.id)
+         AND state IN ('queued','running'); END",
         "CREATE TABLE IF NOT EXISTS rf_ci(repo INTEGER PRIMARY KEY REFERENCES rf_repos(id) ON DELETE CASCADE,
          owner INTEGER NOT NULL, config TEXT NOT NULL, revision INTEGER NOT NULL, required TEXT NOT NULL DEFAULT '', snapshot TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '')",
         "CREATE TABLE IF NOT EXISTS rf_ci_requests(id INTEGER PRIMARY KEY,repo INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
@@ -130,7 +155,7 @@ impl Actions {
 
 impl Actions {
     pub fn trigger_key(&self,user:i64,repo:i64,event:&str,revoke:bool)->Result<String,Error>{
-        if repo<=0 || !matches!(event,"api"|"webhook"){return Err(Error::Invalid);}
+        if repo<=0 || !matches!(event,"api"|"webhook"|"release"|"automation"){return Err(Error::Invalid);}
         self.transaction(|tx|{
             crate::owner(tx,user,repo)?;
             tx.execute("DELETE FROM rf_ci_keys WHERE repo=? AND event=?",&[Value::Integer(repo),text(event)])?;
@@ -150,6 +175,23 @@ impl Actions {
                 WHERE k.digest=? AND k.event=? AND c.config<>'' AND
                 (SELECT count(*) FROM rf_ci_requests r WHERE r.repo=k.repo)<32",&[text(arg),digest,text(event)])?;
             crate::changed(tx,Error::Denied)
+        })
+    }
+}
+
+impl Actions {
+    /// Distinct API keys never inherit the permissions of an incoming workflow trigger.
+    pub fn api_grant(&self,token:&str,scope:&str)->Result<(i64,i64),Error>{
+        if !matches!(scope,"automation"|"release"){return Err(Error::Denied);}
+        let digest=self.digest(token)?;
+        self.transaction(|tx|{
+            let rows=tx.query("SELECT k.repo,k.owner FROM rf_ci_keys k JOIN rf_repos p
+                ON p.id=k.repo AND p.owner_id=k.owner AND p.ready=1 WHERE k.digest=? AND k.event=?",
+                &[digest,text(scope)])?;
+            match first(&rows,Error::Denied)? {
+                [Value::Integer(repo),Value::Integer(uid)]=>Ok((*repo,*uid)),
+                _=>Err(Error::Denied)
+            }
         })
     }
 }

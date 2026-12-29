@@ -346,9 +346,9 @@ fn project(state:&State,auth:&McpAccountAuth,token:&str,g:&McpReadGrant,db:&mut 
         "review"=>pr::comment_reviewed(db,user,repo,n,&store,&arg("base")?,&arg("head")?,number(a,"line")?,&arg("body")?).map_err(|_|DENIED)?,
         "close_pull"=>pr::close_current(db,user,repo,n,&store).map_err(|_|DENIED)?,
         "merge_pull"=>pr::merge_reviewed(db,user,repo,n,&store,&arg("base")?,&arg("head")?,&arg("method")?).map_err(|_|DENIED)?,
-        "releases"=>out=rows(db,"SELECT tag,oid,notes,filename FROM rf_releases WHERE repo_id=? ORDER BY id DESC LIMIT 50",&[Value::Integer(repo)])?,
+        "releases"=>out=rows(db,"SELECT tag,oid,notes,filename FROM rf_public_releases WHERE repo_id=? ORDER BY id DESC LIMIT 50",&[Value::Integer(repo)])?,
         "release_asset"=>{
-            let hex=rows(db,"SELECT hex(data) FROM rf_releases WHERE repo_id=? AND tag=? AND filename<>''",
+            let hex=rows(db,"SELECT hex(data) FROM rf_public_releases WHERE repo_id=? AND tag=? AND filename<>''",
                 &[Value::Integer(repo),Value::Text(arg("name")?)])?;
             if hex.is_empty(){return Err(DENIED);}
             out=hex.trim().to_string();
