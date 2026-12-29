@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One Linux Actions slot. Run this client on a separately managed runner host."""
+"""One RattleForge Actions slot. Run this client on a separately managed runner host."""
 
 import argparse
 import codecs
@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import platform
 import selectors
 import signal
 import ssl
@@ -26,12 +27,12 @@ TOKEN = re.compile(r"fat1_[A-Za-z0-9_-]{32}")
 NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 INPUT_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,47}")
 METADATA = ("id", "attempt", "owner", "name", "branch", "oid", "label")
-INPUT_LIMITS = {"env": 16, "secrets": 1}
+INPUT_LIMITS = {"env": 16, "secrets": 8}
 FIELDS = set(METADATA) | set(INPUT_LIMITS)
 CHUNK = 8192
-LOG_LIMIT = 65536
-# Allow JSON escaping even for a full set of 17 KiB of input values.
-MAX_REPLY = 128 * 1024
+LOG_LIMIT = 64 * 1024 * 1024
+# Allow JSON escaping for all input values and the encoded pipeline.
+MAX_REPLY = 256 * 1024
 HEARTBEAT = 20
 HTTP_TIMEOUT = 8
 
@@ -84,6 +85,8 @@ def document(raw):
 def validate_job(job):
     if type(job) is not dict or set(job) not in (FIELDS, FIELDS | {"pipeline"}) or ("pipeline" in job and type(job["pipeline"]) is not str):
         raise Failure("Invalid job fields")
+    if "pipeline" in job and len(job["pipeline"].encode("utf-8")) > 8192:
+        raise Failure("Pipeline too large")
     for field in ("id", "attempt"):
         if type(job[field]) is not int or not 1 <= job[field] <= 2**63 - 1:
             raise Failure("Invalid job identifier")
@@ -159,7 +162,8 @@ class Client:
         # as well as each individual blocking socket operation.
         conn = http.client.HTTPSConnection(self.host, self.port, context=self.context, timeout=HTTP_TIMEOUT)
         try:
-            signal.setitimer(signal.ITIMER_REAL, HTTP_TIMEOUT)
+            if hasattr(signal, "setitimer"):
+                signal.setitimer(signal.ITIMER_REAL, HTTP_TIMEOUT)
             conn.request("POST", path, body=body, headers=headers)
             res = conn.getresponse()
             if res.status == 204 and operation != "register":
@@ -182,13 +186,39 @@ class Client:
         except (OSError, http.client.HTTPException):
             raise Unavailable(f"{operation} connection failed") from None
         finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
+            if hasattr(signal, "setitimer"):
+                signal.setitimer(signal.ITIMER_REAL, 0)
             conn.close()
+
+
+def private_windows_path(path):
+    # A Windows mode bit cannot tell us whether another account can read a
+    # file. Check the owner and every allowed ACE including inherited entries.
+    script = """
+    $ErrorActionPreference = 'Stop'
+    $p = Get-Item -Force -LiteralPath $env:RF_PRIVATE
+    if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) {exit 1}
+    $acl = Get-Acl -LiteralPath $p.FullName
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $me) {exit 1}
+    $allowed = @($me, 'S-1-5-18', 'S-1-5-32-544')
+    foreach ($a in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+      if ($a.AccessControlType -eq 'Allow' -and $a.IdentityReference.Value -notin $allowed) {exit 1}
+    }
+    """
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script],
+                            env={**os.environ, "RF_PRIVATE": str(path)}, timeout=10,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if result.returncode:
+        raise Failure("Use a private worker directory with a restricted ACL")
 
 
 def credential_path(path):
     if not path.is_absolute() or path.parent.resolve(strict=True) != path.parent:
         raise Failure("Use an absolute token path without symlinks")
+    if os.name == "nt":
+        return private_windows_path(path.parent)
     info = path.parent.stat()
     if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise Failure("Token directory must be owned by this user with mode 0700")
@@ -201,12 +231,15 @@ def register(client, path, name, code):
     # Reserve the destination before consuming a single-use code. Never
     # replace a registration, including one created by a simultaneous client.
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except FileExistsError:
         raise Failure("Token file already exists") from None
     try:
         with os.fdopen(fd, "wb") as target:
-            os.fchmod(fd, 0o600)
+            if os.name == "nt":
+                private_windows_path(path)
+            else:
+                os.fchmod(fd, 0o600)
             body = urlencode({"code": code, "name": name}).encode("ascii")
             result = client.post("register", body=body)
             if (type(result) is not dict or set(result) != {"token", "confirmation"}
@@ -227,7 +260,7 @@ def register_interactive(client, path, name):
     # Check the controlling terminal before consuming a one-time code. The
     # approval code must never go to redirected stdout or a service log.
     try:
-        terminal = open("/dev/tty", "w", encoding="ascii")
+        terminal = open("CONOUT$" if os.name == "nt" else "/dev/tty", "w", encoding="ascii")
     except OSError:
         raise Failure("Registration requires a private interactive terminal") from None
     with terminal:
@@ -249,11 +282,14 @@ def register_interactive(client, path, name):
 
 def authenticate(client, path):
     credential_path(path)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if os.name == "nt":
+        private_windows_path(path)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     with os.fdopen(fd, "rb") as source:
         info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
-                or stat.S_IMODE(info.st_mode) != 0o600 or not 1 <= info.st_size <= 1024):
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 1 <= info.st_size <= 1024
+                or (os.name != "nt" and (info.st_uid != os.geteuid()
+                                         or stat.S_IMODE(info.st_mode) != 0o600))):
             raise Failure("Expected an owned, private regular token file with mode 0600")
         raw = source.read(1025)
         if len(raw) != info.st_size:
@@ -341,6 +377,13 @@ def execute(path, job, lease, timeout):
     validate_job(job)
     if lease.protected != bool(job["secrets"]):
         raise Failure("Inconsistent job protection")
+    if isinstance(path, dict):
+        import native_executor
+        try:
+            return native_executor.execute(path, job, lease, timeout)
+        except (native_executor.Rejected, subprocess.SubprocessError) as error:
+            raise JobFailure(str(error) if isinstance(error, native_executor.Rejected)
+                             else "Executor process failed") from None
     metadata = {field: job[field] for field in METADATA}
     if "pipeline" in job:
         metadata["pipeline"] = job["pipeline"]
@@ -416,7 +459,7 @@ def benchmark_context(job):
                     break
     except OSError:
         pass
-    system = os.uname()
+    system = platform.uname()
     affinity = sorted(os.sched_getaffinity(0)) if hasattr(os,"sched_getaffinity") else []
     limits = []
     for key in ("cpu.max", "memory.max"):
@@ -433,7 +476,7 @@ def benchmark_context(job):
 
 def once(client, path, timeout, *, allow_secrets=False, pipelines=False):
     protected_claim = path is not None and allow_secrets
-    flags = {"protected": 1} if protected_claim else {}
+    flags = {"protected": 1, "multi": 1} if protected_claim else {}
     if pipelines and path is not None:
         flags["pipeline"] = 1
     job = client.post("claim", flags or None)
@@ -474,7 +517,7 @@ def once(client, path, timeout, *, allow_secrets=False, pipelines=False):
 
 
 def work(client, path, timeout, single, *, allow_secrets=False, pipelines=False):
-    if path is not None:
+    if path is not None and not isinstance(path, dict):
         executor_path(path)
     while True:
         try:
@@ -506,16 +549,17 @@ def main():
     setup.add_argument("--name", required=True)
     commands.add_parser("probe", help="claim one probe-labelled job and test the channel")
     run = commands.add_parser("run", help="serve one executor slot", allow_abbrev=False)
-    run.add_argument("--executor", type=Path, required=True, help="absolute trusted executable path")
-    run.add_argument("--timeout", type=int, default=600, help="executor deadline in seconds (1..3600)")
+    mode = run.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--executor", type=Path, help="absolute trusted Linux adapter path")
+    mode.add_argument("--profile", type=Path, help="private operator profile for Docker or native shell")
+    run.add_argument("--timeout", type=int, default=600, help="executor deadline in seconds (1..86400)")
     run.add_argument("--once", action="store_true", help="claim at most one assignment")
     run.add_argument("--pipelines", action="store_true", help="accept named pipeline jobs with a compatible executor")
     run.add_argument("--allow-secrets", action="store_true",
                      help="accept protected jobs and pass their inputs to the trusted executor")
     args = parser.parse_args()
-    if sys.platform != "linux":
-        raise Failure("This runner requires Linux")
-    signal.signal(signal.SIGALRM, alarm)
+    if hasattr(signal, "SIGALRM"):
+        signal.signal(signal.SIGALRM, alarm)
     signal.signal(signal.SIGTERM, stop)
     client = Client(args.origin, args.ca_file)
     if args.command == "register":
@@ -524,9 +568,22 @@ def main():
     authenticate(client, args.token_file)
     if args.command == "probe":
         return work(client, None, 0, True)
-    if not 1 <= args.timeout <= 3600:
-        raise Failure("Executor timeout must be between 1 and 3600 seconds")
-    return work(client, args.executor, args.timeout, args.once, allow_secrets=args.allow_secrets, pipelines=args.pipelines)
+    if not 1 <= args.timeout <= 86400:
+        raise Failure("Executor timeout must be between 1 and 86400 seconds")
+    target = args.executor
+    if args.profile:
+        # Python -I omits the trusted installation path. Never import from
+        # the working directory or a project checkout.
+        if sys.flags.isolated and not getattr(sys, "frozen", False):
+            sys.path.append(str(Path(__file__).resolve().parent))
+        import native_executor
+        try:
+            target = native_executor.read_profile(args.profile, args.origin, private_windows_path)
+        except native_executor.Rejected as error:
+            raise Failure(str(error)) from None
+    elif sys.platform != "linux":
+        raise Failure("Use --profile for a native worker outside Linux")
+    return work(client, target, args.timeout, args.once, allow_secrets=args.allow_secrets, pipelines=args.pipelines)
 
 
 if __name__ == "__main__":

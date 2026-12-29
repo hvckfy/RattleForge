@@ -151,7 +151,7 @@ class ProtocolTests(unittest.TestCase):
                 with self.assertRaises(runner.Failure):
                     runner.validate_job({**JOB, field: value})
         for bad in (dict(JOB, env={f"K{i}": "x" for i in range(17)}),
-                    dict(JOB, secrets={"K": "a", "L": "b"}),
+                    dict(JOB, secrets={f"K{i}": "x" for i in range(9)}),
                     dict(JOB, env={"K": "a"}, secrets={"K": "b"})):
             with self.assertRaises(runner.Failure):
                 runner.validate_job(bad)
@@ -254,7 +254,7 @@ class ExecutorTests(unittest.TestCase):
             path.chmod(0o700)
             client = Fixture(job)
             result = runner.once(client, path, timeout, allow_secrets=allow_secrets)
-            self.assertEqual(client.calls[0], ("claim", {"protected": 1} if allow_secrets else None, b""))
+            self.assertEqual(client.calls[0], ("claim", {"protected": 1, "multi": 1} if allow_secrets else None, b""))
             self.assertEqual(client.calls[-1][0], "finish")
             self.assertEqual(client.calls[-1][1]["success"], int(result))
             if job["secrets"]:
@@ -299,7 +299,8 @@ class ExecutorTests(unittest.TestCase):
         result, log = self.execute("import sys\nsys.stdout.buffer.write(b'\\x00\\xff')\nsys.exit(1)\n")
         self.assertFalse(result)
         self.assertIn(b"Executor failed", log)
-        result, log = self.execute("print('x' * 100000)\n")
+        with patch.object(runner, "LOG_LIMIT", 65536):
+            result, log = self.execute("print('x' * 100000)\n")
         self.assertFalse(result)
         self.assertIn(b"output limit", log)
         self.assertLessEqual(len(log), runner.LOG_LIMIT)

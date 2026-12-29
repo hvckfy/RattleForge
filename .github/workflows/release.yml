@@ -17,6 +17,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  native-runners:
+    if: github.event_name == 'push' || inputs.package
+    uses: ./.github/workflows/runner-binaries.yml
+
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -60,6 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest discover -s runner
+          python3 -m unittest discover -s tests -p 'test_*.py'
           /usr/bin/python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
           /usr/bin/python3 -m unittest discover -s ci
           /usr/bin/python3 tests/smoke.py bin/rattleforge
@@ -81,7 +86,7 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: build
+    needs: [build, native-runners]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -95,9 +100,22 @@ jobs:
         with:
           artifact-ids: ${{ needs.build.outputs.artifact }}
           merge-multiple: true
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: native-${{ github.sha }}-*
+          path: native/
+          merge-multiple: true
       - name: Check archives and load the tested images
         run: |
           set -euo pipefail
+          for target in linux-amd64 windows-amd64 macos-arm64; do
+            source="native/rattleforge-runner-$target.zip"
+            test "$(unzip -p "$source" REVISION)" = "$GITHUB_SHA"
+            unzip -tq "$source"
+            archive="rattleforge-runner-$VERSION-$target.zip"
+            mv "$source" "$archive"
+            sha256sum "$archive" >> SHA256SUMS
+          done
           sha256sum --check SHA256SUMS
           sha256sum --check images.sha256
           docker load -i images.tar.gz
@@ -113,7 +131,7 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$VERSION" --jq .sha)" = "$GITHUB_SHA"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
-          printf 'Linux x86-64 · commit `%s`\n\n' "$GITHUB_SHA" > notes.md
+          printf 'Linux x86-64 services · Linux, Windows and macOS runners · commit `%s`\n\n' "$GITHUB_SHA" > notes.md
           for image in rattleforge rattleforge-runner; do
             ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$image:$VERSION"
             docker push "$ref"
@@ -127,7 +145,7 @@ jobs:
           fi
           gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "RattleForge $VERSION" "${options[@]}" --notes-file notes.md \
-            rattleforge-*.tar.gz SHA256SUMS image-digests.txt
+            rattleforge-*.tar.gz rattleforge-runner-*.zip SHA256SUMS image-digests.txt
 
   compare-forgejo:
     needs: [build, publish]

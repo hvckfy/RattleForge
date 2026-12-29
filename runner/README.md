@@ -1,5 +1,11 @@
 # RattleForge Actions runner
 
+The default isolated executor runs on Linux. For trusted builds use
+[operator profiles](NATIVE.md) on dedicated Linux (Docker or Shell),
+macOS (Shell) or Windows (PowerShell) workers. Each label selects a
+separate registered slot. Native profiles also support artifact and cache
+transfers. The examples below cover the original Linux adapter.
+
 Run one Python process per slot on a **separate Linux worker host** under a
 dedicated, unprivileged account. Python 3.9+ and its standard library are
 sufficient. Install `rattleforge_runner.py` and the operator's executor in
@@ -67,7 +73,7 @@ Use a service manager to stop the worker and all processes in its control group.
 
 `probe` and ordinary `run` processes request only jobs without secrets.
 Add `--allow-secrets` to `run` only on a worker authorized to handle protected
-inputs. Only this option enables `POST /_runner/claim?protected=1`. If a
+inputs. Only this option enables `POST /_runner/claim?protected=1&multi=1`. If a
 server sends a secret without that opt-in, the client skips the executor,
 attempts to report failure and stops polling.
 
@@ -100,7 +106,7 @@ performs. Exit 0 signals success. Other exits fail the job.
 The worker builds a new environment containing only job inputs. Each entry
 from `env` and `secrets` is exposed as `RF_INPUT_<NAME>` with UTF-8 bytes.
 For example, `PATH` becomes `RF_INPUT_PATH`. There can be up to 16 ordinary
-variables and one secret. Names must match `[A-Z][A-Z0-9_]{0,47}` and be
+variables and eight secrets. Names must match `[A-Z][A-Z0-9_]{0,47}` and be
 unique across both maps. Each value must contain 1–1024 UTF-8 bytes without
 ASCII control characters. The runner never passes its own token or inherited
 environment to the executor.
@@ -121,10 +127,10 @@ with filesystem, network, CPU, memory and disk limits. Keep the credential
 directory out of the sandbox. The executor must arrange independent cleanup
 for detached containers and remote workloads, including after a forced stop.
 
-The executor deadline defaults to 600 seconds and accepts 1–3600 seconds.
+The executor deadline defaults to 600 seconds and accepts 1–86400 seconds.
 The worker sends heartbeats every 20 seconds for a 90-second lease. For
 ordinary jobs it sends UTF-8 chunks of at most 8192 bytes using byte offsets.
-Each attempt allows 65536 log bytes, including 128 reserved for a final
+Each attempt allows 64 MiB of log data, including 128 reserved for a final
 diagnostic. Exceeding the output limit or deadline stops the local process
 group and fails the job.
 Invalid UTF-8 is replaced, and control characters except tabs and newlines

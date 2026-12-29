@@ -3,6 +3,8 @@
 runner/**
 !runner/rattleforge_runner.py
 !runner/linux_executor.py
+!runner/native_executor.py
+!runner/transfers.py
 !deploy
 deploy/**
 !deploy/runner

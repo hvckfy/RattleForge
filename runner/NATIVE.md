@@ -1,0 +1,181 @@
+# Trusted native runners
+
+The default Linux service still uses the [isolated adapter](LINUX.md). Use a
+separate registered label and host for trusted jobs that need a compiler,
+network service, container image or local cache. A native slot accepts one
+exact origin, project and label. It fetches one allowed ref, verifies the
+commit ID, then checks out a detached, shallow working tree. A moved ref,
+historical run or unknown job option fails before the build script starts.
+
+**Trust boundary.** Shell jobs run as the worker account. They can read that
+account's files, including its credentials. Use a disposable VM and a
+dedicated account for each trust boundary. Restrict write access to every
+allowed ref and to pipeline settings. RattleForge's approval gate for tags
+alone does not restrict pushes to those tags. Do not assign arbitrary pull
+requests or untrusted scripts to a native worker. Linux Docker uses a local
+daemon on a dedicated host. Access to that daemon is highly privileged.
+Keep untrusted jobs on separate isolated workers.
+
+## Install
+
+A tag build produces a ZIP for each of Linux x86-64, macOS arm64 and Windows
+x86-64. Verify the outer checksum in the release and the inner checksum in
+the ZIP. Extract into a directory controlled by the operator. They are
+unsigned, standalone command-line tools. Install Git separately and ensure
+it trusts the forge's HTTPS certificate. The Linux Docker worker also
+requires the Docker CLI and daemon. A manual native workflow run only
+produces GitHub Actions artifacts.
+
+Alternatively install Python 3.9+ with `rattleforge_runner.py`,
+`native_executor.py`, `windows_job.py` and `transfers.py` in the same
+operator-controlled directory and replace the executable below with
+`python3 -I /opt/rattleforge-runner/rattleforge_runner.py`.
+
+Create a private directory for this slot. On Unix use mode 0700, mode 0600
+for files and the worker account as owner. Use absolute paths without
+symlinks. On Windows use a new local directory owned by the worker account.
+Disable inherited grants and limit access to that account, SYSTEM and local
+Administrators. The client checks the directory and credential ACLs before
+use. Register in an interactive terminal and confirm the displayed code in
+runner settings. For a registered slot, retain its existing credential file.
+
+```sh
+rattleforge-runner --origin https://forge.example \
+  --token-file /var/lib/rf-slot/worker.json register --name builds-1
+
+rattleforge-runner --origin https://forge.example \
+  --token-file /var/lib/rf-slot/worker.json \
+  run --pipelines --timeout 14400 --profile /var/lib/rf-slot/profile.json
+```
+
+PowerShell example after registration, using a local toolchain and a Shell
+profile. The working directory and token directory must be separate.
+
+```powershell
+.\rattleforge-runner.exe --origin https://forge.example --token-file C:\RF\slot\worker.json run --pipelines --timeout 14400 --profile C:\RF\slot\profile.json
+```
+
+Use one process per slot. The existing systemd unit is configured for
+Bubblewrap and a small temporary filesystem. For a native slot, replace
+the command and configure a dedicated writable work volume and matching
+service resource limits. A worker only reloads its profile on startup.
+
+## Operator profile
+
+Create `profile.json` in the private directory. Replace the token placeholder
+with a dedicated read-only Git credential for this project. The token is
+injected only into the Git fetch environment. No credentials enter the
+checkout URL. The host can authenticate to a private registry using a
+private Docker config directory provisioned by the operator.
+
+```json
+{
+  "origin": "https://forge.example",
+  "project": "team/project",
+  "label": "linux-builder",
+  "refs": ["refs/heads/main"],
+  "login": "reader",
+  "token": "<read-only Git token>",
+  "inputs": ["REGION"],
+  "executor": "docker",
+  "images": ["registry.example/team/builder:1"],
+  "docker_config": "/var/lib/rf-slot/docker",
+  "work_root": "/var/lib/rf-slot/jobs",
+  "volumes": ["CARGO", "TARGET", "BUILDKIT"],
+  "network": true,
+  "cpu": 57600,
+  "cpus": 4,
+  "memory": 8192,
+  "disk": 65536,
+  "timeout": 14400
+}
+```
+
+- `executor` selects `docker` on Linux or `shell` on Linux, macOS and
+  Windows. For Shell, omit `images` and `docker_config` and set
+  `network: true`. Network restrictions for Shell belong to the VM or
+  host firewall. For an offline job use Docker with `network: false`
+  or the isolated adapter. Source checkout and image pulls still need
+  connectivity from the worker.
+- `refs` accepts exact fully qualified branches and tags. Every input
+  and secret must be allowlisted by name under `inputs`. The client
+  requires `--allow-secrets` to accept protected jobs and suppresses their
+  entire output. No automatic artifact transfers or volume mounts are
+  provided to protected jobs. Keep protected workers separate.
+- `images` is an exact allowlist with the default image first. Pin
+  registry digests where possible. Docker uses the image's `/bin/sh`,
+  the worker UID and GID, a private work-tree mount at `/work`, and the
+  configured volumes. No Docker socket, host credentials or privileged
+  mode are passed to the container. For building images, configure a
+  separate approved BuildKit service rather than sharing a daemon socket.
+- The optional `path` string sets a host search path made up of absolute
+  entries. Use operator-controlled tool directories. The build receives
+  a fresh HOME, temporary directories, `RF_INPUT_*`, `RF_PARAM_*` and
+  `RF_VOLUME_*`. MSVC setup can be done in a project build script.
+- `work_root` and `docker_config` are optional existing private directories.
+  Named volumes require `work_root`. Each volume is a persistent directory
+  scoped by forge, project, full ref, label, executor, OS, architecture and
+  volume name. The environment variable `RF_VOLUME_CARGO` points to the
+  directory on Shell or to `/rf-cache/CARGO` inside Docker. Assign a
+  separate work root to each concurrent slot. Apply host quotas and
+  retention to persistent directories. Clear the appropriate directory
+  while the slot is stopped to invalidate a local volume.
+- `cpu` is CPU seconds per process, `cpus` is the CPU count and
+  `memory` is MiB. Docker enforces CPU count and memory on the container.
+  Linux Shell uses affinity, per-process CPU time and address-space
+  limits. Windows Shell uses a Job Object for process-tree cleanup,
+  per-process CPU time and memory, and a CPU rate cap. macOS Shell sets
+  a per-process CPU time limit. Set aggregate CPU and RAM at the VM level
+  on macOS, where the profile's CPU count and memory serve as admission
+  limits. CPU count overrides on macOS must match the host profile.
+- `disk` in MiB is a periodic, best-effort work-tree size check. Configure
+  filesystem quotas for hard bounds on workspaces, transfers, volumes
+  and Docker storage. `timeout` in seconds covers checkout and job
+  execution and cannot exceed the CLI limit or 86400. Transfer requests
+  also have separate network timeouts. Profiles set ceilings, and job
+  values may only narrow them.
+
+## Job examples
+
+In pipeline settings, use the registered label. The first job uses the
+operator-approved Docker image and persistent Cargo data. Configure
+`windows-build` on a separate worker with a Shell profile.
+
+```yaml
+triggers:
+  manual: {}
+jobs:
+  linux:
+    runner: linux-builder
+    image: registry.example/team/builder:1
+    network: true
+    timeout: 10800
+    cpu: 36000
+    cpus: 4
+    memory: 8192
+    disk: 32768
+    run: 'CARGO_HOME="$RF_VOLUME_CARGO" CARGO_TARGET_DIR="$RF_VOLUME_TARGET" cargo build --release'
+  windows:
+    runner: windows-build
+    timeout: 10800
+    cpu: 36000
+    memory: 8192
+    run: 'cargo build --release'
+```
+
+Linux and macOS run `/bin/sh -ec`, Windows runs noninteractive Windows
+PowerShell. Direct single jobs use `.rattleforge/workflow.sh` or
+`.rattleforge/workflow.ps1`. Benchmark-specific policies still require
+the isolated executor. A lost lease stops the running process group or
+Windows job object, and the Docker worker additionally requests container
+removal. After a host crash inspect the daemon and local work directories
+before reusing the machine.
+
+## Validation
+
+Run `python -m unittest discover -s runner -p test_native_executor.py` on
+each target OS. It exercises a temporary repository, pinned fetch, real
+shell execution, a log above 64 KiB, timeout and policy rejection. On a
+disposable Linux Docker host set `RF_TEST_DOCKER=1` for the additional
+container integration case. It pulls a Debian image and checks a private
+volume without passing credentials to the job.

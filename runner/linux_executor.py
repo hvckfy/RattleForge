@@ -139,7 +139,7 @@ def authorize(config, job, environ):
         require(1 <= len(value) <= 1024 and all(b >= 32 and b != 127 for b in value))
         value.decode("utf-8")
         inputs[name] = value
-    require(len(inputs) <= 17)
+    require(len(inputs) <= 24)
     credential = (rule["login"] + ":" + rule["token"]).encode("ascii")
     header = "Authorization: Basic " + base64.b64encode(credential).decode("ascii")
     return origin + "/" + project + ".git", header, inputs
