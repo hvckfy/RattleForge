@@ -36,11 +36,13 @@ QUEUE = statements("forge_actions/src/schema.rt")
 PIPELINE = statements("forge_actions/src/pipelines.rt")
 BUNDLE = sql(STORAGE, "f.kind='artifact'")
 ASSET = sql(STORAGE, "JOIN rf_release_files a")
-CACHE = sql(STORAGE, "f.kind='cache'")
+CACHE = sql(STORAGE, "f.kind='cache'", "JOIN rf_runs cur")
+TOUCH = sql(STORAGE, "INSERT OR REPLACE INTO rf_cache_lru")
+TRIM = sql(STORAGE, "DELETE FROM rf_files WHERE id IN (")
 PROMOTE = sql(RELEASE, "INSERT INTO rf_release_files")
 LINK = sql(STORAGE, "INSERT INTO rf_release_files")
 USAGE = sql(STORAGE, "sum(size)")
-CANCEL = sql(STORAGE, "DELETE FROM rf_files")
+CANCEL = sql(STORAGE, "DELETE FROM rf_files WHERE id=?")
 
 
 class StorageTest(unittest.TestCase):
@@ -80,7 +82,7 @@ class StorageTest(unittest.TestCase):
 
     def install(self):
         for s in RELEASE + STORAGE:
-            if s.startswith(("CREATE ", "INSERT OR IGNORE INTO rf_release_flags")):
+            if s.startswith(("CREATE ", "INSERT OR IGNORE INTO rf_release_flags", "INSERT OR IGNORE INTO rf_cache_lru")):
                 self.db.execute(s)
 
     def one(self, query, *args):
@@ -240,6 +242,73 @@ class StorageTest(unittest.TestCase):
                 self.db.execute("UPDATE " + change)
                 self.assertIsNone(lookup())
                 self.db.rollback()
+
+    def test_lru_backfills_old_caches_and_reads_reorder_without_renewing_ttl(self):
+        older = self.output(10, "cache", "old")
+        younger = self.output(11, "cache", "recent")
+        self.output(12)
+        self.reserve("cache", 13)
+        # Simulate the upgrade from the pre-LRU database.
+        self.db.execute("DROP TABLE rf_cache_lru")
+        self.install()
+        order = "SELECT file FROM rf_cache_lru ORDER BY seq"
+        self.assertEqual(self.db.execute(order).fetchall(), [(older,), (younger,)])
+        self.job(14)
+        hit = self.one(CACHE, 14, 1, 11, "linux-x64", "old", 0, "old")
+        expiry = self.one("SELECT expires FROM rf_files WHERE id=?", older)
+        self.db.execute(TOUCH, (hit[0],))
+        self.install()
+        self.assertEqual(self.db.execute(order).fetchall(), [(younger,), (older,)])
+        self.assertEqual(self.one("SELECT expires FROM rf_files WHERE id=?", older), expiry)
+
+    def test_cache_budget_evicts_lru_bytes_after_verified_write_and_gc_unlinks(self):
+        first = self.output(10, "cache", "first")
+        second = self.output(11, "cache", "second")
+        self.db.execute("UPDATE rf_files SET size=10 WHERE id=?", (second,))
+        self.job(12, repo=2)
+        foreign = self.reserve("cache", 12, repo=2)
+        self.assertEqual(self.finish(foreign), 1)
+        artifact = self.output(13)
+        asset = self.reserve()
+        self.assertEqual(self.finish(asset), 1)
+        self.db.execute(LINK, ("file", self.release(), asset))
+        pending = self.reserve("cache", 14)
+        for f in (first, second, foreign, first):
+            self.db.execute(TOUCH, (f,))
+        stale = self.blobs / str(second)
+        stale.write_bytes(b"0123456789")
+        self.job(15)
+        incoming = self.reserve("cache", 15)
+        self.db.commit()
+        self.assertEqual(self.finish(incoming), 1)
+        self.db.execute(TOUCH, (incoming,))
+        self.db.execute(TRIM, (1, 12))
+        self.assertEqual(self.db.execute("SELECT id FROM rf_unlink").fetchall(), [(second,)])
+        self.db.rollback()
+        self.assertIsNone(self.one("SELECT id FROM rf_unlink"))
+        self.assertEqual(self.one("SELECT size FROM rf_files WHERE id=?", second), (10,))
+        self.assertEqual(self.finish(incoming), 1)
+        self.db.execute(TOUCH, (incoming,))
+        self.db.execute(TRIM, (1, 12))
+        self.db.commit()
+        self.assertTrue(stale.exists())
+        self.assertEqual({i for i, in self.db.execute("SELECT id FROM rf_files")},
+                         {first, incoming, pending, artifact, asset, foreign})
+        self.assertIsNone(self.one("SELECT seq FROM rf_cache_lru WHERE file=?", second))
+        housekeeping.collect(self.db, self.data)
+        self.assertFalse(stale.exists())
+        self.assertIsNone(self.one("SELECT id FROM rf_unlink"))
+
+    def test_expired_entries_are_evicted_before_live_entries(self):
+        active = self.output(10, "cache", "live")
+        expired = self.output(11, "cache", "old")
+        incoming = self.output(12, "cache", "new")
+        for f in (active, expired, incoming):
+            self.db.execute(TOUCH, (f,))
+        self.db.execute("UPDATE rf_files SET expires=unixepoch() WHERE id=?", (expired,))
+        self.db.execute(TRIM, (1, 12))
+        self.assertEqual(self.db.execute("SELECT id FROM rf_unlink").fetchall(), [(expired,)])
+        self.assertEqual(self.one(USAGE, 1), (12,))
 
     def test_cleanup_keeps_promoted_blob_until_last_link_disappears(self):
         f = self.output(10)

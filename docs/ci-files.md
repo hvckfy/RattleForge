@@ -82,6 +82,7 @@ byte offsets, up to 64 MiB per attempt. Old 64 KiB previews remain readable.
 |---|---:|---:|
 | RF_FILE_BYTES | 8589934592 (8 GiB per upload) | 1 TiB |
 | RF_REPO_FILE_QUOTA | 34359738368 (32 GiB per project) | 1 PiB |
+| RF_CACHE_QUOTA | 8589934592 (8 GiB per project) | 1 PiB |
 | RF_ARTIFACT_DAYS | 30 | 3650 |
 | RF_CACHE_DAYS | 7 | 3650 |
 | RF_FILE_TIMEOUT_SECONDS | 3600 | 86400 |
@@ -94,6 +95,16 @@ The [scheduler](../ci/README.md) removes abandoned uploads, expired caches
 and unpinned artifacts in batches. Allow disk headroom for staging, Git,
 the database and cleanup. An upstream proxy must permit the chosen body
 size and deadlines. The listener write timeout is shared with Git.
+
+`RF_CACHE_QUOTA` limits retained cache bytes within each project. A cache
+entry larger than this limit is refused. Opening a cache hit updates its
+recency without extending its lifetime. Each verified cache write enforces
+the configured limit, including after a reduction. Expired entries go
+first, then the least recently used entries. The metadata change and
+cleanup queue commit together, so failed uploads leave existing caches
+intact. Reservations, artifacts and release files cannot be evicted to
+make room. Keep space under `RF_REPO_FILE_QUOTA` for staging a replacement
+before eviction.
 
 Back up the entire data directory, including `blobs/`, `repos/` and
 `forge.db`, in one consistent snapshot. Restore them together. Keep the

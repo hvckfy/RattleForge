@@ -14,6 +14,7 @@ pub struct Store {
     path:String,
     limit:usize,
     quota:i64,
+    cache_quota:i64,
     artifacts:i64,
     caches:i64,
     pub timeout:Duration,
@@ -57,6 +58,7 @@ impl Store {
             path:root,
             limit:read_setting("RF_FILE_BYTES",8589934592,1099511627776)?,
             quota:read_setting("RF_REPO_FILE_QUOTA",34359738368,1125899906842624)? as i64,
+            cache_quota:read_setting("RF_CACHE_QUOTA",8589934592,1125899906842624)? as i64,
             artifacts:read_setting("RF_ARTIFACT_DAYS",30,3650)? as i64 * 86400,
             caches:read_setting("RF_CACHE_DAYS",7,3650)? as i64 * 86400,
             timeout:Duration::from_secs(read_setting("RF_FILE_TIMEOUT_SECONDS",3600,86400)? as u64),
@@ -81,6 +83,12 @@ fn install(db:&mut Connection)->Result<(),fang_sqlite::Error>{
             file INTEGER NOT NULL REFERENCES rf_files(id) ON DELETE CASCADE, name TEXT NOT NULL,
             PRIMARY KEY(release,name)) STRICT",
         "CREATE INDEX IF NOT EXISTS rf_file_links ON rf_release_files(file)",
+        "CREATE TABLE IF NOT EXISTS rf_cache_lru(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, file INTEGER NOT NULL UNIQUE
+            REFERENCES rf_files(id) ON DELETE CASCADE) STRICT",
+        "INSERT OR IGNORE INTO rf_cache_lru(file) SELECT id FROM rf_files
+            WHERE kind='cache' AND digest IS NOT NULL AND NOT EXISTS
+            (SELECT 1 FROM rf_cache_lru l WHERE l.file=rf_files.id) ORDER BY id",
         "CREATE TABLE IF NOT EXISTS rf_unlink(id INTEGER PRIMARY KEY) STRICT",
         "CREATE TRIGGER IF NOT EXISTS rf_cleanup_file AFTER DELETE ON rf_files
             BEGIN INSERT OR IGNORE INTO rf_unlink VALUES(OLD.id); END"
@@ -163,7 +171,16 @@ fn identify(s:&State,req:&Request,asset:bool)->Result<Grant,Error>{
     Ok(Grant{repo,owner,run,attempt,kind,platform,key,release:0})
 }
 
+// Use a strictly increasing sequence, so successive hits in one second
+// remain ordered without extending a cache entry's absolute expiration.
+fn touch_cache(tx:&mut fang_sqlite::Transaction<'_>,id:i64)->Result<(),Error>{
+    tx.execute("INSERT OR REPLACE INTO rf_cache_lru(file) SELECT id FROM rf_files
+        WHERE id=? AND kind='cache' AND digest IS NOT NULL",&[I(id)]).map_err(database)?;
+    Ok(())
+}
+
 fn reserve(s:&State,g:&Grant,size:i64)->Result<(i64,fs::File),Error>{
+    if g.kind=="cache" && size>s.files.cache_quota{return Err(Error::Conflict);}
     let mut conn=db(s)?;
     let mut tx=conn.transaction().map_err(database)?;
     let used=tx.query("SELECT coalesce(sum(size),0) FROM rf_files WHERE repo=?",&[I(g.repo)]).map_err(database)?;
@@ -217,6 +234,18 @@ fn receive(s:&State,req:&Request,reader:&mut BodyReader,g:&Grant,id:i64,size:usi
         AND (kind='asset' OR EXISTS(SELECT 1 FROM rf_live_leases l WHERE l.id=rf_files.run AND l.attempt=rf_files.attempt))",
         &[T(digest),I(ttl),I(id)]).map_err(database)?;
     if !matches!(tx.query("SELECT changes()",&[]).map_err(database)?[0].as_slice(),[I(1)]){return Err(Error::Conflict);}
+    if g.kind=="cache"{
+        // Only a verified write can evict older entries. Rollback restores
+        // their metadata and unlink intents together if the transaction fails.
+        touch_cache(&mut tx,id)?;
+        tx.execute("DELETE FROM rf_files WHERE id IN (
+            SELECT file FROM (
+                SELECT l.file,sum(f.size) OVER (ORDER BY (f.expires>unixepoch()) DESC,l.seq DESC) AS bytes
+                FROM rf_files f JOIN rf_cache_lru l ON l.file=f.id
+                WHERE f.repo=? AND f.kind='cache' AND f.digest IS NOT NULL AND NOT EXISTS
+                    (SELECT 1 FROM rf_release_files a WHERE a.file=f.id)
+            ) WHERE bytes>?)",&[I(g.repo),I(s.files.cache_quota)]).map_err(database)?;
+    }
     if g.release>0{
         tx.execute("INSERT INTO rf_release_files(release,file,name)
             SELECT r.id,f.id,? FROM rf_releases r JOIN rf_files f ON r.repo_id=f.repo
@@ -301,7 +330,9 @@ fn download(s:&State,req:&Request)->Reply{
     }
     let prefix=req.query_u64(b"prefix").map_err(|_|Error::BadRequest)?.unwrap_or(0);
     if prefix>1{return Err(Error::BadRequest);}
-    let rows=db(s)?.query("SELECT f.id,f.size,f.digest FROM rf_files f JOIN rf_run_state q ON f.run=q.id
+    let mut conn=db(s)?;
+    let mut tx=conn.transaction().map_err(database)?;
+    let rows=tx.query("SELECT f.id,f.size,f.digest FROM rf_files f JOIN rf_run_state q ON f.run=q.id
         AND f.attempt=q.attempt AND f.repo=q.repo_id JOIN rf_runs cur ON cur.id=? AND cur.repo_id=f.repo
         JOIN rf_ci_jobs a ON a.run=q.id JOIN rf_ci_jobs b ON b.run=cur.id
         JOIN rf_ci_pipes x ON x.id=a.pipe JOIN rf_ci_pipes y ON y.id=b.pipe
@@ -310,7 +341,12 @@ fn download(s:&State,req:&Request)->Reply{
         AND x.event=y.event AND x.pr=y.pr
         AND (f.key=? OR (?=1 AND instr(f.key,?)=1)) ORDER BY f.id DESC LIMIT 1",
         &[I(g.run),I(g.repo),I(g.owner),T(g.platform),T(g.key.clone()),I(prefix as i64),T(g.key)]).map_err(database)?;
-    send(s,&rows,"cache.zip")
+    // Open the file before updating recency. Nothing holds this transaction
+    // while response bytes are sent, including when a slow client disconnects.
+    let response=send(s,&rows,"cache.zip")?;
+    if let Some([I(file),_,_])=rows.first().map(|r|r.as_slice()){touch_cache(&mut tx,*file)?;}
+    tx.commit().map_err(database)?;
+    Ok(response)
 }
 
 // Browser routes already set cache policy in web::protect.
