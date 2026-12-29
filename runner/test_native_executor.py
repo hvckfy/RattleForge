@@ -118,6 +118,71 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(native.Rejected):
                 native.policy(profile, dict(job, pipeline=json.dumps(dict(SCRIPT, **diff))), 7200)
 
+    def test_remote_builder_uses_only_operator_tls_from_host(self):
+        builder = {"address": "tcp://builder.example:1234", "context": "image"}
+        for k in ("key", "ca", "cert"):
+            path = self.root / k
+            path.write_bytes(b"fixture")
+            path.chmod(0o600)
+            builder[k] = str(path)
+        native.validate_builder(builder, lambda _: None)
+        for diff in (dict(address="unix:///run/docker.sock"), dict(address="tcp://builder:0"),
+                     dict(context="../state"), dict(key="relative"), dict(key=str(self.root))):
+            with self.assertRaises(native.Rejected):
+                native.validate_builder(dict(builder, **diff), lambda _: None)
+        profile = dict(self.config, executor="docker", images=["registry.lan/builder:1"],
+                       docker_config=str(self.root), buildkit=builder)
+        job = dict(JOB, pipeline=json.dumps(SCRIPT))
+        for denied in (dict(job, secrets={"DEPLOY": "fixture"}),
+                       dict(job, pipeline=json.dumps(dict(SCRIPT, network=False)))):
+            with self.assertRaises(native.Rejected):
+                native.policy(profile, denied, 7200)
+
+        def simulate(argv, cwd, env, lease, deadline, **kwargs):
+            if argv[1] == "pull":
+                return
+            if argv[1] == "run":
+                self.assertNotIn(builder["key"], str(argv))
+                self.assertNotIn(builder["address"], str(argv))
+                self.assertNotIn("docker.sock", str(argv))
+                context = cwd / "work" / "image"
+                context.mkdir()
+                (context / "Dockerfile").write_text("FROM scratch")
+                return
+            self.assertEqual(argv[1:9], ["--addr", builder["address"], "--tlscacert", builder["ca"],
+                                         "--tlscert", builder["cert"], "--tlskey", builder["key"]])
+            self.assertEqual(argv[-1], f"type=oci,dest={cwd / 'rf-image.tar'}")
+            self.assertNotIn("DOCKER_CONFIG", env)
+            self.assertNotIn("RF_INPUT_REGION", env)
+            (cwd / "rf-image.tar").write_bytes(b"test OCI")
+
+        def save(lease, job, work, spec):
+            self.assertEqual((work / "rf-image.tar").read_bytes(), b"test OCI")
+
+        job = dict(JOB, pipeline=json.dumps(dict(SCRIPT, artifacts=["rf-image.tar"])))
+        with patch.object(native, "checkout"), patch.object(native, "run", side_effect=simulate) as call, \
+                patch.object(native.os, "geteuid", return_value=101, create=True), \
+                patch.object(native.os, "getegid", return_value=202, create=True), \
+                patch.object(native.shutil, "which", side_effect=lambda name, path: str(self.root / name)), \
+                patch.object(native.subprocess, "run"), patch("transfers.save", side_effect=save) as upload:
+            self.assertTrue(runner.once(Client(job), profile, 7200, pipelines=True))
+        self.assertEqual(call.call_count, 3)
+        upload.assert_called_once()
+
+    @unittest.skipIf(os.name == "nt", "Windows symlinks require additional privileges")
+    def test_build_context_rejects_nonregular_inputs(self):
+        context = self.root / "image"
+        context.mkdir()
+        (context / "Dockerfile").write_text("FROM scratch")
+        (context / "linked").symlink_to(self.root)
+        env = native.environment(self.config, self.root)
+        lease = runner.Lease(Client(None), JOB)
+        with patch.object(native.shutil, "which", return_value=str(self.root / "buildctl")), \
+                patch.object(native, "run") as call, self.assertRaises(native.Rejected):
+            native.build_image({"context": "image"}, self.root, self.root, env, lease,
+                               time.monotonic() + 10, SCRIPT)
+        call.assert_not_called()
+
     def test_release_capability_requires_docker_approved_tag_and_import_opt_in(self):
         profile = dict(self.config, executor="docker", images=["registry.lan/builder:1"],
                        refs=["refs/tags/main", "refs/heads/main"], api_scopes=["release"])

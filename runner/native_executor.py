@@ -32,7 +32,7 @@ IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9./_:@-]{0,511}")
 REQUIRED = {"origin", "project", "label", "refs", "login", "token", "inputs", "executor",
             "network", *LIMITS}
 OPTIONAL = {"images", "docker_config", "volumes", "work_root", "path", "masked_logs",
-            "api_scopes", "allow_protected_downloads", "systemd_scope"}
+            "api_scopes", "allow_protected_downloads", "systemd_scope", "buildkit"}
 FIELDS = {"run", "historical", "tag", "cpu", "memory", "timeout", "inputs"}
 EXTRA = {"image", "network", "cpus", "disk", "downloads", "cache", "artifacts", "api_scope"}
 WINDOWS = sys.platform == "win32"
@@ -68,6 +68,20 @@ def private(path, windows_acl, directory):
     else:
         require(meta.st_uid == os.geteuid() and meta.st_mode & 0o077 == 0,
                 "Expected a private worker-owned file or directory")
+
+
+def validate_builder(builder, windows_acl):
+    require(type(builder) is dict and set(builder) == {"address", "context", "ca", "cert", "key"},
+            "Invalid BuildKit profile")
+    address = builder["address"]
+    require(type(address) is str and re.fullmatch(r"tcp://[A-Za-z0-9][A-Za-z0-9.-]{0,252}:[0-9]{1,5}", address)
+            and 0 < int(address.rsplit(":", 1)[1]) <= 65535, "Expected a remote BuildKit host and port")
+    context = builder["context"]
+    require(type(context) is str and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", context),
+            "BuildKit context must be a named subdirectory")
+    for field in ("ca", "cert", "key"):
+        require(absolute(builder[field]))
+        private(Path(builder[field]), windows_acl, False)
 
 
 def read_profile(path, origin, windows_acl):
@@ -108,6 +122,10 @@ def read_profile(path, origin, windows_acl):
     if "systemd_scope" in config:
         require(sys.platform == "linux" and kind == "shell" and type(config["systemd_scope"]) is bool,
                 "systemd scopes require Linux Shell")
+    if "buildkit" in config:
+        require(kind == "docker" and config["network"] and "api_scopes" not in config,
+                "BuildKit requires a dedicated online Docker profile")
+        validate_builder(config["buildkit"], windows_acl)
     if "api_scopes" in config:
         require(kind == "docker" and config["api_scopes"] == ["release"], "Invalid API scope")
     require(type(config.get("allow_protected_downloads", False)) is bool)
@@ -157,6 +175,9 @@ def policy(config, job, timeout):
         require("image" not in spec and (network or sys.platform == "linux"), "Offline Shell requires Linux")
         if sys.platform != "linux" and not WINDOWS:
             require(spec["cpus"] == config["cpus"], "Set CPU count on the macOS worker host")
+    if "buildkit" in config:
+        require(config["executor"] == "docker" and network and not job["secrets"] and "api_scope" not in spec,
+                "BuildKit cannot run on offline or protected jobs")
     if "api_scope" in spec:
         require(spec["api_scope"] == "release" and config["executor"] == "docker"
                 and config.get("api_scopes") == ["release"] and spec["tag"] and network
@@ -387,6 +408,41 @@ def docker_command(binary, name, spec, work, inputs, volumes):
     return args + ["--entrypoint", "/bin/sh", spec["image"], "-ec", spec["run"]]
 
 
+def build_image(builder, root, work, env, lease, deadline, spec):
+    # The Docker job has stopped. Only the trusted host-side client talks
+    # to the operator's remote daemon, using its own mutual TLS identity.
+    binary = shutil.which("buildctl", path=env["PATH"])
+    require(binary and Path(binary).is_absolute(), "BuildKit client unavailable")
+    context = work / builder["context"]
+    result = work / "rf-image.tar"
+    require(context.resolve(strict=True) == context and context.is_dir()
+            and (context / "Dockerfile").is_file(), "Missing BuildKit context or Dockerfile")
+    require(not result.is_symlink() and not result.exists(), "Reserved BuildKit output already exists")
+    directories = [context]
+    while directories:
+        lease.heartbeat()
+        with os.scandir(directories.pop()) as entries:
+            for index, entry in enumerate(entries):
+                if index % 1024 == 0:
+                    lease.heartbeat()
+                    require(time.monotonic() < deadline, "Executor timed out")
+                info = entry.stat(follow_symlinks=False)
+                require(entry.name.lower() not in (".git", ".rf-artifacts"), "Unexpected BuildKit context")
+                if stat.S_ISDIR(info.st_mode):
+                    directories.append(entry.path)
+                else:
+                    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Unsupported BuildKit input")
+    out = root / "rf-image.tar"
+    command = [binary, "--addr", builder["address"], "--tlscacert", builder["ca"],
+               "--tlscert", builder["cert"], "--tlskey", builder["key"], "build",
+               "--frontend", "dockerfile.v0", "--local", f"context={context}",
+               "--local", f"dockerfile={context}", "--output", f"type=oci,dest={out}"]
+    clean = {k: v for k, v in env.items() if k != "DOCKER_CONFIG"}
+    run(command, root, clean, lease, deadline, visible=True, limits=spec, directory=root)
+    require(out.is_file() and not out.is_symlink() and out.stat().st_size > 0, "Missing BuildKit output")
+    out.rename(result)
+
+
 def shell_command(spec, scoped=False):
     if WINDOWS:
         shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -459,6 +515,8 @@ def execute(config, job, lease, timeout):
                 # A dead Docker client can leave its job in the daemon.
                 subprocess.run([binary, "rm", "-f", name], env=env, cwd=root, stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            if "buildkit" in config:
+                build_image(config["buildkit"], root, work, env, lease, deadline, spec)
         else:
             if lease.protected and config.get("masked_logs") is True:
                 from masking import Masker

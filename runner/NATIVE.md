@@ -241,3 +241,41 @@ The runner requests a separate read-only file grant. Only the declared
 dependencies are extracted under `.rf-artifacts/<run-id>/`. This is also
 available for a trusted Shell tag job with secrets and `--allow-secrets`.
 Review every dependency before enabling imports into a privileged build.
+
+## Docker image builds with remote BuildKit
+
+Give a dedicated Linux Docker profile an online label, install `buildctl`
+on the worker host, and add this object to the private profile. Provide
+a separate [BuildKit service with mutual TLS](https://github.com/moby/buildkit#expose-buildkit-as-a-tcp-service).
+Require client certificates on that service. Place the CA, client certificate
+and client key in private, worker-owned regular files with mode 0600. The
+server certificate must match the configured host name.
+
+```json
+{
+  "buildkit": {
+    "address": "tcp://builder.example:1234",
+    "ca": "/var/lib/rf-slot/tls/ca.pem",
+    "cert": "/var/lib/rf-slot/tls/client.pem",
+    "key": "/var/lib/rf-slot/tls/client-key.pem",
+    "context": "image"
+  }
+}
+```
+
+Every successful Docker script on this profile triggers one image build.
+The script prepares a directory directly under the checkout, here
+`image/Dockerfile` and its build inputs. Keep the directory small and free
+of credentials, links, special files, `.git` and `.rf-artifacts`. The client
+uses this directory as its entire context. It writes one OCI archive
+`rf-image.tar` under the checkout before the artifact upload. The script must
+leave that name unused. Declare `artifacts: [rf-image.tar]` to pass the OCI
+archive to another job.
+
+The host invokes BuildKit after removing the job container. Neither daemon
+socket nor TLS material is mounted in that container. The registry config
+for pulling the Docker job image is excluded from the BuildKit environment.
+Use a dedicated remote builder with its own storage retention, network and
+resource policy. Local Docker limits do not constrain remote builds. The job
+deadline covers the host-side client. Keep deployment secrets and release
+grants on a separate worker. This profile rejects offline or protected jobs.
