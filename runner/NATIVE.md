@@ -92,11 +92,13 @@ private Docker config directory provisioned by the operator.
 ```
 
 - `executor` selects `docker` on Linux or `shell` on Linux, macOS and
-  Windows. For Shell, omit `images` and `docker_config` and set
-  `network: true`. Network restrictions for Shell belong to the VM or
-  host firewall. For an offline job use Docker with `network: false`
-  or the isolated adapter. Source checkout and image pulls still need
-  connectivity from the worker.
+  Windows. For Shell, omit `images` and `docker_config`. Linux Shell with
+  `network: false` launches the script in a new network namespace using
+  `/usr/bin/unshare --user --map-current-user --net`. If user namespaces
+  are unavailable the job fails closed. This does not isolate filesystem
+  sockets or the worker account. Windows and macOS Shell require
+  `network: true`. Set network policy on the VM. Source checkout and
+  image pulls still need connectivity from the worker.
 - `refs` accepts exact fully qualified branches and tags. Every input
   and secret must be allowlisted by name under `inputs`. The client
   requires `--allow-secrets` to accept protected jobs and suppresses their
@@ -123,8 +125,13 @@ private Docker config directory provisioned by the operator.
 - `cpu` is CPU seconds per process, `cpus` is the CPU count and
   `memory` is MiB. Docker enforces CPU count and memory on the container.
   Linux Shell uses affinity, per-process CPU time and address-space
-  limits. Windows Shell uses a Job Object for process-tree cleanup,
-  per-process CPU time and memory, and a CPU rate cap. macOS Shell sets
+  limits. For aggregate Linux limits set `"systemd_scope": true` in a
+  Shell profile. The script runs via `/usr/bin/systemd-run --user --scope`
+  with CPUQuota, MemoryMax, MemorySwapMax=0 and RuntimeMaxSec. Provision
+  an active user manager, cgroup v2 and delegated CPU and memory controllers
+  on the worker. Missing scope support fails the job. Windows Shell uses a
+  Job Object for process-tree cleanup, per-process CPU time, per-process
+  and aggregate memory limits and a CPU rate cap. macOS Shell sets
   a per-process CPU time limit. Set aggregate CPU and RAM at the VM level
   on macOS, where the profile's CPU count and memory serve as admission
   limits. CPU count overrides on macOS must match the host profile.

@@ -72,12 +72,30 @@ class ProfileTests(unittest.TestCase):
                 native.policy(self.config, dict(job, **diff), 7200)
         for diff in (dict(historical=True), dict(tag=True), dict(timeout=7201), dict(memory=8192),
                      dict(cpu=20000), dict(cpus=8), dict(disk=2048), dict(image="example"),
-                     dict(network=False), dict(privileged=True), dict(downloads=[False])):
+                     dict(network="yes"), dict(privileged=True), dict(downloads=[False])):
             with self.assertRaises(native.Rejected):
                 native.policy(self.config, dict(JOB, pipeline=json.dumps(dict(SCRIPT, **diff))), 7200)
         self.assertEqual(native.policy(dict(BASE, refs=["refs/tags/main"]),
                                        dict(JOB, pipeline=json.dumps(dict(SCRIPT, tag=True))), 7200)[1],
                          "refs/tags/main")
+
+    def test_linux_offline_and_aggregate_limits(self):
+        job = dict(JOB, pipeline=json.dumps(dict(SCRIPT, network=False, cpus=2)))
+        with patch.object(native.sys, "platform", "linux"), patch.object(native, "WINDOWS", False), \
+                patch.object(native.os, "sched_getaffinity", create=True, return_value={1, 3, 5}):
+            spec, _ = native.policy(self.config, job, 7200)
+            command = native.shell_command(spec, True)
+            self.assertEqual(command[0], "/usr/bin/systemd-run")
+            for arg in ("--property=MemoryMax=1024M", "--property=MemorySwapMax=0",
+                        "--property=CPUQuota=200%", "--property=RuntimeMaxSec=7200s",
+                        "/usr/bin/unshare", "--map-current-user", "--net", "1,3"):
+                self.assertIn(arg, command)
+            self.assertLess(command.index("--net"), command.index("/bin/sh"))
+            with self.assertRaises(native.Rejected):
+                native.policy(dict(self.config, network=False),
+                              dict(JOB, pipeline=json.dumps(dict(SCRIPT, network=True))), 7200)
+        with patch.object(native.sys, "platform", "darwin"), self.assertRaises(native.Rejected):
+            native.policy(self.config, job, 7200)
 
     def test_docker_policy(self):
         image = "registry.lan/team/builder:1"

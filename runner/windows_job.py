@@ -43,9 +43,9 @@ class Job:
             limits = ExtendedLimits()
             limits.Basic.Flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             if spec:
-                limits.Basic.Flags |= 0x100 | 0x2  # PROCESS_MEMORY and PROCESS_TIME
+                limits.Basic.Flags |= 0x200 | 0x100 | 0x2  # JOB_MEMORY, PROCESS_MEMORY, PROCESS_TIME
                 limits.Basic.ProcessTime = spec["cpu"] * 10_000_000
-                limits.ProcessMemory = spec["memory"] * 1024 * 1024
+                limits.JobMemory = limits.ProcessMemory = spec["memory"] * 1024 * 1024
                 cpus = os.cpu_count() or 1
                 if spec["cpus"] < cpus:
                     # JobObjectCpuRateControlInformation, ENABLE | HARD_CAP

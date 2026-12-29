@@ -31,7 +31,8 @@ INPUT = re.compile(r"[A-Z][A-Z0-9_]{0,47}")
 IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9./_:@-]{0,511}")
 REQUIRED = {"origin", "project", "label", "refs", "login", "token", "inputs", "executor",
             "network", *LIMITS}
-OPTIONAL = {"images", "docker_config", "volumes", "work_root", "path", "masked_logs", "api_scopes", "allow_protected_downloads"}
+OPTIONAL = {"images", "docker_config", "volumes", "work_root", "path", "masked_logs",
+            "api_scopes", "allow_protected_downloads", "systemd_scope"}
 FIELDS = {"run", "historical", "tag", "cpu", "memory", "timeout", "inputs"}
 EXTRA = {"image", "network", "cpus", "disk", "downloads", "cache", "artifacts", "api_scope"}
 WINDOWS = sys.platform == "win32"
@@ -104,6 +105,9 @@ def read_profile(path, origin, windows_acl):
         private(Path(config["work_root"]), windows_acl, True)
     require(not config.get("volumes") or "work_root" in config)
     require(WINDOWS or os.geteuid() != 0, "Use a dedicated non-root worker")
+    if "systemd_scope" in config:
+        require(sys.platform == "linux" and kind == "shell" and type(config["systemd_scope"]) is bool,
+                "systemd scopes require Linux Shell")
     if "api_scopes" in config:
         require(kind == "docker" and config["api_scopes"] == ["release"], "Invalid API scope")
     require(type(config.get("allow_protected_downloads", False)) is bool)
@@ -119,7 +123,7 @@ def read_profile(path, origin, windows_acl):
             private(Path(config["docker_config"]), windows_acl, True)
     else:
         require("images" not in config and "docker_config" not in config)
-        require(config["network"], "Use Docker or the isolated executor for offline jobs")
+        require(config["network"] or sys.platform == "linux", "Offline Shell requires Linux")
     return config
 
 
@@ -150,7 +154,7 @@ def policy(config, job, timeout):
     if config["executor"] == "docker":
         require(spec.setdefault("image", config["images"][0]) in config["images"], "Image not approved")
     else:
-        require("image" not in spec and network == config["network"], "Shell requires matching host network policy")
+        require("image" not in spec and (network or sys.platform == "linux"), "Offline Shell requires Linux")
         if sys.platform != "linux" and not WINDOWS:
             require(spec["cpus"] == config["cpus"], "Set CPU count on the macOS worker host")
     if "api_scope" in spec:
@@ -383,7 +387,7 @@ def docker_command(binary, name, spec, work, inputs, volumes):
     return args + ["--entrypoint", "/bin/sh", spec["image"], "-ec", spec["run"]]
 
 
-def shell_command(spec):
+def shell_command(spec, scoped=False):
     if WINDOWS:
         shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         script = ("$ErrorActionPreference='Stop'\n"
@@ -396,9 +400,18 @@ def shell_command(spec):
     command = []
     if sys.platform == "linux":
         setup += 'ulimit -v "$2"; '
+        if scoped:
+            command.extend(["/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect",
+                            f"--property=MemoryMax={spec['memory']}M", "--property=MemorySwapMax=0",
+                            f"--property=CPUQuota={spec['cpus'] * 100}%",
+                            f"--property=RuntimeMaxSec={spec['timeout']}s",
+                            "--", "/usr/bin/env", "-u", "XDG_RUNTIME_DIR"])
+        if not spec["network"]:
+            # Fail if the host forbids namespaces. Never retry with networking.
+            command.extend(["/usr/bin/unshare", "--user", "--map-current-user", "--net", "--"])
         available = sorted(os.sched_getaffinity(0))
         if spec["cpus"] < len(available):
-            command = ["/usr/bin/taskset", "-c", ",".join(map(str, available[:spec["cpus"]]))]
+            command.extend(["/usr/bin/taskset", "-c", ",".join(map(str, available[:spec["cpus"]]))])
     setup += 'exec /bin/sh -ec "$3"'
     return command + ["/bin/sh", "-ec", setup, "runner", str(spec["cpu"]),
                       str(spec["memory"] * 1024), spec["run"]]
@@ -450,7 +463,10 @@ def execute(config, job, lease, timeout):
             if lease.protected and config.get("masked_logs") is True:
                 from masking import Masker
                 lease.masker = Masker(job["secrets"].values())
-            run(shell_command(spec), work, {**env, **inputs}, lease, deadline,
+            scoped = config.get("systemd_scope", False)
+            if scoped:
+                env["XDG_RUNTIME_DIR"] = f"/run/user/{os.geteuid()}"
+            run(shell_command(spec, scoped), work, {**env, **inputs}, lease, deadline,
                 visible=True, limits=spec, directory=root)
         workspace_bytes(root, spec["disk"] * MIB, lease)
         if "artifacts" in spec or "cache" in spec:
