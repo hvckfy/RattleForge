@@ -106,7 +106,7 @@ AXIS = re.compile(r"\$\{([A-Z][A-Z0-9_]{0,47})\}")
 JOB_KEYS = {
     "run", "runner", "needs", "on", "approval", "environment", "secret", "secrets", "target", "paths",
     "cpu", "memory", "timeout", "cpus", "disk", "network", "image", "if", "when",
-    "matrix", "outputs", "from", "artifacts", "cache", "api_scope", "import_artifacts",
+    "matrix", "outputs", "from", "artifacts", "cache", "api_scope", "import_artifacts", "finalize_on_cancel",
 }
 MAXIMUM = {"cpu": 604800, "memory": 1048576, "timeout": 86400, "cpus": 1024, "disk": 16777216}
 
@@ -122,6 +122,11 @@ def validate_job(job, name):
     check(set(job) <= JOB_KEYS, name)
     check(job.get("when", "success") in ("success", "failure", "always"), "when")
     check(job.get("when") != "failure" or job.get("needs"), "failure requires needs")
+    if "finalize_on_cancel" in job:
+        check(job["finalize_on_cancel"] is True and job.get("when") == "always"
+              and job.get("needs") and not job.get("approval")
+              and not {"target", "environment", "from", "outputs", "cache", "artifacts"} & job.keys(),
+              "cancel cleanup requires an unprivileged always job with dependencies")
     condition = job.get("if", {})
     check(isinstance(condition, dict) and set(condition) <= {"ref", "target", "action", "inputs"}, "if")
     for field in ("ref", "target", "action"):
@@ -168,19 +173,116 @@ def validate_job(job, name):
               "protected jobs cannot use a matrix, outputs, artifact exports or cache")
 
 
+def workflow_jobs(doc):
+    """Inline reviewed multi-job workflows before expanding matrix axes."""
+    definitions = doc.get("workflows", {})
+    check(isinstance(definitions, dict) and len(definitions) <= 16 and names(list(definitions)), "workflows")
+    for flow in definitions.values():
+        check(isinstance(flow, dict) and set(flow) <= {"inputs", "jobs", "outputs"}, "workflow")
+        steps = flow.get("jobs")
+        check(isinstance(steps, dict) and 1 <= len(steps) <= 32 and names(list(steps)), "workflow jobs")
+        for step in steps.values():
+            check(isinstance(step, dict) and set(step) <= JOB_KEYS | {"extends"}, "nested workflow")
+            check(names(step.get("needs", [])) and set(step.get("needs", [])) <= steps.keys(), "workflow needs")
+        fields = flow.get("inputs", [])
+        check(names(fields) and len(fields) == len(set(fields)) <= 8 and
+              all(PARAM.fullmatch(k) for k in fields), "workflow inputs")
+        exports = flow.get("outputs", {})
+        check(isinstance(exports, dict) and len(exports) <= 8 and names(list(exports)), "workflow outputs")
+        for key, source in exports.items():
+            check(PARAM.fullmatch(key) and isinstance(source, str), "workflow output")
+            producer, _, field = source.rpartition(".")
+            check(producer in steps and PARAM.fullmatch(field), "workflow output")
+
+    calls = {}
+    for name, spec in doc["jobs"].items():
+        check(isinstance(spec, dict), name)
+        if "uses" in spec:
+            check(set(spec) <= {"uses", "with", "on", "needs"} and isinstance(spec["uses"], str)
+                  and spec["uses"] in definitions, "unknown or invalid workflow call")
+            flow = definitions[spec["uses"]]
+            values = spec.get("with", {})
+            check(isinstance(values, dict) and set(values) == set(flow.get("inputs", [])) and
+                  all(isinstance(v, str) and len(v.encode()) <= 128 and "\0" not in v for v in values.values()),
+                  "workflow arguments")
+            calls[name] = flow
+    if not calls:
+        return doc["jobs"], {}, doc.get("required", [])
+
+    def dependencies(items):
+        check(names(items) and set(items) <= doc["jobs"].keys(), "workflow dependencies")
+        return [name + "." + step if step else name for name in items
+                for step in (calls[name]["jobs"] if name in calls else [""])]
+
+    flat, bindings = {}, {}
+    for name, raw in doc["jobs"].items():
+        if name in calls:
+            flow = calls[name]
+            after = dependencies(raw.get("needs", []))
+            for step, spec in flow["jobs"].items():
+                key = name + "." + step
+                check(NAME.fullmatch(key) and key not in flat and key not in doc["jobs"], "workflow name collision")
+                item = job_template(spec, doc.get("templates", {}))
+                check(not {"secret", "secrets", "target", "api_scope", "environment"} & item.keys(),
+                      "keep privileged jobs outside reusable workflows")
+                needs = item.get("needs", [])
+                check(names(needs) and set(needs) <= flow["jobs"].keys(), "workflow needs")
+                item["needs"] = [name + "." + need for need in needs] or after
+                if "from" in item:
+                    check(isinstance(item["from"], dict) and all(isinstance(v,str) for v in item["from"].values()),
+                          "workflow source")
+                    item["from"] = {k:name+"."+v for k,v in item["from"].items()}
+                if "on" in raw:
+                    check(names(raw["on"]) and set(raw["on"]) <= doc["triggers"].keys(), "workflow events")
+                    check(names(item.get("on", [])) and set(item.get("on", [])) <= doc["triggers"].keys(), "workflow events")
+                    item["on"] = [event for event in raw["on"] if event in item.get("on", raw["on"])]
+                flat[key], bindings[key] = item, raw.get("with", {})
+            for source in flow.get("outputs", {}).values():
+                producer, _, field = source.rpartition(".")
+                item = flat[name + "." + producer]
+                check(not item.get("matrix") and field in item.get("outputs", []), "workflow output not declared")
+        else:
+            item = job_template(raw, doc.get("templates", {}))
+            needs = item.get("needs", [])
+            item["needs"] = dependencies(needs)
+            if "from" in item:
+                check(isinstance(item["from"], dict), "from")
+                translated = {}
+                for k, source in item["from"].items():
+                    check(isinstance(source,str), "from")
+                    producer, _, field = source.rpartition(".")
+                    if producer in calls:
+                        mapping = calls[producer].get("outputs", {})
+                        check(producer in needs and field in mapping, "workflow output not exposed")
+                        source = producer + "." + mapping[field]
+                    else:
+                        check(not any(producer.startswith(call+".") for call in calls), "private workflow output")
+                    translated[k] = source
+                item["from"] = translated
+            flat[name] = item
+        check(len(flat) <= 32, "more than 32 workflow jobs")
+    return flat, bindings, dependencies(doc.get("required", []))
+
+
+def job_template(raw, templates):
+    job = dict(raw)
+    if "extends" in job:
+        key = job.pop("extends")
+        check(isinstance(key, str) and key in templates, "unknown job template")
+        job = {**templates[key], **job}
+    return job
+
+
 def expand(doc):
     """Expand explicit axes and fan-in edges without persisting an enlarged policy."""
     templates = doc.get("templates", {})
     check(isinstance(templates, dict) and names(list(templates)) and len(templates) <= 32
           and all(isinstance(t, dict) and set(t) <= JOB_KEYS for t in templates.values()), "templates")
     jobs, groups = {}, {}
-    for name, raw in doc["jobs"].items():
+    expanded, bindings, required = workflow_jobs(doc)
+    for name, raw in expanded.items():
         check(isinstance(raw, dict), name)
-        job = dict(raw)
-        if "extends" in job:
-            key = job.pop("extends")
-            check(isinstance(key, str) and key in templates, "unknown job template")
-            job = {**templates[key], **job}
+        job = job_template(raw, templates)
         validate_job(job, name)
         matrix = job.pop("matrix", {})
         check(isinstance(matrix, dict) and len(matrix) <= 8, "matrix")
@@ -196,8 +298,10 @@ def expand(doc):
             check(all(k in params for k in AXIS.findall(job["runner"])) and NAME.fullmatch(label), "runner")
             identifier = ".".join((name,) + row)
             check(NAME.fullmatch(identifier) and identifier not in jobs, "duplicate or invalid expanded name")
+            values = bindings.get(name, {})
+            check(not values.keys() & params.keys(), "workflow argument collides with matrix")
             groups[name].append(identifier)
-            jobs[identifier] = {**job, "runner": label, "params": params}
+            jobs[identifier] = {**job, "runner": label, "params": {**values, **params}}
     for job in jobs.values():
         check(names(job.get("on", [])), "on")
         needs = job.get("needs", [])
@@ -214,7 +318,7 @@ def expand(doc):
                 declared = set(rule.get("inputs", []))
                 check(not declared & (params | sources), "parameter collision")
                 check(len(params | sources) + min(8, len(declared)) <= 8, "too many job inputs")
-    required = [part for key in doc.get("required", []) for part in groups[key]]
+    required = [part for key in required for part in groups[key]]
     return jobs, required
 
 
@@ -234,7 +338,7 @@ def parse(source, templates=None):
         key = doc.pop("extends")
         check(isinstance(key,str) and key in (templates or {}), "unknown template")
         doc = {**templates[key], **doc}
-    check(set(doc) <= {"triggers","jobs","required","parallel","cancel_stale","prefer_pr","protected_tags","environments","benchmarks","templates","concurrency"}, "unknown setting")
+    check(set(doc) <= {"triggers","jobs","required","parallel","cancel_stale","prefer_pr","protected_tags","environments","benchmarks","templates","workflows","concurrency"}, "unknown setting")
     if "concurrency" in doc:
         c = doc["concurrency"]
         check(isinstance(c, dict) and set(c) <= {"group", "mode", "scope"} and names([c.get("group")])
@@ -277,7 +381,11 @@ def parse(source, templates=None):
         if "environment" in job:
             check(job["environment"] in doc.get("environments",[]),"unknown environment")
         if "secret" in job or "target" in job or "api_scope" in job:
-            check("environment" in job and job.get("on")==["tag"] and doc.get("protected_tags"),"secret requires protected tag and environment")
+            branch = (job.get("on") == ["push"] and "secret" in job and
+                      job.get("approval") in ("required","trusted") and not job.get("import_artifacts")
+                      and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9./_-]{0,199}", job.get("if", {}).get("ref","")))
+            check("environment" in job and (branch or (job.get("on")==["tag"] and doc.get("protected_tags"))),
+                  "protected job requires exact approved branch or protected tag and environment")
             keys = ("target",) if "api_scope" in job else ("secret", "target")
             check(all(type(job.get(k)) is int and 0 < job[k] < 2**63 for k in keys),"secret/target")
     for _ in jobs:
@@ -314,7 +422,7 @@ def plan(doc,event,ref,files=(),target="",action="",params=None,open_pr=False):
             why.append(name+": event/path filter")
         elif not condition_matches(j.get("if", {}), ref, target, action, {**params, **j["params"]}):
             why.append(name+": condition not met")
-        elif "target" in j and not protected:
+        elif "target" in j and event != "push" and not protected:
             why.append(name+": unprotected tag")
         else:
             # A trusted candidate is still gated. Only the scheduler can
@@ -322,10 +430,14 @@ def plan(doc,event,ref,files=(),target="",action="",params=None,open_pr=False):
             gate = rule.get("approval") or j.get("approval") or "environment" in j or protected
             selected[name]={**j,"approval":"trusted" if gate == "trusted" else bool(gate)}
     while True:
-        skip=[n for n,j in selected.items() if not set(j.get("needs",[]))<=selected.keys()]
+        skip=[n for n,j in selected.items() if not set(j.get("needs",[]))<=selected.keys()
+              and not (j.get("finalize_on_cancel") and selected.keys() & set(j["needs"]))]
         if not skip:
             break
         for n in skip:
             del selected[n]
             why.append(n+": dependency skipped")
+    for j in selected.values():
+        if j.get("finalize_on_cancel"):
+            j["needs"] = [n for n in j["needs"] if n in selected]
     return selected,why

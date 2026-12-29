@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -64,6 +65,25 @@ jobs:
     run: "sh publish.sh"
 """
 
+FLOWS = """
+triggers: {manual: {}}
+required: [first]
+templates:
+  make: {runner: linux, run: "sh build.sh", outputs: [BUILD]}
+workflows:
+  package:
+    inputs: [MODE]
+    jobs:
+      compile: {extends: make}
+      pack: {runner: linux, needs: [compile], from: {SOURCE: compile.BUILD}, run: pack, outputs: [FILE]}
+    outputs: {NAME: pack.FILE}
+jobs:
+  prep: {runner: linux, run: prepare}
+  first: {uses: package, needs: [prep], with: {MODE: debug}}
+  second: {uses: package, with: {MODE: release}}
+  deliver: {runner: linux, needs: [first,second], from: {A: first.NAME, B: second.NAME}, run: publish}
+"""
+
 
 class Cases(unittest.TestCase):
     def setUp(self):
@@ -77,6 +97,8 @@ class Cases(unittest.TestCase):
         PRAGMA foreign_keys=ON;
         CREATE TABLE rf_repos(id INTEGER PRIMARY KEY,owner_id,ready);
         INSERT INTO rf_repos VALUES(1,1,1);
+        CREATE TABLE rf_runners(id INTEGER PRIMARY KEY,digest);
+        INSERT INTO rf_runners VALUES(3,'registered');
         CREATE TABLE rf_pulls(repo_id,number,head_ref,base_ref,merged,head_oid,closed DEFAULT 0);
         CREATE TABLE rf_runs(id INTEGER PRIMARY KEY,repo_id,author_id,branch,oid,label,state DEFAULT 'queued',lease_until,secret_id,target,attempt DEFAULT 1,runner_id);
         CREATE TABLE rf_run_attempts(run_id,attempt,runner_id,log,PRIMARY KEY(run_id,attempt));
@@ -327,6 +349,33 @@ class Cases(unittest.TestCase):
         self.assertFalse(plan(doc, "manual", "main")[0])
         self.assertFalse(plan(doc, "manual", "main", params={"REGION":"us-1"})[0])
 
+    def test_workflow_instances_are_isolated_and_export_only_named_outputs(self):
+        self.start(FLOWS)
+        db = self.db
+        self.assertEqual(db.execute("SELECT required FROM rf_ci").fetchone()[0],"first.compile,first.pack")
+        self.assertEqual(self.statuses()["first.compile"],"waiting")
+        def finish(name, inputs, line):
+            run, spec = db.execute("SELECT run,spec FROM rf_ci_jobs WHERE name=?",(name,)).fetchone()
+            self.assertEqual(json.loads(spec)["inputs"], inputs)
+            db.execute("INSERT INTO rf_run_attempts VALUES(?,1,1,?)",(run,line))
+            db.execute("UPDATE rf_runs SET state='success' WHERE id=?",(run,))
+            self.step()
+        finish("second.compile", {"MODE":"release"}, "RF_OUTPUT BUILD=B")
+        finish("second.pack", {"MODE":"release","SOURCE":"B"}, "RF_OUTPUT FILE=release.zip")
+        self.assertEqual(self.statuses()["deliver"], "waiting")
+        finish("prep", {}, "")
+        finish("first.compile", {"MODE":"debug"}, "RF_OUTPUT BUILD=A")
+        finish("first.pack", {"MODE":"debug","SOURCE":"A"}, "RF_OUTPUT FILE=debug.zip")
+        finish("deliver", {"A":"debug.zip","B":"release.zip"}, "")
+        self.assertEqual(db.execute("SELECT status FROM rf_ci_pipes").fetchone()[0],"success")
+        for before, after in (("first.NAME","first.pack.FILE"), ("first.NAME","first.FILE"),
+                              ("MODE: debug","F: debug"), ("uses: package","uses: missing"),
+                              ("pack.FILE","pack.UNSET"), ("run: pack","run: pack, uses: package"),
+                              ("needs: [prep]","needs: [first]"), ("needs: [compile]","needs: [prep]"),
+                              ("runner: linux, run: prepare","runner: linux, run: prepare, needs: [first.pack]")):
+            with self.subTest(after=after):
+                self.assertRaises(ValueError,parse,FLOWS.replace(before,after))
+
     def test_concurrency_queue(self):
         self.start("""
         concurrency: {group: build, mode: queue, scope: ref}
@@ -345,6 +394,35 @@ class Cases(unittest.TestCase):
         self.assertEqual(self.statuses(2), {"build":"queued"})
         self.send("retry", 1)
         self.assertIn("group busy", self.msg())
+
+    def test_opt_in_finalizer_survives_cancel_and_filtered_siblings(self):
+        source = """
+        triggers: {manual: {}}
+        concurrency: {group: deploy, mode: cancel}
+        jobs:
+          build: {runner: linux, run: make}
+          check: {runner: linux, run: test, needs: [build]}
+          other: {runner: linux, run: other, if: {ref: other}}
+          cleanup: {runner: linux, needs: [check, other], when: always, finalize_on_cancel: true, run: tidy}
+        """
+        self.start(source)
+        db = self.db
+        self.assertNotIn("other", self.statuses())
+        self.send("manual",'{"ref":"main"}')
+        self.assertEqual(self.statuses(), {"build":"cancelled","check":"cancelled","cleanup":"queued"})
+        self.assertEqual(self.statuses(2)["build"],"waiting")
+        db.execute("UPDATE rf_runs SET state='success' WHERE state='queued'")
+        self.step()
+        self.assertEqual(db.execute("SELECT status FROM rf_ci_pipes WHERE id=1").fetchone()[0],"cancelled")
+        self.assertEqual(self.statuses(2)["build"],"queued")
+        self.send("cancel",2)
+        self.assertEqual(self.statuses(2)["cleanup"],"queued")
+        self.send("cancel",2)
+        self.assertEqual(self.statuses(2)["cleanup"],"cancelled")
+        self.step()
+        self.assertEqual(db.execute("SELECT count(*) FROM rf_runs WHERE state='queued'").fetchone()[0],0)
+        self.assertRaises(ValueError,parse,source.replace("when: always","when: failure"))
+        self.assertRaises(ValueError,parse,source.replace("run: tidy","run: tidy, approval: true"))
 
     def test_concurrency_cancel(self):
         self.start("""
@@ -723,7 +801,7 @@ class Cases(unittest.TestCase):
         grant = self.prepare_deploy()
         file.write_text(json.dumps([grant]))
         directory = SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
-        regular = SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o440, st_nlink=1)
+        regular = SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o440, st_nlink=1, st_size=file.stat().st_size)
         with patch.dict(os.environ, RF_CI_DEPLOY_GRANTS=str(file)), patch("scheduler.sys.stderr"), \
                 patch.object(Path, "stat", return_value=directory), patch("os.fstat", return_value=regular):
             for meta, field, setting in ((regular,"st_uid",501), (regular,"st_nlink",2),
@@ -732,6 +810,106 @@ class Cases(unittest.TestCase):
                 with patch.object(meta, field, setting):
                     self.assertFalse(deployment_grants(self.repo))
             self.assertTrue(deployment_grants(self.repo))
+
+    def signing_setup(self, branch=True):
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("SSH signing tests need ssh-keygen")
+        key = self.root / "signing"
+        subprocess.check_call(["ssh-keygen","-q","-t","ed25519","-N","","-f",str(key)])
+        self.git("config","gpg.format","ssh")
+        self.git("config","user.signingkey",str(key))
+        signers = self.root / "signers"
+        signers.write_text("test@example.invalid " + key.with_suffix(".pub").read_text())
+        self.git("config","receive.hideRefs","refs/heads/main")
+        if branch:
+            policy = DEPLOY.replace("tag: {pattern: '**'}","push: {branches: [main]}").replace(
+                "on: [tag]", "on: [push]\n    if: {ref: main}")
+        else:
+            policy = DEPLOY
+        self.db.executescript("""
+        INSERT INTO rf_action_inputs VALUES(4,1,NULL,'A'),(8,1,NULL,'B');
+        CREATE TABLE rf_targets(id INTEGER PRIMARY KEY,project,label,paused,scope);
+        INSERT INTO rf_targets VALUES(3,1,'dedicated',0,1);
+        """)
+        self.send("apply",policy)
+        self.assertEqual(self.msg(),"Saved")
+        cfg = self.db.execute("SELECT * FROM rf_ci").fetchone()
+        # Exercise real Git verification with a temporary operator-owned key
+        # while avoiding installation into the machine's /etc directory.
+        mock = patch("scheduler.operator_file", side_effect=lambda data,path:Path(path).read_bytes())
+        mock.start()
+        self.addCleanup(mock.stop)
+        return dict(repo=1,owner=1,revision=cfg["revision"],job="deploy",environment="prod",
+                    target=3,runner="dedicated",secrets=[4,8],variables=[],
+                    ref="refs/heads/main" if branch else "refs/tags/v1",
+                    policy_sha256=hashlib.sha256(cfg["config"].encode()).hexdigest(),
+                    expires=int(time.time())+600,mode="signed",protected_branch="refs/heads/main",signers=str(signers))
+
+    def test_signed_branch_and_guard_revocation(self):
+        grant = self.signing_setup()
+        self.git("commit","--allow-empty","-qm","unsigned")
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(), {"deploy":"approval"})
+        self.git("commit","-S","--allow-empty","-qm","release")
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(2), {"deploy":"queued"})
+        db = self.db
+        db.execute("UPDATE rf_deploy_guard SET until_epoch=0")
+        self.grant_step(grant)
+        self.assertGreater(db.execute("SELECT until_epoch FROM rf_deploy_guard").fetchone()[0],time.time())
+        self.git("config","--unset-all","receive.hideRefs")
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(2), {"deploy":"cancelled"})
+
+    def test_signed_tag_bound_to_protected_tip_and_tag_name(self):
+        grant = self.signing_setup(branch=False)
+        self.git("tag","-s","other","-m","release")
+        self.git("update-ref","refs/tags/v1",self.git("rev-parse","other"))
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(), {"deploy":"approval"})
+        self.git("tag","-s","-f","v1","-m","release")
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(), {"deploy":"queued"})
+        self.git("commit","--allow-empty","-qm","new tip")
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(), {"deploy":"cancelled"})
+
+    def test_signed_deployment_rejects_another_key_and_rechecks_policy(self):
+        grant = self.signing_setup()
+        trusted = Path(grant["signers"])
+        original = trusted.read_bytes()
+        other = self.root / "other"
+        subprocess.check_call(["ssh-keygen","-q","-t","ed25519","-N","","-f",str(other)])
+        trusted.write_text("test@example.invalid " + other.with_suffix(".pub").read_text())
+        self.git("commit","-S","--allow-empty","-qm","release")
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(), {"deploy":"approval"})
+        trusted.write_bytes(original)
+        self.grant_step({**grant, "protected_branch":"refs/heads/another"})
+        self.assertEqual(self.statuses(), {"deploy":"approval"})
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(), {"deploy":"queued"})
+        self.grant_step({**grant,"policy_sha256":"a"*64})
+        self.assertEqual(self.statuses(), {"deploy":"cancelled"})
+
+    def test_branch_secrets_require_declared_protected_branch_and_dedicated_target(self):
+        grant = self.signing_setup()
+        cfg = self.db.execute("SELECT config FROM rf_ci").fetchone()[0]
+        for field, value in (("if",{"ref":"**"}),("on",["manual"]),("approval",False)):
+            doc = json.loads(cfg)
+            doc["jobs"]["deploy"][field] = value
+            self.assertRaises(ValueError,parse,json.dumps(doc))
+        self.git("config","--unset-all","receive.hideRefs")
+        self.git("commit","-S","--allow-empty","-qm","release")
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(), {"deploy":"approval"})
+        self.send("approve",1)
+        self.assertEqual(self.statuses(), {"deploy":"failed"})
+        self.git("config","receive.hideRefs","refs/heads/main")
+        self.db.execute("UPDATE rf_targets SET scope=-1")
+        self.send("retry",1)
+        self.send("approve",1)
+        self.assertEqual(self.statuses(), {"deploy":"failed"})
 
     def test_large_benchmark_log_final_record_across_chunks(self):
         self.start("""

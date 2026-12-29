@@ -117,8 +117,8 @@ Use job-level `on` and `paths` to narrow execution. Omitting `on` includes the
 job on every matching event, including follow-ups. For example, the policy
 above repeats test, lint and build after a successful push. `needs` lists
 prerequisites. Their default condition is success. A prerequisite excluded
-during planning also filters its dependants, including finalizers. Unknown
-names and cycles are rejected.
+during planning also filters its dependants, with one exception for
+explicit cleanup jobs described below. Unknown names and cycles are rejected.
 
 ## External requests and templates
 
@@ -147,8 +147,9 @@ execution by owner approval. It does not prevent Git clients from writing tags.
 Review the exact commit before approval. An environment requires approval too.
 Use either `secret: 4` or `secrets: [4, 8]` for up to eight distinct repository
 secret IDs. Supply `target` (confirmed runner ID) on an environment job restricted
-to `on: [tag]`. Owner approval is the default. The worker must opt in with
-`--allow-secrets` and explicitly allow the input and `refs/tags/TAG` in `input_branches`.
+to `on: [tag]` or an exact protected branch as described below. Owner approval
+is the default. The worker must opt in with `--allow-secrets` and explicitly
+allow the input and the full ref in its operator profile.
 Secret jobs suppress output by default and cannot declare a matrix, outputs,
 artifact exports or cache transfers. Only a trusted Shell worker can opt in
 to literal log masking. The stock sandbox has no network and a minimal
@@ -186,7 +187,7 @@ to a job declaring `environment: production` with that name listed under
 | Scoped secret | Explicit local generation ID and a dedicated project runner required | Excluded |
 
 Even when the environment restriction is empty, a shared secret requires
-the normal protected tag, environment and approval checks. Specify the exact
+the normal protected ref, environment and approval checks. Specify the exact
 project registration as `target`. User and server pools cannot claim it.
 Choose secret IDs for this repository, including any secondary entries in
 `secrets`. Granting access to a secret does not inject it automatically.
@@ -230,11 +231,11 @@ bundle. Treat downloaded files as data and do not execute them.
 
 ## Optional preapproved deployments
 
-The operator can preapprove a specific release without clicking **Approve**
-for each run. This requires **both** a job marked `approval: trusted` and an
-independently reviewed, single-use grant. A tag name, merged PR or repository
-file cannot issue a grant. Only a tag job with a secret, a dedicated project
-runner, an environment and `when: success` (the default) is eligible.
+The operator can preapprove a specific tagged commit or delegate deployment
+to trusted SSH signers. This requires **both** a job marked `approval: trusted`
+and an independent operator grant. A tag name, merged PR or repository
+file cannot issue a grant. Only jobs with a secret, a dedicated project
+runner, an environment and `when: success` (the default) are eligible.
 An explicit `approval: true` on the trigger still requires owner review.
 Other jobs keep their own gates, including dependencies on a protected tag.
 
@@ -282,14 +283,112 @@ Exclude other environments. Review their values and the worker profile.
 Use an exact ref and an isolated deployment runner with `--allow-secrets`.
 
 The scheduler rechecks the tag at dispatch. `expires` is a Unix timestamp
-in seconds applying to dispatch. Removing a grant prevents future approvals.
-Cancel an already queued or running job explicitly. Rotating a bound secret
+in seconds applying to dispatch. Removing a single-use grant prevents future
+approvals. Cancel an already queued or running job explicitly. Rotating a bound secret
 or changing any plain variable in the repository invalidates the run,
 even if the changed variable targets another environment. The database ledger
 `rf_ci_auto_deploy` records the run ID, repository, grant digest and time.
 The same grant cannot authorize a second run, even with a later expiration.
 A failed job retry requires manual review. A lost worker lease can still be
 retried within the original run. Make deployment commands idempotent.
+
+### Delegate future deployments to trusted SSH signers
+
+For a branch job, use `on: [push]`, one literal `if.ref` (no globs),
+an environment, a dedicated project runner and `approval: required` or
+`approval: trusted`. Enable branch protection in repository settings.
+The scheduler requires an exact local `receive.hideRefs` rule and a matching
+branch tip even for manual approval. Do not mix this with custom hide-ref
+exceptions. A moved or unprotected branch cannot dispatch the job.
+
+```yaml
+triggers: {push: {branches: [main]}}
+environments: [production]
+jobs:
+  deploy:
+    on: [push]
+    if: {ref: main}
+    environment: production
+    approval: trusted
+    runner: dedicated
+    target: 3
+    secrets: [4, 8]
+    run: "sh ci/deploy.sh"
+```
+
+In the operator JSON file replace the single-use grant's `oid` with
+`mode`, `protected_branch` and `signers`. Keep the exact project, account,
+configuration, input generations, job, runner, environment and expiry.
+Set `ref` to the exact fully qualified deployment ref. No wildcards are allowed.
+
+```json
+[{
+  "repo": 14, "owner": 2, "revision": 8,
+  "policy_sha256": "e94b4cde43a205c6850a6f3a90ca620afeb71d48186a7a4b3b5547a813bf7bb3",
+  "ref": "refs/heads/main", "protected_branch": "refs/heads/main",
+  "mode": "signed", "signers": "/etc/rattleforge/project-14-production.signers",
+  "job": "deploy", "environment": "production",
+  "runner": "dedicated", "target": 3,
+  "secrets": [4, 8], "variables": [9], "expires": 1800000000
+}]
+```
+
+Install SSH-signature-capable Git and OpenSSH (`/usr/bin/ssh-keygen`) on
+the scheduler host. The signers file uses the SSH allowed-signers format
+with a principal and public key on each line. It needs the same ownership
+and permissions as the grants file. Use dedicated signing keys per project
+and environment. Authorizing a signer lets that signer approve deployment
+of code with access to the selected secrets. Never use general account
+login keys as the deployment allowlist.
+
+- A branch grant requires Git to verify the tip commit's SSH signature.
+  The deployment branch and `protected_branch` must be identical.
+- A tag grant uses the tag workflow above. Set `ref` to the exact
+  `refs/tags/TAG` and `protected_branch` to the release branch. Git must
+  verify the annotated tag's SSH signature, its signed name and its direct
+  target commit at the protected branch tip. A lightweight tag is ineligible.
+- The scheduler rechecks signed grants while work waits in the queue.
+  Lost trust cancels queued work. Each claim needs a check within the last
+  20 seconds and before the grant expires. Stopping the scheduler therefore
+  stops new claims after this interval. Cancel live jobs explicitly.
+  Each commit can be dispatched once per authorization context. Removing
+  or changing a signing key does not reset this ledger. If verification
+  fails before dispatch, normal owner approval is still available.
+
+## Reusable workflows
+
+Declare reviewed workflows alongside the jobs or inherit them from a shared
+policy template. A call expands into namespaced jobs before matrix expansion.
+The following pipeline calls the same workflow twice and imports two outputs.
+
+```yaml
+triggers: {manual: {}}
+workflows:
+  package:
+    inputs: [MODE]
+    jobs:
+      compile: {runner: linux, run: 'sh build.sh "$RF_PARAM_MODE"'}
+      bundle: {runner: linux, needs: [compile], run: 'sh bundle.sh "$RF_PARAM_MODE"', outputs: [FILE]}
+    outputs: {NAME: bundle.FILE}
+jobs:
+  debug: {uses: package, with: {MODE: debug}}
+  stable: {uses: package, with: {MODE: release}}
+  report:
+    runner: linux
+    needs: [debug, stable]
+    from: {DEBUG: debug.NAME, RELEASE: stable.NAME}
+    run: 'printf "%s\\n" "$RF_PARAM_DEBUG" "$RF_PARAM_RELEASE"'
+```
+
+Each child gets a fresh workspace. Have `compile` declare `artifacts` and
+`bundle` read them from `.rf-artifacts` if it needs the compiled files.
+The example's bundle script must print `RF_OUTPUT FILE=...`. Calls accept
+`uses`, `with`, `on` and `needs`. Pass all declared inputs as literal strings,
+up to eight per invocation. Names are subject to the common parameter limit.
+Caller dependencies constrain the workflow roots. A dependency on the call
+waits for every expanded step. Only mapped outputs of non-matrix steps are
+available outside a call. Nested calls and privileged steps are excluded.
+Keep deployments in the outer workflow. The 32-job limit includes all calls.
 
 ## Conditions, matrices and finalizers
 
@@ -354,10 +453,18 @@ jobs:
   after all direct dependencies finish when at least one failed or was
   cancelled. `always` also accepts skipped dependencies. A finalizer cannot
   turn a failed pipeline into a success. Retry re-evaluates downstream
-  jobs and requires fresh approvals. Cancelling an entire pipeline,
-  replacing its policy or superseding it invalidates leases and suppresses
-  pending commands, including finalizers. Use independent infrastructure
-  cleanup for VM power management.
+  jobs and requires fresh approvals. Explicit cancellation normally stops
+  pending commands too. Use `finalize_on_cancel: true` together with
+  `when: always` and `needs` to finish cleanup after a manual cancellation
+  or concurrency-group replacement. If some dependencies were filtered out,
+  cleanup follows the remaining ones. A cancelled pipeline only starts
+  cleanup if an upstream run was already dispatched. Cleanup cannot use
+  privileged inputs, job approvals, outputs, caches or artifact transfers.
+  Trigger and protected-tag approval gates still take precedence. The group
+  waits for cleanup and the cancelled pipeline remains cancelled. A second
+  manual cancellation stops cleanup. Policy replacement, branch deletion
+  and stale-ref cancellation remain hard stops. Use the independent
+  controller for VM power management.
 - A concurrency group covers one repository by default. `scope: ref`
   separates branches and tags. `mode: queue` processes matching pipelines
   in order, including approval waits. `mode: cancel` supersedes older runs.

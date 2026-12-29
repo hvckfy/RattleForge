@@ -37,12 +37,35 @@ def files(path,old,oid):
     return git(path,*args).decode(errors="replace").split("\0")[:-1]
 
 
-def stop(db,pid):
-    db.execute("""UPDATE rf_runs SET state='cancelled',lease_until=0 WHERE (state IN ('running','queued')
-        OR (state='success' AND id IN (SELECT run FROM rf_bench_pending)))
-        AND id IN (SELECT run FROM rf_ci_jobs WHERE pipe=?)""",(pid,))
-    db.execute("UPDATE rf_ci_jobs SET status='cancelled' WHERE pipe=? AND run IS NULL AND status IN ('waiting','approval')", (pid,))
-    db.execute("UPDATE rf_ci_pipes SET status='cancelled' WHERE id=?",(pid,))
+def stop(db,pid,cleanup=False):
+    keep = set()
+    if cleanup:
+        data = json.loads(db.execute("SELECT plan FROM rf_ci_pipes WHERE id=?", (pid,)).fetchone()[0])
+        states, runs = pipeline_states(db, pid)
+        if not data.get("cancelling"):
+            started = {name for name, run in runs.items() if run}
+            for name in job_order(data["jobs"]):
+                job = data["jobs"][name]
+                if started.intersection(job.get("needs", [])):
+                    started.add(name)
+                if (job.get("finalize_on_cancel") and not job["approval"]
+                        and states[name] in ("waiting","running","queued")
+                        and name in started):
+                    keep.add(name)
+    if keep:
+        data["cancelling"] = True
+        db.execute("UPDATE rf_ci_pipes SET plan=?,status='active' WHERE id=?", (json.dumps(data),pid))
+    else:
+        db.execute("UPDATE rf_ci_pipes SET status='cancelled' WHERE id=?",(pid,))
+    for name, run in db.execute("SELECT name,run FROM rf_ci_jobs WHERE pipe=?", (pid,)).fetchall():
+        if name in keep:
+            continue
+        if run:
+            db.execute("""UPDATE rf_runs SET state='cancelled',lease_until=0 WHERE id=? AND
+                (state IN ('running','queued') OR (state='success' AND id IN (SELECT run FROM rf_bench_pending)))""",(run,))
+        else:
+            db.execute("UPDATE rf_ci_jobs SET status='cancelled' WHERE pipe=? AND name=? AND status IN ('waiting','approval')",
+                       (pid,name))
     db.execute("DELETE FROM rf_bench_pending WHERE run IN (SELECT run FROM rf_ci_jobs WHERE pipe=?)",(pid,))
 
 
@@ -76,8 +99,9 @@ def create(db,cfg,doc,event,ref,oid,changes=(),pr=0,target="",action="",params=N
         if concurrency.get("mode") == "cancel":
             for pid, payload in db.execute("""SELECT id,plan FROM rf_ci_pipes
                     WHERE repo=? AND status IN ('active','approval')""", (repo,)).fetchall():
-                if json.loads(payload).get("group") == group:
-                    stop(db, pid)
+                previous = json.loads(payload)
+                if previous.get("group") == group and not previous.get("cancelling"):
+                    stop(db, pid, cleanup=True)
     data = dict(jobs=selected, inputs=params or {}, historical=historical, tag=event=="tag" or tag,
                 group=group)
     pid=db.execute("""INSERT INTO rf_ci_pipes(repo,revision,event,ref,oid,pr,plan,status)
@@ -241,24 +265,27 @@ def job_spec(task):
     return spec
 
 
+def operator_file(data, location):
+    path = Path(location)
+    check(path.is_absolute() and path.resolve(strict=True) == path
+          and data.resolve() not in path.parents, "grant location")
+    for directory in path.parents:
+        meta = directory.stat()
+        check(meta.st_uid == 0 and not meta.st_mode & 0o022, "grant directory")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        meta = os.fstat(stream.fileno())
+        check(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and meta.st_uid == 0
+              and not meta.st_mode & 0o222 and meta.st_size <= 65536, "grant permissions")
+        return stream.read(65537)
+
+
 def deployment_grants(data):
     """Optional operator grants. Nothing in RF_DATA can authorize a deployment."""
     location = os.environ.get("RF_CI_DEPLOY_GRANTS")
     if not location:
         return {}
     try:
-        path = Path(location)
-        check(path.is_absolute() and path.resolve(strict=True) == path
-              and data.resolve() not in path.parents, "grant location")
-        for directory in path.parents:
-            meta = directory.stat()
-            check(meta.st_uid == 0 and not meta.st_mode & 0o022, "grant directory")
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-            meta = os.fstat(stream.fileno())
-            check(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and meta.st_uid == 0
-                  and not meta.st_mode & 0o222, "grant permissions")
-            raw = stream.read(65537)
-        return parse_grants(raw)
+        return parse_grants(operator_file(data, location))
     except (OSError, ValueError, RecursionError, RuntimeError):
         print("Invalid RF_CI_DEPLOY_GRANTS. Manual approval required.", file=sys.stderr, flush=True)
         return {}
@@ -277,9 +304,16 @@ def parse_grants(raw):
     for record in records:
         check(type(record) is dict and type(record.get("expires")) is int, "grant expiry")
         expires = record.pop("expires")
+        authority = None
+        if record.get("mode") == "signed":
+            branch, signers = record.pop("protected_branch", None), record.pop("signers", None)
+            check("oid" not in record and type(branch) is str and type(signers) is str
+                  and re.fullmatch("refs/heads/[a-zA-Z0-9][a-zA-Z0-9./_-]{0,199}",branch)
+                  and os.path.isabs(signers), "signed authority")
+            authority = (branch, signers)
         key = json.dumps(record, sort_keys=True, allow_nan=False)
         check(key not in grants, "duplicate grant")
-        grants[key] = expires
+        grants[key] = (expires, authority)
     return grants
 
 
@@ -294,10 +328,41 @@ def pipeline_variables(db, cfg, environment):
         ORDER BY a.id""", (cfg["owner"], cfg["repo"], environment)).fetchall()
 
 
-def authorize_deployment(db, path, cfg, p, data, name):
+def protected_tip(path, branch, oid):
+    # RattleForge writes an exact local receive.hideRefs entry for protected
+    # branches. Reject exceptions and symbolic refs rather than inferring trust
+    # from a pattern, an Actions trigger or a similarly named branch.
+    rules = git(path,"config","--local","--null","--get-regexp",r"^(receive|transfer)\.hiderefs$").split(b"\0")
+    tip = git(path,"for-each-ref","--format=%(refname) %(objectname) %(symref)",branch).splitlines()
+    return (b"receive.hiderefs\n"+branch.encode() in rules
+            and not any(b"\n!" in rule for rule in rules)
+            and (branch+" "+oid+" ").encode() in tip)
+
+
+def signed_change(path, authority, ref, oid):
+    branch, signers = authority
+    if not protected_tip(path, branch, oid) or not operator_file(path.parent.parent, signers):
+        return False
+    # Delegate signature verification to Git. Explicitly disable fallback
+    # OpenPGP and X.509 identities outside this service's SSH signer list.
+    args = ("--no-replace-objects", "-c", "gpg.format=ssh", "-c", "gpg.minTrustLevel=fully",
+            "-c", "gpg.program=/bin/false", "-c", "gpg.openpgp.program=/bin/false",
+            "-c", "gpg.x509.program=/bin/false", "-c", "gpg.ssh.program=/usr/bin/ssh-keygen",
+            "-c", "gpg.ssh.allowedSignersFile="+signers)
+    if ref.startswith("refs/tags/"):
+        tag = git(path,"show-ref","--verify","--hash",ref).strip().decode()
+        body = git(path,*args,"verify-tag","--format=%(tag) %(objecttype) %(*objectname) %(*objecttype)",tag)
+        return body.rstrip(b"\n") == (ref[10:]+" tag "+oid+" commit").encode()
+    if ref != branch:
+        return False
+    git(path,*args,"verify-commit",oid)
+    return True
+
+
+def authorize_deployment(db, path, cfg, p, data, name, existing=None):
     job = data["jobs"][name]
     if (job["approval"] != "trusted" or job.get("when","success") != "success"
-            or "secret" not in job or p["event"] != "tag" or not data["tag"]
+            or "secret" not in job or p["event"] not in ("tag","push") or data["tag"] != (p["event"] == "tag")
             or data["historical"] or data["inputs"] or p["pr"]
             or p["revision"] != cfg["revision"]):
         return None
@@ -305,17 +370,21 @@ def authorize_deployment(db, path, cfg, p, data, name):
     if not grants:
         return None
     repo = cfg["repo"]
-    ref = "refs/tags/" + p["ref"]
+    ref = ("refs/tags/" if data["tag"] else "refs/heads/") + p["ref"]
     # Exact comparisons only, including the immutable generations of all
     # inputs. JSON string comparison distinguishes true from 1, 1.0, etc.
     variables = [key for key, _ in pipeline_variables(db, cfg, job["environment"])]
-    key = json.dumps(dict(
+    context = dict(
         repo=repo, owner=cfg["owner"], revision=cfg["revision"],
         policy_sha256=hashlib.sha256(cfg["config"].encode()).hexdigest(),
-        ref=ref, oid=p["oid"], job=name, environment=job["environment"],
+        ref=ref, job=name, environment=job["environment"],
         target=job["target"], runner=job["runner"], variables=variables,
-        secrets=job.get("secrets", [job["secret"]])), sort_keys=True)
-    if grants.get(key, 0) <= time.time():
+        secrets=job.get("secrets", [job["secret"]]))
+    key = json.dumps(dict(context, oid=p["oid"]), sort_keys=True)
+    expires, authority = grants.get(json.dumps(dict(context, mode="signed"),sort_keys=True), (0,None))
+    if data["tag"] and not existing and key in grants:
+        expires, authority = grants[key]
+    if expires <= time.time():
         return None
     if not db.execute("""SELECT 1 FROM rf_targets t JOIN rf_repos r ON r.id=t.project
         WHERE t.id=? AND t.project=? AND t.scope=t.project AND t.label=? AND t.paused=0
@@ -327,14 +396,20 @@ def authorize_deployment(db, path, cfg, p, data, name):
         run INTEGER PRIMARY KEY,repo INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
         grant_sha256 TEXT NOT NULL UNIQUE,created INTEGER NOT NULL)""")
     digest = hashlib.sha256(key.encode()).hexdigest()
-    if db.execute("SELECT 1 FROM rf_ci_auto_deploy WHERE grant_sha256=?", (digest,)).fetchone():
+    record = db.execute("SELECT run FROM rf_ci_auto_deploy WHERE grant_sha256=?", (digest,)).fetchone()
+    if (record[0] if record else None) != existing:
         return None
     try:
+        if authority and not signed_change(path, authority, ref, p["oid"]):
+            return None
         head = git(path, "--no-replace-objects", "rev-parse", "--verify", ref+"^{commit}").strip()
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return None
-    if head != p["oid"].encode() or grants[key] <= time.time():
+    if head != p["oid"].encode() or expires <= time.time():
         return None
+    until = min(expires, int(time.time()) + 20) if authority else None
+    if existing:
+        return digest, until
     # The server resolves ordinary inputs at claim. A change after dispatch
     # must invalidate the grant, just as rotating a secret invalidates a run.
     for event, row in (("INSERT", "NEW"), ("DELETE", "OLD"), ("UPDATE", "OLD"), ("UPDATE", "NEW")):
@@ -344,10 +419,10 @@ def authorize_deployment(db, path, cfg, p, data, name):
             WHERE repo_id={row}.repo_id AND state IN ('queued','running')
                 AND id IN (SELECT run FROM rf_ci_auto_deploy WHERE repo={row}.repo_id);
             END""")
-    return digest
+    return digest, until
 
 
-def dispatch(db, cfg, p, data, name, bench, states, runs, outputs):
+def dispatch(db, cfg, p, data, name, bench, states, runs, outputs, path):
     j = data["jobs"][name]
     repo = cfg["repo"]
     task = job_task(data, name, bench)
@@ -362,17 +437,22 @@ def dispatch(db, cfg, p, data, name, bench, states, runs, outputs):
                     AND r.owner_id=? AND r.ready=1""", (j["target"], repo, j["runner"], cfg["owner"])).fetchone(),
               "dedicated project runner required")
     if "secret" in j:
+        if p["event"] == "push":
+            try:
+                check(protected_tip(path, "refs/heads/"+p["ref"], p["oid"]), "branch is not protected")
+            except (OSError,subprocess.SubprocessError) as exc:
+                raise ValueError("branch protection unavailable") from exc
         for key in j.get("secrets", [j["secret"]]):
             secret = db.execute("""SELECT coalesce(s.name,a.name) FROM rf_targets t
                 JOIN rf_repos r ON r.id=t.project AND r.owner_id=? AND r.ready=1
                 JOIN rf_action_inputs a ON a.repo_id=t.project
                 LEFT JOIN rf_input_scopes s ON s.input=a.id
                 WHERE a.repo_id=? AND a.plain IS NULL AND a.id=?
-                  AND t.id=? AND t.label=? AND t.paused=0
+                  AND t.id=? AND t.label=? AND t.paused=0 AND (?='tag' OR t.scope=t.project)
                   AND ((s.input IS NULL AND a.name NOT LIKE '@%') OR (s.owner=r.owner_id
                        AND s.environment IN ('',?) AND a.name='@'||s.environment||':'||s.name
                        AND t.scope=t.project))""",
-                (cfg["owner"], repo, key, j["target"], j["runner"], environment)).fetchone()
+                (cfg["owner"], repo, key, j["target"], j["runner"], p["event"], environment)).fetchone()
             check(secret and secret[0] not in names, "secret unavailable or conflicting")
             names.add(secret[0])
     if "target" not in j:
@@ -382,7 +462,7 @@ def dispatch(db, cfg, p, data, name, bench, states, runs, outputs):
             if producer not in outputs:
                 outputs[producer] = output_values(db, runs[producer], data["jobs"][producer]["outputs"])
             task["inputs"][param] = outputs[producer][key]
-    if "target" not in j or j.get("import_artifacts"):
+    if not j.get("finalize_on_cancel") and ("target" not in j or j.get("import_artifacts")):
         downloads = [runs[n] for n in j.get("needs", [])
                      if states[n] == "success" and "artifacts" in data["jobs"][n]]
         check(not j.get("import_artifacts") or downloads, "missing approved artifacts")
@@ -435,6 +515,20 @@ def pipeline_states(db, pid):
     return {n: state for n, state, _ in rows}, {n: rid for n, _, rid in rows}
 
 
+def refresh_guards(db, path, cfg, p, data):
+    rows = db.execute("""SELECT j.name,r.id,r.oid,r.branch,r.author_id,r.target,r.label,r.secret_id
+        FROM rf_ci_jobs j JOIN rf_deploy_guard g ON g.run=j.run JOIN rf_run_state r ON r.id=j.run
+        WHERE j.pipe=? AND r.status='queued'""",(p["id"],)).fetchall()
+    for name,rid,oid,ref,owner,target,label,secret in rows:
+        job = data["jobs"][name]
+        grant = authorize_deployment(db,path,cfg,p,data,name,rid)
+        if (grant and grant[1] and oid == p["oid"] and ref == p["ref"] and owner == cfg["owner"]
+                and (target,label,secret) == (job["target"],job["runner"],job["secret"])):
+            db.execute("UPDATE rf_deploy_guard SET until_epoch=? WHERE run=?", (grant[1],rid))
+        else:
+            db.execute("UPDATE rf_runs SET state='cancelled',lease_until=0 WHERE id=?", (rid,))
+
+
 def advance(db,cfg,doc,path):
     repo = cfg["repo"]
     busy = set()
@@ -449,6 +543,8 @@ def advance(db,cfg,doc,path):
         group = data.get("group")
         if group and group in busy:
             continue
+        if any(job.get("approval")=="trusted" for job in data["jobs"].values()):
+            refresh_guards(db,path,cfg,p,data)
         states, runs = pipeline_states(db, pid)
         bench = doc.get("benchmarks", {})
         if bench:
@@ -470,19 +566,21 @@ def advance(db,cfg,doc,path):
                     if grant is None:
                         continue
                 try:
-                    rid = dispatch(db, cfg, p, data, name, bench, states, runs, outputs)
+                    rid = dispatch(db, cfg, p, data, name, bench, states, runs, outputs, path)
                 except ValueError:
                     decision = "failed"
                 else:
                     if grant:
                         db.execute("""INSERT INTO rf_ci_auto_deploy(run,repo,grant_sha256,created)
-                            VALUES(?,?,?,?)""", (rid, repo, grant, int(time.time())))
+                            VALUES(?,?,?,?)""", (rid, repo, grant[0], int(time.time())))
+                        if grant[1]:
+                            db.execute("INSERT INTO rf_deploy_guard(run,until_epoch) VALUES(?,?)",(rid,grant[1]))
                     states[name] = "queued"
                     active += 1
                     continue
             db.execute("UPDATE rf_ci_jobs SET status=? WHERE pipe=? AND name=?", (decision, pid, name))
             states[name] = decision
-        status = ("active" if active else "approval" if "approval" in states.values()
+        status = ("active" if active else "cancelled" if data.get("cancelling") else "approval" if "approval" in states.values()
                   else "failed" if {"failed", "cancelled"} & set(states.values()) else "success")
         db.execute("UPDATE rf_ci_pipes SET status=? WHERE id=?", (status, pid))
         if group and status in ("active", "approval"):
@@ -572,7 +670,7 @@ def control(db,cfg,doc,op,arg,current,path):
     check(p,"pipeline not found")
     if op=="cancel":
         check(p["status"] in ("active","approval"),"not active")
-        stop(db,pid)
+        stop(db,pid,cleanup=True)
     elif op=="retry":
         check(p["status"]=="failed","not failed")
         data = json.loads(p["plan"])
