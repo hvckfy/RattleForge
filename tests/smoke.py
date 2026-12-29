@@ -651,6 +651,7 @@ def revoke(owner, member):
     check(PRIVATE not in member.request("/"), "Revoked repository is still visible")
     member.request("/alice/shared")
     check(PRIVATE not in member.request("/notifications"), "Revoked event still visible")
+    check(PRIVATE not in member.request("/search?q=Demo"), "Search exposed invisible project")
     member.request("/logout", {}, redirect="/login")
     check(not member.cookie, "Logout failed to clear the cookie")
     member.request("/", redirect="/login")
@@ -805,7 +806,7 @@ def workspace(owner, root):
     check("Fixture release" in owner.request(releases), "Release missing")
 
 
-def preferences(owner, member):
+def preferences(owner):
     owner.request("/personal", {"display":"A <name>", "bio":"Hello & world"}, multiline=True, redirect="/profile")
     profile = owner.request("/profile")
     check("A &lt;name&gt;" in profile and "Hello &amp; world" in profile, "Profile text lost or not escaped")
@@ -814,7 +815,6 @@ def preferences(owner, member):
     owner.request(manage, {"repo_id":generation, "description":"Project <title>"}, redirect=manage)
     check("Project &lt;title&gt;" in owner.request("/"), "Missing description")
     check(PRIVATE in owner.request("/search?q=Demo"), "Missing search result")
-    check(PRIVATE not in member.request("/search?q=Demo"), "Search exposed invisible project")
     owner.request(PRIVATE + "/favorite", {"flag":"1","repo_id":generation}, redirect="/")
     check('aria-pressed="true"' in owner.request("/"), "Pin state")
     settings = manage + "/board"
@@ -854,7 +854,7 @@ def main():
             workspace(owner, root)
             from history_cases import check_history
             check_history(owner, root)
-            preferences(owner, member)
+            preferences(owner)
     print("RattleForge web smoke checks passed")
 
 
