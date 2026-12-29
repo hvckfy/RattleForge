@@ -130,7 +130,7 @@ for detached containers and remote workloads, including after a forced stop.
 The executor deadline defaults to 600 seconds and accepts 1–86400 seconds.
 The worker sends heartbeats every 20 seconds for a 90-second lease. For
 ordinary jobs it sends UTF-8 chunks of at most 8192 bytes using byte offsets.
-Each attempt allows 64 MiB of log data, including 128 reserved for a final
+Each attempt allows 64 MiB of log data, including 128 bytes reserved for a final
 diagnostic. Exceeding the output limit or deadline stops the local process
 group and fails the job.
 Invalid UTF-8 is replaced, and control characters except tabs and newlines

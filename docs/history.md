@@ -63,8 +63,8 @@ copies its full value.
 A snapshot URL accepts only a full commit SHA reachable from a branch or tag.
 A force-push or branch deletion may make an old comparison unavailable.
 The service caps Git metadata, blame output and patches at 1 MiB per command.
-Use a local Git client for larger output, non-UTF-8 patches and source archives
-over 8 MiB. File previews for PNG, GIF, JPEG and WebP use the 1 MiB blob limit.
+Use a local Git client for larger output and non-UTF-8 patches. See
+[streamed snapshot limits](../forge_git_http/README.md#transfer-limits). File previews for PNG, GIF, JPEG and WebP use the 1 MiB blob limit.
 
 ## Review a moving branch
 

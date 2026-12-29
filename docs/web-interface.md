@@ -140,12 +140,12 @@ See [protected branch checks](history.md#review-a-moving-branch).
 
 **Releases** has separate tabs for release notes and tags. **Tags** includes
 tags without release notes. Writers can choose **+** beside the title once
-the repository has a branch. Publishing creates a new lightweight tag at the
-selected branch tip. An optional attachment can be up to 48 KiB. Its ASCII
-filename must begin with a letter or digit and may contain letters, digits,
-dots, underscores and hyphens.
+the repository has a branch. Create a tag at the selected branch tip or
+select an existing tag. Start a draft, add [multiple attachments](ci-files.md)
+and publish it as a release, prerelease or latest. The legacy form without
+JavaScript keeps its single 48 KiB inline attachment.
 
-Back up both the Git directory and SQLite. A database failure after tag
+Back up the Git directory, SQLite and the blobs directory together. A database failure after tag
 creation may leave a tag without release notes. The release preserves the
 original commit ID even if a Git client subsequently moves the tag.
 

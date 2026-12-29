@@ -53,7 +53,7 @@ For apply supply the complete configuration. See [Actions](actions.md).
   Read the attachment with `release_asset` using the tag as `name`.
   Both binary reads return hexadecimal text. Inline uploads accept up to
   24 KiB before encoding. The entire JSON-RPC request must fit in 64 KiB.
-  Use the browser for uploads up to 48 KiB.
+  Use the [browser or release API](ci-files.md) for larger disk files.
 
 ## Manual actions
 

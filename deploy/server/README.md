@@ -161,7 +161,7 @@ For **systemd**, run these commands from the unpacked server archive. If
 ```bash
 apt-get install -y --no-install-recommends git python3 python3-yaml tzdata
 install -d -o root -g root -m 0755 /opt/rattleforge-ci
-install -o root -g root -m 0644 ci/{scheduler,planner,board}.py /opt/rattleforge-ci/
+install -o root -g root -m 0644 ci/{scheduler,planner,board,housekeeping,vm_controller}.py /opt/rattleforge-ci/
 install -o root -g root -m 0644 deploy/server/rattleforge-actions.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable rattleforge-actions.service
@@ -201,8 +201,7 @@ profile migrations introduced in alpha.13.
    separate random 64-hex key to enable it. Old account tokens stay read-only.
    If SSH is on a different host, set `RF_SSH_HOST` to its DNS name, without
    a scheme, port or path. The default comes from `RF_ORIGIN`.
-3. Install both executables and the three files `scheduler.py`, `planner.py`
-   and `board.py` from the same package. For Docker, update both the server
+3. Install both executables and all five Python files in `ci/` from the same package. For Docker, update both the server
    and scheduler containers to the same tag. Keep the current volumes.
 4. Start the server first. On first open it migrates issue stages and custom
    board columns and creates tables for profiles, MCP write permissions and
@@ -220,7 +219,9 @@ profile migrations introduced in alpha.13.
    is trusted, then sign in and create a private test repository.
 2. Create a named token in **Settings → HTTPS tokens**. Use it as the HTTPS password to
    push a small commit, clone into a second directory and compare the tips.
-   Revoke the token when finished. Smart HTTP buffers up to 8 MiB each way.
+   Revoke the token when finished. Check [Git transfer limits](../../forge_git_http/README.md)
+   and [asset quotas](../../docs/ci-files.md). Include the private `blobs/` directory
+   in every backup alongside `repos/` and `forge.db`.
 3. Keep Actions runners on separate hosts. Neither installation starts a
    runner or an SSH daemon. Git over SSH requires a separate OpenSSH setup.
    See `SSH.md` in the archive or `forge_ssh/README.md` in the source tree.

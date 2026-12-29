@@ -9,20 +9,20 @@ server=rattleforge-${VERSION}-linux-amd64
 worker=rattleforge-runner-${VERSION}-linux-amd64
 mkdir -p "$stage/$server/bin" "$stage/$worker/runner" "$stage/$server/deploy" "$stage/$worker/deploy"
 install -m755 bin/rattleforge bin/rattleforge_ssh "$stage/$server/bin/"
-install -m755 runner/{rattleforge_runner,linux_executor}.py "$stage/$worker/runner/"
-cp runner/{LINUX,README}.md "$stage/$worker/runner/"
+install -m755 runner/{rattleforge_runner,linux_executor,native_executor,windows_job,transfers,masking}.py "$stage/$worker/runner/"
+cp runner/{LINUX,NATIVE,README}.md "$stage/$worker/runner/"
 cp -r deploy/server "$stage/$server/deploy"
 cp -r deploy/runner "$stage/$worker/deploy"
 install -d -m0755 "$stage/$server/ci"
-install -m0644 ci/{planner.py,scheduler.py,board.py,README.md} "$stage/$server/ci/"
-(cd "$stage/$server/ci" && /usr/bin/python3 -EsB -c "import board, planner, scheduler")
+install -m0644 ci/{planner.py,scheduler.py,board.py,housekeeping.py,vm_controller.py,README.md} "$stage/$server/ci/"
+(cd "$stage/$server/ci" && /usr/bin/python3 -EsB -c "import board, planner, scheduler, housekeeping")
 # Keep documentation links usable from the extracted archive, including
 # protocol references, benchmark data and runner installation instructions.
-cp --parents README.md MODULE.bazel forge_{git,pull,ssh}/README.md \
+cp --parents README.md MODULE.bazel forge_{git,git_http,pull,ssh}/README.md \
   docs/forgejo-comparison.{md,csv} docs/design/*.html bench/forgejo/{README,KANBAN}.md \
-  deploy/runner/README.md runner/{README,LINUX}.md "$stage/$server/"
+  deploy/runner/README.md runner/{README,LINUX,NATIVE}.md "$stage/$server/"
 mkdir -p "$stage/$server/docs/licenses"
-cp docs/{actions,boards,history,mcp,web-interface}.md "$stage/$server/docs/"
+cp docs/{actions,automation,boards,ci-files,history,mcp,web-interface}.md "$stage/$server/docs/"
 cp docs/licenses/markdown-it-MIT.txt docs/licenses/rattle-fang-favicon-Apache-2.0.txt "$stage/$server/docs/licenses/"
 cp forge_ssh/README.md "$stage/$server/SSH.md"
 for service in "$server" "$worker"; do
@@ -52,7 +52,7 @@ for component in server runner; do
         if ldd "$file" 2>&1 | grep -q "not found"; then exit 1; fi
       done
       cd /opt/rattleforge-ci
-      /usr/bin/python3 -EsB -c "import board, planner, scheduler"'
+      /usr/bin/python3 -EsB -c "import board, planner, scheduler, housekeeping"'
   fi
   images+=("$ref")
 done

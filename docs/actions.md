@@ -9,7 +9,7 @@ approve a stage, cancel a pipeline or retry failed jobs.
 | What you want to run | Where to start | Requirements |
 | --- | --- | --- |
 | A single `.rattleforge/workflow.sh` | **Run → workflow.sh** | Write access, branch and runner label |
-| A reviewed job with a secret | **Run → Run with a secret** | Owner, pinned branch tip, one secret and a confirmed runner with protected inputs enabled |
+| A reviewed job with a secret | **Run → Run with a secret** | Owner, pinned branch tip, one to eight secrets and a confirmed runner with protected inputs enabled |
 | A pipeline on demand | **Run → Pipeline** | Owner, saved `manual` trigger, scheduler and pipeline worker |
 | A pipeline on push, PR, tag, schedule, API, webhook or previous result | **Rules** | Owner configures matching triggers and jobs, scheduler evaluates them |
 
@@ -17,7 +17,15 @@ The first two paths enqueue directly. Neither requires a saved policy or
 scheduler. A manual pipeline uses the selected branch tip unless you supply
 the full SHA of a reachable commit. The single-script form cannot select
 an older commit. Check the source and worker before granting a secret.
-Protected runs suppress output but their code can use the supplied value.
+Protected runs suppress output by default. A trusted Shell executor can opt
+into [literal masking](../runner/NATIVE.md) with server permission. A script
+that transforms or deliberately prints sensitive data can still disclose it.
+
+See the [scheduler](../ci/README.md) for conditions, matrices, templates,
+outputs, concurrency, owner inputs, trusted deployment grants and the optional
+Proxmox controller. Use [CI files](ci-files.md) to transfer bundles across
+workers, keep build caches and publish a release. The [automation API](automation.md)
+supports job control, log paging and project variables.
 
 ## Set up the repository
 

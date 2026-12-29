@@ -13,3 +13,5 @@ ci/**
 !ci/planner.py
 !ci/board.py
 !ci/scheduler.py
+!ci/housekeeping.py
+!ci/vm_controller.py

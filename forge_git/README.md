@@ -18,7 +18,7 @@ The README search considers only regular files in the root.
 [Code history and review](../docs/history.md) covers the user-facing views.
 Call `visible_commit` before using an externally supplied full SHA with low-level
 plumbing. The snapshot helpers verify reachability against branches and tags.
-ZIP and tar.gz output has a separate 8 MiB cap.
+The browser streams ZIP and tar.gz snapshots under the [Git download limit](../forge_git_http/README.md#transfer-limits).
 
 Pull requests compare two immutable snapshots per review. A fast-forward requires an
 ancestor relationship and a changed tree. Git verifies both original branch
