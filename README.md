@@ -77,11 +77,16 @@ throughput, CPU, tail latency, memory, Git transfers and the test conditions.
   projects share this last pool. Private projects require explicit opt-in.
   Each runner has one slot limit across all of its projects. Confirm the
   second one-use code on the intended machine within ten minutes.
+  [Start a runner VM on demand](docs/runner-power.md) from an approved inventory.
+  Always-on runners need no power settings.
 - The owner manages repository inputs under **Settings → Variables and secrets**. Plain variables
   are shared with jobs. Secrets use AES-256-GCM with a separate server key.
   A protected run binds the commit, one to eight secret IDs and a trusted runner.
   [Scoped values and deployment grants](ci/README.md#owner-and-environment-inputs)
   allow explicit sharing across selected projects and environments.
+  Expand a shared value to rotate all linked copies in one transaction.
+  A separately replaced or revoked copy leaves the group. Older independent
+  bindings remain independent, including those with identical names.
   Protected logs are disabled by default.
   Review the code and runner before granting access. The job can use and
   disclose any value granted to it. Losing the key loses the stored secrets.

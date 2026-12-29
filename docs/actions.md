@@ -23,7 +23,7 @@ that transforms or deliberately prints sensitive data can still disclose it.
 
 See the [scheduler](../ci/README.md) for conditions, matrices, templates,
 outputs, concurrency, owner inputs, trusted deployment grants and the optional
-Proxmox controller. Use [CI files](ci-files.md) to transfer bundles across
+[Proxmox controller and runner UI](runner-power.md). Use [CI files](ci-files.md) to transfer bundles across
 workers, keep build caches and publish a release. The [automation API](automation.md)
 supports job control, log paging and project variables.
 

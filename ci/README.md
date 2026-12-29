@@ -514,6 +514,10 @@ Release attachments stay pinned while a release references them.
 
 ## Optional Proxmox power controller
 
+For individual runner switches, an operator allowlist, personal and server
+runners, and the YAML editor, follow [on-demand power](../docs/runner-power.md).
+The following static mode supports dedicated project registrations.
+
 The independent Linux controller watches queued pipeline jobs through a
 read-only connection to the forge database. Run **one instance per dedicated
 VM**, outside the guest, under a separate service account. Give the guest

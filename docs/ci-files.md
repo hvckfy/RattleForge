@@ -45,7 +45,7 @@ while [#8](https://github.com/hvckfy/RattleForge/issues/8) is open.
 | `GET /releases?release=N` | One release with notes, legacy_filename and files with name, size and sha256 |
 | `POST /releases`, `op=create` | tag, sha, optional branch, notes and state. Default state is draft |
 | `POST /releases`, `op=update` | release, notes up to 8192 UTF-8 bytes |
-| `POST /releases`, `op=publish` | release, state from draft, prerelease, published, latest. Checks the tag again |
+| `POST /releases`, `op=publish` | release, state from prerelease, published, latest. Draft is a creation state. Checks the tag again |
 | `POST /releases`, `op=attach` | release, run, name. Pins an unexpired ZIP from a successful job at the release SHA and in the same project |
 | `POST /releases/files?release=N&name=app.zip` | Raw bytes, required Content-Length, optional X-RF-SHA256. Success returns 204 |
 | `GET /releases/files?release=N&name=app.zip` | Byte stream with X-RF-SHA256 |
@@ -54,6 +54,11 @@ Metadata writes use URL-encoded fields and return a JSON object with `id`.
 Each release supports up to 64 distinct disk files. Use 1–128 ASCII letters,
 digits, dots, underscores or hyphens, beginning with a letter or digit.
 Duplicate names fail. Pinning an artifact reuses the same bytes and checksum.
+
+An approved tag pipeline can request a [short-lived release credential](automation.md)
+with `api_scope: release`. Its target is the reviewed tag and exact commit.
+A new attempt requires a fresh credential. Only explicitly granted upstream
+artifacts can be attached. Uploading rechecks the grant and tag at completion.
 
 ## CI transport
 

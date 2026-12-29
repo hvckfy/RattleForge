@@ -234,3 +234,11 @@ profile migrations introduced in alpha.13.
    Back up the entire `RF_DATA` directory as one unit and retain the matching
    protected configuration separately. Restore both on a separate host
    before testing an upgrade. Never bootstrap over an existing installation.
+
+## Optional VM power
+
+[Runner power settings and the operator inventory](../../docs/runner-power.md)
+are independent of the scheduler. The controller runs outside the guest
+and requires management network access. The default installation starts
+no VM controller. Keep management credentials out of the web service,
+workflow files, runner profiles and guest environments.
