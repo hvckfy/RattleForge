@@ -12,6 +12,20 @@ pub fn install(db:&mut Connection)->Result<(),fang_sqlite::Error>{
         UNIQUE(repo_id,tag)) STRICT",&[])
 }
 
+pub fn publish(db:&mut Connection,user:i64,repo:i64,store:&str,tag:String,source:&str,oid:&str,
+    notes:String,name:String,bytes:Vec<u8>)->Result<(),Error>{
+    if !forge_git::valid_branch(&tag) || !forge_git::valid_oid(oid) || notes.len()>8192{return Err(Error::BadRequest);}
+        let mut tx=db.transaction().map_err(|_|Error::Internal)?;
+        if tx.query("SELECT 1 FROM rf_visible WHERE viewer_id=? AND id=? AND can_write=1",
+            &[Value::Integer(user),Value::Integer(repo)]).map_err(|_|Error::Internal)?.is_empty(){return Err(Error::Forbidden);}
+        tx.execute("INSERT INTO rf_releases(repo_id,tag,oid,notes,filename,data) VALUES(?,?,?,?,?,?)",
+            &[Value::Integer(repo),Value::Text(tag.clone()),Value::Text(oid.to_string()),Value::Text(notes),Value::Text(name),Value::Blob(bytes)])
+            .map_err(|_|Error::Conflict)?;
+        forge_git::create_tag(store,&tag,source,oid).map_err(|_|Error::Conflict)?;
+        tx.commit().map_err(|_|Error::Internal)?;
+    Ok(())
+}
+
 pub fn show(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
     let en=v.en;
     let title=s(en,"Релизы","Releases");
@@ -42,14 +56,7 @@ pub fn show(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
         }
         let (source,oid)=branch.split_once(':').ok_or(Error::BadRequest)?;
         if !forge_git::valid_branch(&tag) || !forge_git::valid_oid(oid){return Err(Error::BadRequest);}
-        let mut tx=db.transaction().map_err(|_|Error::Internal)?;
-        if tx.query("SELECT 1 FROM rf_visible WHERE viewer_id=? AND id=? AND can_write=1",
-            &[Value::Integer(v.user.id),id.clone()]).map_err(|_|Error::Internal)?.is_empty(){return Err(Error::Forbidden);}
-        tx.execute("INSERT INTO rf_releases(repo_id,tag,oid,notes,filename,data) VALUES(?,?,?,?,?,?)",
-            &[id,Value::Text(tag.clone()),Value::Text(oid.to_string()),Value::Text(notes),Value::Text(name),Value::Blob(bytes)])
-            .map_err(|_|Error::Conflict)?;
-        forge_git::create_tag(&store,&tag,source,oid).map_err(|_|Error::Conflict)?;
-        tx.commit().map_err(|_|Error::Internal)?;
+        publish(&mut db,v.user.id,r.id,&store,tag,source,oid,notes,name,bytes)?;
         return go(&link);
     }
     if let Some(asset)=req.query_u64(b"asset").map_err(|_|Error::BadRequest)?{
@@ -58,26 +65,49 @@ pub fn show(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
         let [Value::Text(name),Value::Blob(bytes)]=rows.first().ok_or(Error::NotFound)?.as_slice() else{return Err(Error::Internal);};
         return Response::attachment(name.as_bytes(),bytes.clone());
     }
-    let mut html=format!("<h1>{}</h1>",title);
+    let tab=crate::web::optional(&req.query_values().map_err(|_|Error::BadRequest)?,"tab")?;
+    let mut html=format!(r#"<div class="release-title"><h1>{}</h1>"#,title);
     let branches=forge_git::branches(&store).map_err(|_|Error::Internal)?;
     if r.write && !branches.is_empty(){
-        html.push_str(&format!(r#"<details><summary class="btn primary">{}</summary><form method="post" class="stack" enctype="multipart/form-data" action="{}"><label>{}<select name="branch">"#,
-            s(en,"Новый релиз","New release"),h(&mutation_path(&link,r.id)),s(en,"Ветка","Branch")));
+        let label=s(en,"Новый релиз","New release");
+        html.push_str(&format!(r#"<a href="{}?tab=new" title="{}" aria-label="{}" class="release-add"><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></a>"#,link,label,label));
+    }
+    html.push_str("</div>");
+    if tab=="new" && r.write && !branches.is_empty(){
+        html.push_str(&format!(r#"<form method="post" class="stack" enctype="multipart/form-data" action="{}"><label>{}<select name="branch">"#,
+            h(&mutation_path(&link,r.id)),s(en,"Ветка","Branch")));
         for b in &branches{html.push_str(&format!(r#"<option value="{}:{}">{} · {}</option>"#,h(&b.name),b.oid,h(&b.name),&b.oid[..8]));}
         html.push_str(&format!(r#"</select></label><label>{}<input name="tag" required placeholder="v1.0.0" maxlength="128"></label>
 <label>{}<textarea name="notes" maxlength="2000"></textarea></label><label>{}<input type="file" name="asset"></label>
-<button class="primary">{}</button></form></details>"#,s(en,"Тег","Tag"),s(en,"Описание","Notes"),
-            s(en,"Вложение до 48 КиБ · имя латиницей","Attachment up to 48 KiB · ASCII filename"),s(en,"Опубликовать","Publish")));
+<div class="row"><button class="primary">{}</button><a href="{}">{}</a></div></form>"#,s(en,"Тег","Tag"),s(en,"Описание","Notes"),
+            s(en,"Вложение до 48 КиБ · имя латиницей","Attachment up to 48 KiB · ASCII filename"),s(en,"Опубликовать","Publish"),link,s(en,"Отмена","Cancel")));
+        return page(v,Some(r),title,&html);
+    }
+    let tags_tab=tab=="tags";
+    html.push_str(&format!(r#"<div class="settings-tabs"><a href="{}"{}>{}</a><a href="{}?tab=tags"{}>{}</a></div>"#,
+        link,if tags_tab{""}else{r#" aria-current="page""#},title,link,
+        if tags_tab{r#" aria-current="page""#}else{""},s(en,"Теги","Tags")));
+    if tags_tab{
+        let tags=forge_git::explore(&store,"","tags","","").map_err(|_|Error::Internal)?;
+        if tags.trim().is_empty(){html.push_str(s(en,"<p>Тегов пока нет.</p>","<p>No tags yet.</p>"));}
+        for line in tags.lines(){
+            let (tag,rest)=line.split_once("  ").unwrap_or((line,""));
+            html.push_str(&format!(r#"<div class="item"><b>{}</b><small>{}</small></div>"#,h(tag),h(rest)));
+        }
+        return page(v,Some(r),title,&html);
     }
     let rows=db.query("SELECT id,tag,oid,notes,filename FROM rf_releases WHERE repo_id=? ORDER BY id DESC LIMIT 50",&[id]).map_err(|_|Error::Internal)?;
-    for row in rows{
+    if rows.is_empty(){html.push_str(s(en,"<p>Релизов пока нет.</p>","<p>No releases yet.</p>"));}
+    for (index,row) in rows.iter().enumerate(){
         if let [Value::Integer(n),Value::Text(tag),Value::Text(oid),Value::Text(notes),Value::Text(name)]=row.as_slice(){
-            html.push_str(&format!(r#"<article><h2>{}</h2><code>{}</code><pre>{}</pre>"#,h(tag),h(oid),h(notes)));
+            let label=if tag.contains('-'){s(en,"Предварительный","Prerelease")}else if index==0{s(en,"Последний","Latest")}else{""};
+            html.push_str(&format!(r#"<article class="release-row"><h2>{}<span class="release-label">{}</span></h2>
+<a href="{}/commits?sha={}"><code>{}</code></a> · <a href="{}/explore?mode=archive&amp;sha={}&amp;format=zip">ZIP</a>"#,
+                h(tag),label,base(r),h(oid),h(oid),base(r),h(oid)));
+            if !notes.is_empty(){html.push_str(&format!("<pre>{}</pre>",h(notes)));}
             if !name.is_empty(){html.push_str(&format!(r#"<a href="{}?asset={}">↓ {}</a>"#,link,n,h(name)));}
             html.push_str("</article>");
         }
     }
-    let tags=forge_git::explore(&store,"","tags","","").map_err(|_|Error::Internal)?;
-    html.push_str(&format!("<h2>{}</h2><pre>{}</pre>",s(en,"Теги","Tags"),h(&tags)));
     page(v,Some(r),title,&html)
 }

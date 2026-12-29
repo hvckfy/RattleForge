@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 from html.parser import HTMLParser
+from html import unescape
 from http.client import HTTPConnection
 from http.cookies import SimpleCookie
 import json
@@ -102,7 +103,7 @@ class Browser:
         check(response.status == expected, f"{route} gave {response.status}, expected {expected}")
         if redirect is not None:
             check(response.getheader("Location") == redirect, f"Wrong redirect after {route}")
-        if path not in ("/style.css", "/editor.js", "/navigation.js", "/browse.js"):
+        if path not in ("/style.css", "/editor.js", "/navigation.js", "/browse.js", "/history.js", "/board.js", "/pipeline.js"):
             check(response.getheader("Cache-Control") == "private, no-store", f"No cache policy on {route}")
             check(response.getheader("Referrer-Policy") == "strict-origin", f"Unexpected referrer policy on {route}")
             check("frame-ancestors 'none'" in response.getheader("Content-Security-Policy", ""),
@@ -277,9 +278,9 @@ def accounts(password):
 
 def check_repository_nav(page, owner):
     nav = page.split("<nav ", 1)[1].split("</nav>", 1)[0]
-    icons = ["terminal", "notebook", "tag", "issues", "board", "merge", "anvil"]
+    icons = ["terminal", "notebook", "tag", "issues", "merge", "anvil"]
     if owner:
-        icons.extend(["rack", "members", "gear", "shield"])
+        icons.append("gear")
     check(nav.count("<a ") == nav.count("<span>") == len(icons) and
           all(nav.count(f'rf-icon rf-{icon}"') == 1 for icon in icons),
           "Each permitted repository section needs a labelled icon")
@@ -478,7 +479,7 @@ def review(owner, member, root):
     page = owner.request(item)
     check("Строка 1" in page and "Question &lt;diff&gt;\r\nNext line" in page and "General reply" in page,
           "Missing discussion or line reference")
-    check(head in page and latest not in page and "+Review &lt;file&gt;" in page, "Review followed a moving head")
+    check(head in page and latest in page and "+Changed after review" in page, "Review did not follow new tip with old context")
     owner.request(project_target(item + "/merge", generation), {}, status=409)
     check(git(root, "ls-remote", "origin", "refs/heads/main").split()[0].decode() == base,
           "Stale merge changed the target")
@@ -508,7 +509,23 @@ def actions(owner, member, root):
     invite = {"action": "invite", "label": "linux", "slots": "1"}
     member.request(runners, status=403)
     member.request(runners, invite, status=403)
-    code = readonly_value(owner.request(post_runners, invite))
+    member.request(runs + "?tab=settings", status=403)
+    member.request(post_runs, {"op": "explain"}, status=403)
+    dashboard = owner.request(runs)
+    check("?tab=rules" in dashboard and "?tab=launch" in dashboard and "ci-editor" not in dashboard,
+          "Actions dashboard should link to the rule editor")
+    check('data-default="main"' in owner.request(runs + "?tab=rules") and
+          'name="event"' in owner.request(runs + "?tab=simulate"), "Rules or simulator missing")
+    owner.request(post_runs, {"op": "explain"}, redirect=runs + "?tab=settings")
+    check('name="enabled" value="1" checked' not in owner.request(runs + "?tab=settings"),
+          "Skip explanations stayed enabled")
+    owner.request(post_runs, {"op": "explain", "enabled": "1"}, redirect=runs + "?tab=settings")
+    check('name="enabled" value="1" checked' in owner.request(runs + "?tab=settings"),
+          "Skip explanations stayed disabled")
+    enrollment = owner.request(post_runners, invite)
+    check('class="primary ci-icon"' in enrollment and 'class="ci-revoke"' in enrollment and
+          'value="variable"' not in enrollment, "Runner enrollment or inputs tab missing")
+    code = readonly_value(enrollment)
     registration = {"name": "worker-1", "code": code}
     pair = runner_post("register", 200, body=registration)
     token = pair["token"]
@@ -544,11 +561,11 @@ def actions(owner, member, root):
     owner.request(post_runners, {"action": "variable", "name": "REGION", "value": "lab"}, redirect=runners)
     secret_value = secrets.token_hex(18)
     owner.request(post_runners, {"action": "secret", "name": "DEPLOY", "value": secret_value}, redirect=runners)
-    settings = owner.request(runners)
+    settings = owner.request(runners + "?tab=inputs")
     check(secret_value not in settings and "DEPLOY" in settings, "Secret exposed or absent")
     for database in root.glob("forge.db*"):
         check(secret_value.encode() not in database.read_bytes(), "Plaintext secret reached SQLite")
-    secret_id = [c["value"] for c in Controls(settings).controls if c.get("name") == "id"][1]
+    secret_id = [c["value"] for c in Controls(settings).controls if c.get("name") == "id"][0]
     form = {"mode": "protected", "revision": expected + ":main", "runner": runner_id, "secret": secret_id}
     member.request(post_runs, form, status=403)
     owner.request(post_runs, dict(form, revision=("0" * 40) + ":main"), status=409)
@@ -672,7 +689,15 @@ def mcp(owner, member):
     hello = rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                "clientInfo": {"name": "smoke", "version": "1"}})
     check(hello["protocolVersion"] == "2025-11-25", "Wrong MCP version")
-    check(len(rpc("tools/list")["tools"]) == 7, "MCP tool inventory differs")
+    ro = rpc("tools/list")["tools"]
+    check({"tree", "pull", "issue", "runs", "manual_help", "board"} <= {t["name"] for t in ro}
+          and all(t["annotations"]["readOnlyHint"] for t in ro), "Read-only MCP catalog exposed mutations")
+    def call(tool, fields, who=token):
+        return rpc("tools/call", {"name":tool, "arguments":fields}, credential=who)
+    project = {"owner": "alice", "repo":"Demo.v1"}
+    repo = json.loads(call("repository", project)["content"][0]["text"])
+    write = dict(project, repo_id=repo["id"])
+    check(call("create_issue", dict(write, title="Forbidden")).get("isError"), "Read token mutated the project")
     args = {"owner": "alice", "repo": "Demo.v1", "path": "docs", "branch": "main"}
     listing = rpc("tools/call", {"name": "repositories", "arguments": {}})
     check(any(r["name"] == "Demo.v1" for r in json.loads(listing["content"][0]["text"])["repositories"]),
@@ -686,8 +711,29 @@ def mcp(owner, member):
     check(denied.get("isError"), "MCP retained access after membership removal")
     current = Controls(owner.request(settings))
     grant = next(c["value"] for c in current.controls if c.get("name") == "generation")
-    owner.request(settings, {"operation": "revoke", "generation": grant}, redirect=settings)
+    writer = readonly_value(owner.request(settings, {"operation": "issue_write", "generation": grant}))
     rpc("tools/list", expected=401)
+    tools = {t["name"] for t in rpc("tools/list", credential=writer)["tools"]}
+    check({"create_issue", "move_issue", "launch_run", "edit_file", "configure_board", "review"} <= tools
+          and not any("delete" in name for name in tools), "Unexpected write tools")
+    for restricted in ("delete_issue", "delete_repository", "invite_member", "add_user", "get_secret", "remove_runner"):
+        blocked = call(restricted, write, writer)
+        check(blocked["isError"] and "Скажите" in blocked["content"][0]["text"], "Missing manual instructions")
+    bad = dict(write, repo_id=repo["id"]+1, title="Stale")
+    check(call("create_issue", bad, writer)["isError"], "Unexpected repository generation accepted")
+    new = call("create_issue", dict(write, title="MCP fixture", body="First\nSecond"), writer)
+    check(not new["isError"], "Cannot create issue with owner write token")
+    num = int(new["content"][0]["text"].lstrip("#"))
+    obj = json.loads(call("issue", dict(project,number=num),writer)["content"][0]["text"])
+    move = dict(write, number=num, version=obj["version"], stage="doing")
+    check(not call("move_issue",move,writer)["isError"], "MCP move")
+    check(call("move_issue",move,writer)["isError"], "MCP stale move")
+    check(not call("issue_comment",dict(write,number=num,body="Text"),writer)["isError"], "MCP comment")
+    for read in ("board","pulls","runs","settings","variables","ci_decisions","releases"):
+        check(not call(read,project,writer)["isError"], "MCP read "+read)
+    grant = next(c["value"] for c in Controls(owner.request(settings)).controls if c.get("name") == "generation")
+    owner.request(settings, {"operation": "revoke", "generation": grant}, redirect=settings)
+    rpc("tools/list", credential=writer, expected=401)
 
 
 def workspace(owner, root):
@@ -759,6 +805,29 @@ def workspace(owner, root):
     check("Fixture release" in owner.request(releases), "Release missing")
 
 
+def preferences(owner, member):
+    owner.request("/personal", {"display":"A <name>", "bio":"Hello & world"}, multiline=True, redirect="/profile")
+    profile = owner.request("/profile")
+    check("A &lt;name&gt;" in profile and "Hello &amp; world" in profile, "Profile text lost or not escaped")
+    generation = project_generation(owner)
+    manage = PRIVATE + "/settings"
+    owner.request(manage, {"repo_id":generation, "description":"Project <title>"}, redirect=manage)
+    check("Project &lt;title&gt;" in owner.request("/"), "Missing description")
+    check(PRIVATE in owner.request("/search?q=Demo"), "Missing search result")
+    check(PRIVATE not in member.request("/search?q=Demo"), "Search exposed invisible project")
+    owner.request(PRIVATE + "/favorite", {"flag":"1","repo_id":generation}, redirect="/")
+    check('aria-pressed="true"' in owner.request("/"), "Pin state")
+    settings = manage + "/board"
+    page = owner.request(settings)
+    check('id="board-config"' in page and 'class="settings-tabs repo-tabs"' in page, "Missing board configuration")
+    source = unescape(page.split('<textarea name="yaml"',1)[1].split('>',1)[1].split('</textarea>',1)[0])
+    current = Controls(page).value("revision")
+    data = {"yaml":source, "revision":current}
+    owner.request(project_target(settings,generation),data,multiline=True,redirect=settings)
+    owner.request(project_target(settings,generation),data,multiline=True,status=409)
+    check("fixture-tag" in owner.request(PRIVATE+"/releases?tab=tags"), "Missing tags view")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -781,6 +850,9 @@ def main():
             actions(owner, member, root)
             mcp(owner, member)
             workspace(owner, root)
+            from history_cases import check_history
+            check_history(owner, root)
+            preferences(owner, member)
     print("RattleForge web smoke checks passed")
 
 

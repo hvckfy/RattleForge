@@ -148,6 +148,9 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
     }
     if path == "/notifications" {return crate::inbox::show(&viewer,req,post);}
     if path == "/activity" { return crate::activity::show(&viewer, req, post); }
+    if path == "/personal" { return crate::account_ui::personal(&viewer,req,post); }
+    if path == "/avatar" { return crate::account_ui::avatar(&viewer,req); }
+    if path == "/search" { return crate::account_ui::search(&viewer,req); }
     if path == "/profile" { return crate::activity::profile(&viewer, req, post); }
     if path == "/new" { return projects::create(&viewer, req, post); }
     if path == "/" || path == "/mine" { return views::home(&viewer, path == "/mine", req); }
@@ -163,6 +166,8 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
             forge_access::Error::Unavailable => Error::ServiceUnavailable,
             _ => Error::NotFound,
         })?;
+    if path.ends_with("/settings/board") { return crate::board::page(&viewer,&repo,req,post); }
+    if path.ends_with("/favorite") {return crate::account_ui::favorite(&viewer,&repo,req);}
     if path.ends_with("/settings") { return crate::settings::repository(&viewer,&repo,req,post); }
     if path.ends_with("/explore") {return crate::explore::browse(&viewer,&repo,req,post);}
     if path.ends_with("/releases") {return crate::releases::show(&viewer,&repo,req,post);}
@@ -204,21 +209,24 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     app.get(b"/discussion.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::markdown::DISCUSSION.as_bytes().to_vec()))?;
     app.get(b"/refresh.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::markdown::REFRESH.as_bytes().to_vec()))?;
     app.get(b"/editor.js", |_, _| Response::binary(Status::Ok, b"text/javascript; charset=utf-8", crate::editor::JS.as_bytes().to_vec()))?;
-    app.get(b"/style.css", |_, _| Response::binary(Status::Ok, b"text/css; charset=utf-8", style::CSS.as_bytes().to_vec()))?;
+    app.get(b"/board.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::board_ui::SCRIPT.as_bytes().to_vec()))?;
+    app.get(b"/history.js", |_, _| Response::binary(Status::Ok,b"text/javascript; charset=utf-8",crate::history::JS.as_bytes().to_vec()))?;
+    let css = [style::CSS, crate::history::CSS, crate::board_css::CSS, crate::pipeline_ui::CSS, crate::account_ui::CSS].join("\n").into_bytes();
+    app.get(b"/style.css", move |_, _| Response::binary(Status::Ok, b"text/css; charset=utf-8", css.clone()))?;
     app.get(b"/forge-mark.svg", |_, _| Response::binary(Status::Ok, b"image/svg+xml", crate::icons::FAVICON.as_bytes().to_vec()))?;
-    let get = ["/settings","/appearance","/notifications","/:owner/:project/explore","/:owner/:project/releases","/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/profile", "/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new", "/runners", "/server-runners",
+    let get = ["/personal","/avatar","/search","/:owner/:project/settings/board","/settings","/appearance","/notifications","/:owner/:project/explore","/:owner/:project/releases","/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/profile", "/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new", "/runners", "/server-runners",
         "/:owner/:project", "/:owner/:project/file", "/:owner/:project/commits",
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/board",
         "/:owner/:project/issues/:number", "/:owner/:project/pulls", "/:owner/:project/pulls/:number",
         "/:owner/:project/actions", "/:owner/:project/actions/:number", "/:owner/:project/runners"];
-    let post = ["/notifications","/:owner/:project/explore","/:owner/:project/releases","/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/:owner/:project/board","/preferences", "/activity", "/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new", "/runners", "/server-runners",
+    let post = ["/personal","/:owner/:project/favorite","/:owner/:project/pulls/:number/close","/notifications","/:owner/:project/explore","/:owner/:project/releases","/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/:owner/:project/settings/board","/preferences", "/activity", "/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new", "/runners", "/server-runners",
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/issues/:number",
         "/:owner/:project/pulls", "/:owner/:project/pulls/:number/comment", "/:owner/:project/pulls/:number/merge",
         "/:owner/:project/actions", "/:owner/:project/actions/:number", "/:owner/:project/runners"];
     for (method, routes) in [("GET", &get[..]), ("POST", &post[..])] {
         for &path in routes {
             let shared = state.clone();
-            let editor = method == "GET" && (path.contains("/issues") || path.ends_with("/board") || path.ends_with("/commits") || path.contains("/pulls") || path == "/:owner/:project" || path == "/notifications" || path == "/:owner/:project/actions" || path == "/:owner/:project/actions/:number" || path == "/:owner/:project/edit" || path == "/:owner/:project/file");
+            let editor = method == "GET" && (path.ends_with("/explore") || path.ends_with("/runners") || path.ends_with("/releases") || path.contains("/issues") || path.ends_with("/board") || path.ends_with("/commits") || path.contains("/pulls") || path == "/:owner/:project" || path == "/notifications" || path == "/:owner/:project/actions" || path == "/:owner/:project/actions/:number" || path == "/:owner/:project/edit" || path == "/:owner/:project/file");
             let mut policy = String::from("default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
             if editor {
                 policy.push_str("; script-src 'self'; connect-src 'self'");

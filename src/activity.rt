@@ -63,9 +63,14 @@ fn calendar(v: &Viewer, p: &ActivityProfile) -> String {
 
 fn profile_page(v: &Viewer, p: &ActivityProfile) -> Reply {
     let title = s(v.en, "Профиль", "Profile");
-    let mut html = format!(r#"<div class="profile-title"><span class="avatar" aria-hidden="true">{}</span>
-<div><h1>{}</h1><p>{}</p></div></div>"#, h(&p.name[..1]), h(&p.name),
-        if p.own { s(v.en, "Ваш профиль", "Your profile") } else { s(v.en, "Профиль участника", "Member profile") });
+    let (display,bio,picture)=crate::account_ui::details(&v.state.db,&p.name)?;
+    let mut html=format!(r#"<div class="profile-title">{}<div><h1>{}</h1><p>{}</p></div></div>"#,
+        crate::account_ui::portrait(&p.name,picture),
+        h(if display.is_empty(){&p.name}else{&display}),
+        if display.is_empty(){
+            String::from(if p.own { s(v.en, "Ваш профиль", "Your profile") } else { s(v.en, "Профиль участника", "Member profile") })
+        }else{format!("@{}",h(&p.name))});
+    if !bio.is_empty(){html.push_str(&format!(r#"<p class="profile-bio">{}</p>"#,h(&bio)));}
     html.push_str(r#"<section class="surface contributions">"#);
     if p.own {
         html.push_str(&calendar(v, p));

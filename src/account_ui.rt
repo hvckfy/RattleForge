@@ -1,0 +1,183 @@
+use crate::{i18n::s,views::{h,url,base,page},web::{Viewer,Reply,go,value,optional,access}};
+use fang::{ApplicationError as Error,MultipartLimits,Request,Response,Status};
+use fang_sqlite::{Connection,Value};
+use forge_access::Repo;
+
+fn int(n:i64)->Value {Value::Integer(n)}
+fn text(t:&str)->Value {Value::Text(t.to_string())}
+fn open(path:&str)->Result<Connection,Error>{forge_work::open(path).map_err(|_|Error::Internal)}
+
+pub fn install(path:&str)->Result<(), Error>{
+    let mut db=open(path)?;
+    for ddl in [
+        "CREATE TABLE IF NOT EXISTS rf_public_profiles(user_id INTEGER PRIMARY KEY REFERENCES rf_users(id) ON DELETE CASCADE,
+            display TEXT NOT NULL,bio TEXT NOT NULL,picture BLOB NOT NULL) STRICT",
+        "CREATE TABLE IF NOT EXISTS rf_descriptions(repo INTEGER PRIMARY KEY REFERENCES rf_repos(id) ON DELETE CASCADE,
+            description TEXT NOT NULL) STRICT",
+        "CREATE TABLE IF NOT EXISTS rf_favorites(viewer INTEGER REFERENCES rf_users(id) ON DELETE CASCADE,
+            repo INTEGER REFERENCES rf_repos(id) ON DELETE CASCADE,PRIMARY KEY(viewer,repo)) STRICT"
+    ]{db.execute(ddl,&[]).map_err(|_|Error::Internal)?;}
+    Ok(())
+}
+
+pub fn details(path:&str,name:&str)->Result<(String,String,bool),Error>{
+    let rows=open(path)?.query("SELECT p.display,p.bio,length(p.picture) FROM rf_users u
+        JOIN rf_public_profiles p ON u.id=p.user_id WHERE u.name=?", &[text(name)]).map_err(|_|Error::Internal)?;
+    match rows.first().map(|r|r.as_slice()){
+        Some([Value::Text(d),Value::Text(b),Value::Integer(len)])=>Ok((d.clone(),b.clone(),*len>0)),
+        _=>Ok((String::new(),String::new(),false))
+    }
+}
+pub fn portrait(name:&str,has_image:bool)->String{
+    if has_image {format!(r#"<img class="avatar" alt="" width="56" height="56" src="/avatar?user={}">"#,url(name))}
+    else {format!(r#"<span class="avatar" aria-hidden="true">{}</span>"#,h(&name[..1]))}
+}
+pub fn avatar(v:&Viewer,req:&Request)->Reply{
+    let name=value(&req.query_values().map_err(|_|Error::BadRequest)?,"user")?;
+    v.state.access.activity_profile(v.token,&name).map_err(access)?;
+    let rows=open(&v.state.db)?.query("SELECT picture FROM rf_public_profiles p JOIN rf_users u ON u.id=p.user_id WHERE u.name=?",
+        &[text(&name)]).map_err(|_|Error::Internal)?;
+    let Some([Value::Blob(b)])=rows.first().map(|r|r.as_slice()) else{return Err(Error::NotFound);};
+    if b.is_empty(){return Err(Error::NotFound);}
+    Response::binary(Status::Ok,if b.starts_with(b"\x89PNG"){b"image/png"}else{b"image/jpeg"},b.clone())
+}
+
+pub fn save_profile(path:&str,user:i64,display:&str,bio:&str,picture:Option<Vec<u8>>)->Result<(),Error>{
+    if display.chars().count()>64 || display.chars().any(|c|c.is_control()) || bio.chars().count()>500 || bio.contains('\0'){
+        return Err(Error::UnprocessableContent);
+    }
+    let keep=picture.is_none();
+    open(path)?.execute("INSERT INTO rf_public_profiles(user_id,display,bio,picture) VALUES(?,?,?,?)
+        ON CONFLICT(user_id) DO UPDATE SET display=excluded.display,bio=excluded.bio,
+        picture=CASE WHEN ?=1 THEN picture ELSE excluded.picture END",
+        &[int(user),text(display.trim()),text(bio.trim()),Value::Blob(picture.unwrap_or_default()),int(if keep{1}else{0})])
+        .map_err(|_|Error::Internal)
+}
+
+pub fn personal(v:&Viewer,req:&Request,post:bool)->Reply{
+    if post{
+        let limits=MultipartLimits{fields:3,files:1,field_bytes:4096,file_bytes:49152,total_bytes:60000};
+        let (mut display,mut bio,mut picture,mut clear)=(None,None,None,false);
+        for p in req.multipart(&limits).map_err(|_|Error::UnprocessableContent)?{
+            match p.name.as_slice(){
+                b"display"=>display=Some(String::from_utf8(p.data).map_err(|_|Error::BadRequest)?),
+                b"bio"=>bio=Some(String::from_utf8(p.data).map_err(|_|Error::BadRequest)?),
+                b"remove"=>clear=true,
+                b"avatar"=>{
+                    if p.data.is_empty(){continue;}
+                    if p.filename.is_none() || !(p.data.starts_with(b"\x89PNG\r\n\x1a\n") || p.data.starts_with(b"\xff\xd8\xff")){
+                        return Err(Error::UnprocessableContent);
+                    }
+                    picture=Some(p.data);
+                }
+                _=>return Err(Error::BadRequest)
+            }
+        }
+        if clear {picture=Some(Vec::new());}
+        save_profile(&v.state.db,v.user.id,&display.ok_or(Error::BadRequest)?,&bio.ok_or(Error::BadRequest)?,picture)?;
+        return go("/profile");
+    }
+    let en=v.en;
+    let (d,b,img)=details(&v.state.db,&v.user.name)?;
+    crate::settings::account_page(v,"/personal",&format!(r#"<form class="stack" action="/personal" enctype="multipart/form-data" method="post">
+<div class="row">{}<label>{} · PNG / JPEG ≤ 48 KiB<input type="file" name="avatar" accept="image/png,image/jpeg"></label></div>{}
+<label>{}<input name="display" value="{}" maxlength="64" placeholder="{}"></label>
+<label>{}<textarea name="bio" rows="4" maxlength="500">{}</textarea></label>
+<div><button class="primary">{}</button></div></form>"#,portrait(&v.user.name,img),s(en,"Аватар","Avatar"),
+        if img{format!(r#"<label class="row"><input type="checkbox" name="remove"> {}</label>"#,s(en,"Сбросить аватар","Reset avatar"))}else{String::new()},
+        s(en,"Отображаемое имя","Display name"),h(&d),h(&v.user.name),s(en,"О себе","Bio"),h(&b),s(en,"Сохранить","Save")))
+}
+
+pub fn set_description(path:&str,user:i64,repo:i64,description:&str)->Result<(),Error>{
+    if description.chars().count()>300 || description.chars().any(|c|c.is_control()){return Err(Error::BadRequest);}
+    let mut db=open(path)?;
+    let mut tx=db.transaction().map_err(|_|Error::Internal)?;
+    if tx.query("SELECT 1 FROM rf_repos WHERE ready=1 AND owner_id=? AND id=?",&[int(user),int(repo)])
+        .map_err(|_|Error::Internal)?.is_empty(){return Err(Error::Forbidden);}
+    tx.execute("INSERT INTO rf_descriptions(repo,description) VALUES(?,?) ON CONFLICT(repo) DO UPDATE SET description=excluded.description",
+        &[int(repo),text(description.trim())]).map_err(|_|Error::Internal)?;
+    tx.commit().map_err(|_|Error::Internal)
+}
+
+pub fn preferences(path:&str,user:i64)->Result<Vec<(i64,bool,String)>,Error>{
+    let rows=open(path)?.query("SELECT v.id, f.repo IS NOT NULL, coalesce(d.description,'') FROM rf_visible v
+        LEFT JOIN rf_favorites f ON f.repo=v.id AND f.viewer=v.viewer_id LEFT JOIN rf_descriptions d ON d.repo=v.id
+        WHERE v.viewer_id=? AND (f.repo IS NOT NULL OR d.repo IS NOT NULL)",&[int(user)]).map_err(|_|Error::Internal)?;
+    let mut items=Vec::new();
+    for row in rows{
+        if let [Value::Integer(id),Value::Integer(f),Value::Text(d)]=row.as_slice(){items.push((*id,*f==1,d.clone()));}
+    }
+    Ok(items)
+}
+pub fn favorite(v:&Viewer,r:&Repo,req:&Request)->Reply{
+    let f=req.form_values().map_err(|_|Error::BadRequest)?;
+    if value(&f,"repo_id")?!=r.id.to_string(){return Err(Error::Conflict);}
+    pin(&v.state.db,v.user.id,r.id,&value(&f,"flag")?)?;
+    go(if optional(&f,"mine")?=="1"{"/mine"}else{"/"})
+}
+pub fn pin(path:&str,user:i64,repo:i64,flag:&str)->Result<(),Error>{
+    let sql=match flag{
+        "1"=>"INSERT OR IGNORE INTO rf_favorites(viewer,repo) SELECT viewer_id,id FROM rf_visible WHERE viewer_id=? AND id=?",
+        "0"=>"DELETE FROM rf_favorites WHERE viewer=? AND repo=?",
+        _=>return Err(Error::BadRequest),
+    };
+    open(path)?.execute(sql,&[int(user),int(repo)]).map_err(|_|Error::Internal)
+}
+pub fn star(en:bool,r:&Repo,mine:bool,on:bool)->String{
+    let label=if on{s(en,"Открепить","Unpin")}else{s(en,"Закрепить","Pin")};
+    format!(r#"<form method="post" action="{}/favorite"><input type="hidden" name="repo_id" value="{}"><input type="hidden" name="mine" value="{}"><button name="flag" value="{}" class="star" title="{}" aria-label="{}" aria-pressed="{}"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="1.7"><path d="m12 2 3.2 6.4 7.1 1-5.2 5.1 1.3 7-6.4-3.3-6.4 3.3 1.3-7-5.2-5.1 7.1-1z"/></svg></button></form>"#,
+        base(r),r.id,if mine{1}else{0},if on{0}else{1},label,label,on)
+}
+pub fn search(v:&Viewer,req:&Request)->Reply{
+    let en=v.en;
+    let q=optional(&req.query_values().map_err(|_|Error::BadRequest)?,"q")?;
+    if q.len()>200{return Err(Error::BadRequest);}
+    let title=s(en,"Поиск","Search");
+    let mut html=format!(r#"<h1>{}</h1><form action="/search" class="quick-find"><input type="search" aria-label="{}" name="q" value="{}" placeholder="{}" maxlength="200" autofocus><button>{}</button></form>"#,
+        title,title,h(&q),s(en,"Репозитории, задачи и запросы на слияние","Repositories, issues and pull requests"),s(en,"Найти","Find"));
+    if !q.trim().is_empty(){
+        let rows=open(&v.state.db)?.query("WITH visible AS (SELECT id,owner,name FROM rf_visible WHERE viewer_id=?)
+            SELECT owner,name,kind,n,title FROM (
+            SELECT v.*, '' kind,0 n,coalesce(d.description,'') title FROM visible v LEFT JOIN rf_descriptions d ON d.repo=v.id
+            UNION ALL SELECT v.*,'issues',i.number,i.title FROM visible v JOIN rf_issues i ON i.repo_id=v.id
+            UNION ALL SELECT v.*,'pulls',p.number,p.title FROM visible v JOIN rf_pulls p ON p.repo_id=v.id)
+            WHERE instr(lower(CASE WHEN n=0 THEN owner||'/'||name||' ' ELSE '' END||title),lower(?))>0
+            ORDER BY kind,n DESC LIMIT 50",&[int(v.user.id),text(q.trim())]).map_err(|_|Error::Internal)?;
+        if rows.is_empty(){html.push_str(s(en,"<p>Ничего не найдено</p>","<p>No results</p>"));}
+        for r in rows{
+            if let [Value::Text(o),Value::Text(repo),Value::Text(k),Value::Integer(n),Value::Text(t)]=r.as_slice(){
+                let suffix=if *n==0{String::new()}else{format!("/{}/{}",k,n)};
+                let kind=if k=="issues"{s(en,"Задача","Issue")}else{s(en,"Запрос","PR")};
+                let label=if *n==0{String::new()}else{format!(" · {} #{}",kind,n)};
+                html.push_str(&format!(r#"<a class="item" href="/{}/{}{}"><b>{}/{}{}</b><span>{}</span></a>"#,
+                    url(o),url(repo),suffix,h(o),h(repo),label,h(t)));
+            }
+        }
+    }
+    page(v,None,title,&html)
+}
+
+pub const CSS:&str=r#"
+.header-search{display:inline-flex;color:var(--sub);padding:5px;border-radius:5px}
+.header-search:hover{background:var(--hover);color:var(--ink)}.header-search svg{height:18px;width:18px}
+.quick-find{display:flex;gap:8px;max-width:780px;margin:12px 0 22px}.quick-find input{flex:1;min-width:0}
+.star{padding:5px;color:var(--sub);background:none;border-color:transparent;min-height:30px}
+.star[aria-pressed=true] svg{fill:currentColor;color:var(--link)}
+.avatar{object-fit:cover}.profile-bio{white-space:pre-wrap;overflow-wrap:anywhere;max-width:68ch}
+.release-title{display:flex;align-items:center;gap:12px;margin:0 0 18px}.release-title h1{margin:0}
+.release-add{list-style:none;padding:6px;display:inline-flex;border-radius:5px;color:var(--link);cursor:pointer}
+.release-add:hover,.release-add[aria-expanded=true]{background:var(--hover)}.release-add::-webkit-details-marker{display:none}
+.release-create{margin-bottom:20px}.release-create>form{padding-block:12px}.release-row{border-top:1px solid var(--line);padding-block:16px}
+.release-row h2{margin:0 0 4px}.release-row pre{background:none;padding:0;white-space:pre-wrap}
+.release-label{margin-left:10px;font-size:12px;font-weight:500;color:var(--sub)}
+.repo-tabs{margin:12px 0 24px}.repo-tabs a{white-space:nowrap}
+:root{--field-focus:color-mix(in srgb,var(--edge) 62%,var(--link))}
+html body :is(input:not([type=checkbox],[type=radio]),select,textarea):focus{
+ outline:0;box-shadow:none;border-color:var(--field-focus)}
+html body .finder label:focus-within,html body .editor-pane:focus-within{outline:1px solid var(--field-focus);outline-offset:-1px}
+html:not([data-pointer]) body :is(input:not([type=checkbox],[type=radio]),select,textarea):focus-visible{
+ outline:1px solid var(--focus);outline-offset:1px}
+html body :is(.editor-pane,.finder) :is(input,textarea):focus-visible{outline:none}
+html:not([data-pointer]) body :is(.editor-pane,.finder label):focus-within{outline:1px solid var(--focus)}
+@media(forced-colors:active){html body :focus-visible{outline:2px solid Highlight!important}}
+"#;

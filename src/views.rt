@@ -98,6 +98,16 @@ pub fn join(v: &Viewer, invite: &str) -> Reply {
 pub const NAVIGATION: &str = r#"
 (()=>{
  const key='rf:next-section', root=document.documentElement;
+ root.dataset.pointer='';
+ document.addEventListener('pointerdown',()=>{root.dataset.pointer='';},true);
+ document.addEventListener('keydown',e=>{
+   if(e.key==='Tab')delete root.dataset.pointer;
+   if((e.metaKey||e.ctrlKey)&&!e.altKey&&e.key.toLowerCase()==='k'){
+     e.preventDefault();
+     const search=document.querySelector('.quick-find input');
+     if(search){search.focus();search.select();}else location.assign('/search');
+   }
+ },true);
  const desktop=matchMedia('(min-width:851px) and (hover:hover) and (pointer:fine)');
  let next;
  try {
@@ -148,26 +158,20 @@ pub fn page(v: &Viewer, repo: Option<&Repo>, title: &str, body: &str) -> Reply {
     if let Some(r) = repo {
         let root = base(r);
         crumb = format!(r#"<span class="crumb" role="navigation" aria-label="{}"><span aria-hidden="true">/</span> <a href="{}">{}</a> <span aria-hidden="true">/</span> <a href="{}">{}</a></span>"#, crate::i18n::s(en,"Путь к репозиторию","Repository breadcrumb"), profile(&r.owner), h(&r.owner), root, h(&r.name));
+        let settings = body.contains(r#"class="settings-tabs repo-tabs""#);
         for (path, icon, label) in [
             ("", "terminal", s(en,"Код","Code")),
             ("/commits", "notebook", s(en,"Коммиты","Commits")),
             ("/releases", "tag", s(en,"Релизы","Releases")),
             ("/issues", "issues", s(en,"Задачи","Issues")),
-            ("/board", "board", s(en,"Доска","Board")),
             ("/pulls", "merge", s(en,"Запросы на слияние","Pull requests")),
             ("/actions", "anvil", "Actions"),
         ] {
-            nav_link(&mut nav,&root,path,icon,label,title);
+            nav_link(&mut nav,&root,path,icon,label,if settings {""} else {title});
         }
         if r.owner == v.user.name {
-            for (path, icon, label) in [
-                ("/runners", "rack", s(en,"Раннеры","Runners")),
-                ("/members", "members", s(en,"Участники","Members")),
-                ("/settings", "gear", s(en,"Настройки репозитория","Repository settings")),
-                ("/explore?mode=rules", "shield", s(en,"Защита веток","Branch protection")),
-            ] {
-                nav_link(&mut nav,&root,path,icon,label,title);
-            }
+            let name=s(en,"Настройки","Settings");
+            nav_link(&mut nav,&root,"/settings","gear",name,if settings {name} else {""});
         }
     } else {
         for (path, icon, label) in [
@@ -185,8 +189,8 @@ pub fn page(v: &Viewer, repo: Option<&Repo>, title: &str, body: &str) -> Reply {
         }
     }
     document(v.display, Status::Ok, title, &format!(r##"<script src="/navigation.js"></script><a class="skip" href="#content">{skip}</a><header><div class="bar">{}{}
-<div class="account"><a href="/profile">{}</a><form action="/logout" method="post"><button class="link">{ui_0}</button></form></div>
-</div></header><div class="shell"><nav aria-label="{navigation}">{}</nav><main id="content" tabindex="-1">{}</main></div>"##, BRAND, crumb, h(&v.user.name), nav, body, skip=crate::i18n::s(en,"К содержимому","Skip to content"), navigation=crate::i18n::s(en,"Разделы","Sections"), ui_0=crate::i18n::s(en,"Выйти","Sign out")))
+<div class="account"><a class="header-search" href="/search" aria-label="{search}" title="{search} (⌘ K)">{find}</a><a href="/profile">{}</a><form action="/logout" method="post"><button class="link">{ui_0}</button></form></div>
+</div></header><div class="shell"><nav aria-label="{navigation}">{}</nav><main id="content" tabindex="-1">{}</main></div>"##, BRAND, crumb, h(&v.user.name), nav, body, search=s(en,"Поиск","Search"),find=crate::icons::icon("find"),skip=crate::i18n::s(en,"К содержимому","Skip to content"), navigation=crate::i18n::s(en,"Разделы","Sections"), ui_0=crate::i18n::s(en,"Выйти","Sign out")))
 }
 
 pub fn home(v: &Viewer, mine: bool, req: &Request) -> Reply {
@@ -197,12 +201,18 @@ pub fn home(v: &Viewer, mine: bool, req: &Request) -> Reply {
     let mut body = format!(r#"<div class="between"><h1>{}</h1><a class="btn primary" href="/new">{ui_0}</a></div>
 <form class="row"><input type="search" aria-label="{ui_1}" name="q" placeholder="{ui_2}" value="{}"><button>{ui_3}</button></form>"#, title, h(&search), ui_0=crate::i18n::s(en,"Создать репозиторий","Create repository"), ui_1=crate::i18n::s(en,"Поиск","Search"), ui_2=crate::i18n::s(en,"Поиск по владельцу или названию","Search by owner or repository"), ui_3=crate::i18n::s(en,"Найти","Search"));
     let mut count = 0;
-    for repo in v.state.access.repos(v.token).map_err(access)? {
+    let items=crate::account_ui::preferences(&v.state.db,v.user.id)?;
+    let mut repos=v.state.access.repos(v.token).map_err(access)?;
+    repos.sort_by_key(|r|!items.iter().any(|(id,on,_)|*id==r.id && *on));
+    for repo in repos {
+        let pref=items.iter().find(|(id,_,_)|*id==repo.id);
+        let desc=pref.map(|x|x.2.as_str()).unwrap_or("");
+        let pinned=pref.map(|x|x.1).unwrap_or(false);
         if mine && repo.owner != v.user.name { continue; }
-        if !base(&repo).to_ascii_lowercase().contains(search.as_str()) { continue; }
+        if !base(&repo).to_ascii_lowercase().contains(search.as_str()) && !desc.to_ascii_lowercase().contains(search.as_str()) { continue; }
         count += 1;
-        body.push_str(&format!(r#"<div class="item"><span><a href="{}">{}</a> / <a href="{}"><b>{}</b></a></span><small>{}</small></div>"#,
-            profile(&repo.owner), h(&repo.owner), base(&repo), h(&repo.name), if repo.private { crate::i18n::s(en, "Закрытый", "Private") } else { crate::i18n::s(en, "Внутренний", "Internal") }));
+        body.push_str(&format!(r#"<div class="item"><span><a href="{}">{}</a> / <a href="{}"><b>{}</b></a><small> {}</small></span><span class="row">{}<small>{}</small></span></div>"#,
+            profile(&repo.owner), h(&repo.owner), base(&repo), h(&repo.name),h(desc),crate::account_ui::star(en,&repo,mine,pinned), if repo.private { crate::i18n::s(en, "Закрытый", "Private") } else { crate::i18n::s(en, "Внутренний", "Internal") }));
     }
     if count == 0 { body.push_str(crate::i18n::s(en, "<p>Нет подходящих репозиториев.</p>", "<p>No matching repositories.</p>")); }
     page(v, None, title, &body)

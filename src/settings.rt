@@ -6,10 +6,28 @@ use forge_access::{Access, Repo};
 use std::fs;
 use std::io::ErrorKind;
 
+pub fn repo_tabs(en:bool,r:&Repo,active:&str)->String{
+    let mut tabs=format!(r#"<div class="settings-tabs repo-tabs" role="navigation" aria-label="{}">"#,s(en,"Настройки репозитория","Repository settings"));
+    for (key,path,label) in [
+        ("general","/settings",s(en,"Основные","General")),
+        ("board","/settings/board",s(en,"Задачи и доска","Issues and board")),
+        ("members","/members",s(en,"Участники","Members")),
+        ("rules","/explore?mode=rules",s(en,"Защита веток","Branch protection")),
+        ("actions","/actions?tab=settings","Actions"),
+        ("runners","/runners",s(en,"Раннеры","Runners")),
+        ("inputs","/runners?tab=inputs",s(en,"Переменные и секреты","Variables and secrets"))
+    ]{
+        tabs.push_str(&format!(r#"<a href="{}{}"{}>{}</a>"#,base(r),path,if key==active{r#" aria-current="page""#}else{""},label));
+    }
+    tabs.push_str("</div>");
+    tabs
+}
+
 pub fn account_page(v: &Viewer, active: &str, body: &str) -> Reply {
     let title = s(v.en, "Настройки", "Settings");
     let mut html = format!(r#"<h1>{0}</h1><div class="settings-tabs" role="navigation" aria-label="{0}">"#, title);
     for (path, label) in [
+        ("/personal",s(v.en,"Профиль","Profile")),
         ("/settings", s(v.en, "SSH-ключи", "SSH keys")),
         ("/tokens", s(v.en, "HTTPS-токен", "HTTPS token")),
         ("/mcp-token", s(v.en, "Токен MCP", "MCP token")),
@@ -75,12 +93,16 @@ pub fn password(v: &Viewer, req: &Request, post: bool) -> Reply {
 fn repository_form(v: &Viewer, repo: &Repo, problem: Option<(Status, &str)>) -> Reply {
     let title = s(v.en, "Настройки репозитория", "Repository settings");
     let target = h(&format!("{}/{}", repo.owner, repo.name));
-    let body = format!(r#"<h1>{}</h1><section><h2>{}</h2><p>{}</p><p>{}</p>
+    let prefs=crate::account_ui::preferences(&v.state.db,v.user.id)?;
+    let desc=prefs.iter().find(|i|i.0==repo.id).map(|i|i.2.as_str()).unwrap_or("");
+    let body = format!(r#"<h1>{}</h1>{}<form method="post" class="stack" action="{}/settings">
+<input type="hidden" name="repo_id" value="{}"><label>{}<input maxlength="300" name="description" value="{}"></label>
+<div><button class="primary">{}</button></div></form><section><h2>{}</h2><p>{}</p><p>{}</p>
 <form class="stack" method="post" action="{}/settings"><input type="hidden" name="repo_id" value="{}">
 <label>{} <code>{}</code><input name="confirm" autocomplete="off" spellcheck="false"
 autocapitalize="none" required></label><div class="row"><button class="danger" type="submit">{}</button>
 <a href="{}">{}</a></div></form></section>"#,
-        title, s(v.en, "Удаление репозитория", "Delete repository"),
+        title,repo_tabs(v.en,repo,"general"),base(repo),repo.id,s(v.en,"Описание","Description"),h(desc),s(v.en,"Сохранить","Save"),s(v.en, "Удаление репозитория", "Delete repository"),
         s(v.en, "Проект исчезнет из RattleForge. Задачи, запросы на слияние, история запусков и права доступа будут удалены. Отменить это в интерфейсе нельзя.",
             "This removes the project from RattleForge and deletes its issues, pull requests, run history, and access grants. You cannot undo this in the interface."),
         s(v.en, "Для администратора сервера останется отдельная копия Git-объектов. Она занимает место на диске и не содержит удалённые задачи или настройки.",
@@ -98,6 +120,10 @@ pub fn repository(v: &Viewer, repo: &Repo, req: &Request, post: bool) -> Reply {
     // Bind the form to a generation: stale tabs must not remove a newly
     // created repository with the same owner/name.
     if expected_id != repo.id { return Err(Error::Conflict); }
+    if let Ok(description)=value(&form,"description"){
+        crate::account_ui::set_description(&v.state.db,v.user.id,repo.id,&description)?;
+        return go(&format!("{}/settings",base(repo)));
+    }
     let confirmation = value(&form, "confirm")?;
     if confirmation != format!("{}/{}", repo.owner, repo.name) {
         return repository_form(v, repo, Some((Status::UnprocessableContent,

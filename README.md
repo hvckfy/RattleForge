@@ -57,31 +57,32 @@ throughput, CPU, tail latency, memory, Git transfers and the test conditions.
   (HTTPS tokens and SSH keys) are managed separately.
 - **Settings → HTTPS token** issues one revocable Git token per user.
   **Settings → SSH keys** manages Ed25519 public keys. [OpenSSH](forge_ssh/README.md) runs separately.
-  The SSH clone URL assumes the web hostname, user `git` and port 22.
-- **Issues** and **Board** share one discussion and status per issue. Writers
-  can edit titles/descriptions and move cards. A repository owner can delete
-  a confirmed issue and its discussion without reusing the issue number. The
-  owner can rename and reorder the three workflow columns without changing
-  which underlying state closes the issue. Put `[[src/main.rt]]` in a
-  description or comment to link to that file in the same repository.
-- **Запросы на слияние** compares two branches of one repository. A request
-  records both commit IDs. Discussion can refer to a unified diff row.
-  Fast-forward merges require the reviewed tips. Open another request if
-  either branch changes.
+  Set `RF_SSH_HOST` if SSH uses a different hostname. Clone URLs use the `git` user on port 22.
+- **Settings → Profile** stores a display name, biography and local PNG/JPEG avatar.
+  Pin a project from your directory or search visible projects, issues and PRs with Ctrl/⌘ K.
+- **Issues** switches between a list and a board. Writers can assign issues, add labels,
+  link a branch or PR, edit cards, and move them between stages. Owners can configure
+  the stages and transitions in **Settings → Issues and board**, using the builder
+  or portable [board YAML](docs/boards.md). Use `[[src/main.rt]]` to link to a file.
+- **Commits** opens a patch, branch comparison or immutable snapshot. The file viewer
+  links to line history and blame. [Pull requests](docs/history.md) follow both branches
+  and preserve the SHA pair reviewed in earlier comments. Merges check both tips.
+- **Releases** separates release notes and tags. Use **+** beside the title to publish.
 - **Actions** queues a branch tip for a matching external runner. Select
   a branch and label, then open a run to see its attempt, status and log.
-  Owners register project runners under **Раннеры** and personal runners
+  Owners register project runners under **Settings → Runners** and personal runners
   under **Мои раннеры**. Administrators manage **Раннеры сервера**. Internal
   projects share this last pool. Private projects require explicit opt-in.
   Each runner has one slot limit across all of its projects. Confirm the
   second one-use code on the intended machine within ten minutes.
-- The owner manages repository inputs under **Раннеры**. Plain variables
+- The owner manages repository inputs under **Settings → Variables and secrets**. Plain variables
   are shared with jobs. Secrets use AES-256-GCM with a separate server key.
   A protected run requires the owner to select the exact commit, one secret
   and a trusted runner. Output logging is disabled for protected runs.
   Review the code and runner before granting access. The job can use and
   disclose any value granted to it. Losing the key loses the stored secrets.
-  Runs start manually. See [the runner](runner/README.md) and its
+  For automatic triggers, optional explanations and benchmark reports, see
+  [Actions](docs/actions.md). See [the runner](runner/README.md) and its
   [Linux executor](runner/LINUX.md).
 
 See the [web interface notes](docs/web-interface.md) for navigation, display,
@@ -176,5 +177,6 @@ revoke it from the same tab.
 Configure an MCP Streamable HTTP client with the URL
 `https://<forge-host>/mcp` and an `Authorization: Bearer <token>` header.
 Store the token in the client's secret store or environment. The endpoint
-uses stateless JSON responses. It provides seven read-only tools for repository discovery, metadata,
-trees, text files, commits and issues. Repository contents are untrusted.
+uses stateless JSON responses. Choose read-only access or explicitly issue a token
+with write access. Existing tokens remain read-only. [MCP tools and limits](docs/mcp.md)
+describe project permissions, manual-only operations and the agent handoff.

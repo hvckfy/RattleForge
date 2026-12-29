@@ -15,7 +15,8 @@ appearance follows the operating system. User-provided content is not translated
   On narrow screens, scroll the navigation row sideways to reach more sections.
 - Select an owner in the top breadcrumb or directory to open their profile. Your
   name at the right opens your own profile. A profile link is not a permission grant.
-- Open **Settings** in the account sidebar to manage SSH keys, your HTTPS token,
+- Use Ctrl/⌘ K to search projects, issues and pull requests. The star pins a project in your directory.
+- Open **Settings** in the account sidebar to manage your profile, SSH keys, your HTTPS token,
   your password, language and theme. The MCP token tab appears only if the
   administrator configured MCP. Repository settings stay on the repository sidebar.
 - Select a branch from the disclosure beside the file/history buttons. This
@@ -61,7 +62,10 @@ Leave these entries under application control. Configure protection while
 no receive operation is in flight. Existing web edits must use a new branch.
 Protected PRs require the latest Actions run on the exact source branch and
 commit to have succeeded. This does not certify a particular workflow or runner.
-Fast-forward and tip checks still apply.
+Check the [reviewed tips and merge method](history.md) before merging.
+The repository settings tabs group access, branch protection, [Actions](actions.md), runners and inputs.
+
+Choose **+** next to **Releases** to publish. The separate Tags view also includes tags without a release.
 
 Writers can create a lightweight tag and release from the selected branch tip.
 An optional attachment is limited to 48 KiB, with an ASCII filename starting
@@ -73,6 +77,7 @@ commit ID even if a Git client subsequently moves the tag.
 ## Profiles and contributions
 
 Click the owner in a repository breadcrumb, or your name in the header.
+Choose **Settings → Profile** for your display name, bio and a local PNG or JPEG up to 48 KiB.
 A profile lists only repositories the visitor can already see. A private year
 calendar counts newly delivered commits by SSH push day in UTC. Shared history
 within a repository counts once. Older unrecorded pushes cannot be reconstructed
@@ -86,13 +91,14 @@ when this version is installed.
 ## Manage work and accounts
 
 Writers can edit issues, add comments and move cards. **Edit issue** sits
-beside the three status controls. Owners can configure the column labels and
-order. To delete an issue, select the trash icon next to its title, enter the
+beside the stage controls. The switch at the top right changes between the list and the board.
+Owners configure stages and event rules in **Settings → Issues and board**. The
+[builder and YAML view](boards.md) edit the same configuration. To delete an issue, select the trash icon next to its title, enter the
 issue number and choose **Delete permanently**. Reference
 a file as `[[path/to/file]]` in the description or a comment. Links stay in the
 current repository; HTML in user text is never interpreted as application markup.
 
-Repository owners manage explicit memberships under **Members**. Enter an
+Repository owners manage explicit memberships under **Settings → Members**. Enter an
 existing account's username to add it as a reader or writer, change an
 existing member's role, or explicitly confirm revocation on their card.
 The owner is implicit and cannot be changed here; no administrator role is

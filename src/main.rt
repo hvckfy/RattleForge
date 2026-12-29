@@ -3,6 +3,12 @@
 // The reverse-proxy and direct HTTPS modes share application routes and limits.
 mod tls;
 mod web;
+mod board;
+mod board_css;
+mod board_ui;
+mod history;
+mod account_ui;
+mod mcp_tools;
 mod explore;
 mod graph;
 mod inbox;
@@ -33,6 +39,7 @@ use std::time::Duration;
 
 struct State {
     origin: String,
+    ssh_host: String,
     db: String,
     root: String,
     access: Arc<Access>,
@@ -111,8 +118,15 @@ fn main() -> io::Result<()> {
     let actions = forge_actions::Actions::new(&db, runner_key.as_bytes(), &secrets_key)
         .map_err(|_| invalid("Could not initialize Actions"))?;
     forge_git::version().map_err(|_| invalid("Cannot run Git"))?;
+    account_ui::install(&db).map_err(|_|invalid("Cannot initialize project preferences"))?;
+    let origin = origin()?;
+    let ssh_host = env::var("RF_SSH_HOST").unwrap_or_else(|_| origin[8..].split(':').next().unwrap_or("").to_string());
+    if ssh_host.len()>253 || !ssh_host.split('.').all(|s| !s.is_empty() && s.len()<=63 &&
+        !s.starts_with('-') && !s.ends_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'-')) {
+        return Err(invalid("RF_SSH_HOST"));
+    }
     let state = Arc::new(State {
-        origin: origin()?, db, root: format!("{}/repos", data), access, mcp, actions, creation: Mutex::new(()),
+        origin, ssh_host, db, root: format!("{}/repos", data), access, mcp, actions, creation: Mutex::new(()),
     });
 
     let mut app = App::new();
