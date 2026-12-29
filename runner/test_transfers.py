@@ -4,6 +4,7 @@ from io import BytesIO
 import os
 from pathlib import Path
 import stat
+import threading
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -11,6 +12,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 import zipfile
 
+import rattleforge_runner as runner
 import transfers as store
 
 
@@ -29,8 +31,35 @@ class Transfers(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.work = Path(temp.name)
         self.client = SimpleNamespace(host="forge.invalid", port=443, token="fixture", context=object())
-        self.lease = SimpleNamespace(params={"id": 9, "attempt": 2}, client=self.client, heartbeat=Mock())
+        self.lease = SimpleNamespace(params={"id": 9, "attempt": 2}, client=self.client, heartbeat=Mock(),
+                                     file_token=Mock(return_value="job-file-token"))
         self.job = {"secrets": {}}
+
+    def test_job_token_only_once_per_attempt(self):
+        token = "fat1_" + "q" * 32
+        self.client.post = Mock(return_value={"token": token})
+        job = dict(self.lease.params, secrets={})
+        lease = runner.Lease(self.client, job)
+        self.client.post.assert_not_called()
+        self.assertEqual(lease.file_token(), token)
+        self.assertEqual(lease.file_token(), token)
+        self.client.post.assert_called_once_with("job-token", {"id": 9, "attempt": 2})
+        next_lease = runner.Lease(self.client, dict(job, attempt=3))
+        next_lease.file_token()
+        self.client.post.assert_called_with("job-token", {"id": 9, "attempt": 3})
+        self.assertEqual(self.client.post.call_count, 2)
+
+    def test_job_token_protected_or_malformed(self):
+        self.client.post = Mock()
+        protected = runner.Lease(self.client, dict(self.lease.params, secrets={"VALUE": "fixture"}))
+        with self.assertRaises(runner.Failure):
+            protected.file_token()
+        self.client.post.assert_not_called()
+        lease = runner.Lease(self.client, dict(self.lease.params, secrets={}))
+        for result in (None, {}, {"token": None}, {"token": "invalid"}, {"token": "fat1_" + "q" * 32, "extra": 1}):
+            self.client.post.return_value = result
+            with self.subTest(result=result), self.assertRaises(runner.Failure):
+                lease.file_token()
 
     def test_roundtrip_file_directory_mode_and_heartbeat(self):
         folder = self.work / "bin"
@@ -177,7 +206,7 @@ class Transfers(unittest.TestCase):
         headers = dict(call.args for call in conn.putheader.call_args_list)
         self.assertEqual(headers["X-RF-SHA256"], digest)
         self.assertEqual(headers["Content-Length"], str(len(data)))
-        self.assertEqual(headers["Authorization"], "Bearer fixture")
+        self.assertEqual(headers["Authorization"], "Bearer job-file-token")
         self.assertEqual(b"".join(call.args[0] for call in conn.send.call_args_list), data)
         self.assertEqual(conn.send.call_count, 2)
         method, uri = conn.putrequest.call_args.args
@@ -191,8 +220,48 @@ class Transfers(unittest.TestCase):
         self.assertTrue(store._transfer(self.lease, dest, upload=False, kind="artifact", source=8))
         self.assertEqual(dest.read(), data)
         self.assertEqual(conn.request.call_args.args[0], "GET")
+        self.assertEqual(conn.request.call_args.kwargs["headers"]["Authorization"], "Bearer job-file-token")
+        self.assertGreater(conn.sock.settimeout.call_args.args[0], 30)
         self.assertEqual(conn.close.call_count, 2)
         self.assertGreaterEqual(self.lease.heartbeat.call_count, 6)
+
+    @patch.object(store, "VERIFY_POLL", 0.01)
+    def test_hash_verification_keeps_lease_on_main_thread(self):
+        ready = threading.Event()
+        client = Mock()
+
+        def heartbeat(operation, params):
+            self.assertEqual(operation, "heartbeat")
+            self.assertIs(threading.current_thread(), threading.main_thread())
+            ready.set()
+
+        def reply():
+            if not ready.wait(2):
+                raise TimeoutError("Missing heartbeat")
+            return SimpleNamespace(status=204)
+
+        client.post.side_effect = heartbeat
+        lease = runner.Lease(client, dict(self.lease.params, secrets={}))
+        conn = Mock()
+        conn.getresponse.side_effect = reply
+        self.assertEqual(store._upload_status(conn, lease), 204)
+        client.post.assert_called_once_with("heartbeat", self.lease.params)
+        conn.getresponse.assert_called_once_with()
+        conn.sock.shutdown.assert_not_called()
+
+    @patch.object(store, "VERIFY_POLL", 0.01)
+    def test_lost_lease_and_timeout_interrupt_verification(self):
+        for error, timeout in ((runner.Unavailable, 5), (TimeoutError, 0.1)):
+            with self.subTest(error=error), patch.object(store, "VERIFY_TIMEOUT", timeout):
+                interrupted = threading.Event()
+                conn = Mock()
+                conn.sock.shutdown.side_effect = lambda _: interrupted.set()
+                conn.getresponse.side_effect = lambda: interrupted.wait(2)
+                self.lease.heartbeat.side_effect = runner.Unavailable if error is runner.Unavailable else None
+                with self.assertRaises(error):
+                    store._upload_status(conn, self.lease)
+                self.assertTrue(interrupted.is_set())
+                conn.getresponse.assert_called_once_with()
 
     @patch.object(store.http.client, "HTTPSConnection")
     def test_https_errors(self, connection):

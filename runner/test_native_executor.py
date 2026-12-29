@@ -81,8 +81,10 @@ class ProfileTests(unittest.TestCase):
 
     def test_docker_policy(self):
         image = "registry.lan/team/builder:1"
-        profile = dict(self.config, executor="docker", images=[image], network=False)
+        profile = dict(self.config, executor="docker", images=["debian:bookworm-slim", image], network=False)
         job = dict(JOB, pipeline=json.dumps(SCRIPT))
+        self.assertEqual(native.policy(profile, job, 7200)[0]["image"], profile["images"][0])
+        job = dict(JOB, pipeline=json.dumps(dict(SCRIPT, image=image)))
         spec, _ = native.policy(profile, job, 7200)
         with patch.object(native.os, "geteuid", return_value=101, create=True), \
                 patch.object(native.os, "getegid", return_value=202, create=True):
@@ -172,9 +174,9 @@ class ProfileTests(unittest.TestCase):
                          "Requires an opted-in, dedicated Linux Docker worker")
     def test_linux_docker_live(self):
         image = "debian:bookworm-slim"
-        config = dict(self.config, executor="docker", images=[image], network=False, volumes=["CARGO"],
-                      cpus=1)
-        script = dict(SCRIPT, run='test "$RF_INPUT_REGION" = local; echo stored > "$RF_VOLUME_CARGO/result"; echo done')
+        config = dict(self.config, executor="docker", images=["unused.invalid/team/base:1", image],
+                      network=False, volumes=["CARGO"], cpus=1)
+        script = dict(SCRIPT, image=image, run='test "$RF_INPUT_REGION" = local; echo stored > "$RF_VOLUME_CARGO/result"; echo done')
         client = Client(dict(JOB, pipeline=json.dumps(script)))
         with patch.object(native, "checkout"):
             self.assertTrue(runner.once(client, config, 7200, pipelines=True), bytes(client.log))
