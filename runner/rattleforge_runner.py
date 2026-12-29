@@ -602,15 +602,25 @@ def stop(_signum, _frame):
     raise KeyboardInterrupt
 
 
+def native_module():
+    # Python -I omits the trusted installation path. Never import from
+    # the working directory or a project checkout.
+    if sys.flags.isolated and not getattr(sys, "frozen", False):
+        sys.path.append(str(Path(__file__).resolve().parent))
+    import native_executor
+    return native_executor
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--origin", required=True, help="trusted server, e.g. https://forge.example")
-    parser.add_argument("--token-file", required=True, type=Path, help="absolute credential path")
+    parser.add_argument("--origin", help="trusted server, e.g. https://forge.example")
+    parser.add_argument("--token-file", type=Path, help="absolute credential path")
     parser.add_argument("--ca-file", help="trusted private CA bundle instead of system roots")
     commands = parser.add_subparsers(dest="command", required=True)
     setup = commands.add_parser("register", help="read a one-time code from the terminal or stdin")
     setup.add_argument("--name", required=True)
     commands.add_parser("probe", help="claim one probe-labelled job and test the channel")
+    commands.add_parser("self-test", help="check the local native shell, Git and bundled modules offline")
     run = commands.add_parser("run", help="serve one executor slot", allow_abbrev=False)
     mode = run.add_mutually_exclusive_group(required=True)
     mode.add_argument("--executor", type=Path, help="absolute trusted Linux adapter path")
@@ -624,6 +634,16 @@ def main():
     if hasattr(signal, "SIGALRM"):
         signal.signal(signal.SIGALRM, alarm)
     signal.signal(signal.SIGTERM, stop)
+    if args.command == "self-test":
+        native = native_module()
+        try:
+            native.self_test()
+        except native.Rejected as error:
+            raise Failure(str(error)) from None
+        print("Native shell, Git and runner modules ready")
+        return 0
+    if not args.origin or not args.token_file:
+        parser.error("--origin and --token-file are required for server commands")
     client = Client(args.origin, args.ca_file)
     if args.command == "register":
         register_interactive(client, args.token_file, args.name)
@@ -635,11 +655,7 @@ def main():
         raise Failure("Executor timeout must be between 1 and 86400 seconds")
     target = args.executor
     if args.profile:
-        # Python -I omits the trusted installation path. Never import from
-        # the working directory or a project checkout.
-        if sys.flags.isolated and not getattr(sys, "frozen", False):
-            sys.path.append(str(Path(__file__).resolve().parent))
-        import native_executor
+        native_executor = native_module()
         try:
             target = native_executor.read_profile(args.profile, args.origin, private_windows_path)
         except native_executor.Rejected as error:

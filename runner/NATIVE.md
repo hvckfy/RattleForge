@@ -105,7 +105,9 @@ private Docker config directory provisioned by the operator.
   entire output by default. No automatic artifact transfers or volume mounts are
   provided to protected jobs. Keep protected workers separate.
 - `images` is an exact allowlist with the default image first. Pin
-  registry digests where possible. Docker uses the image's `/bin/sh`,
+  registry digests where possible. The operator can set `"pull_policy": "never"`
+  to require a preloaded local image for an offline slot. The default,
+  `"always"`, pulls the approved image before each job. Docker uses the image's `/bin/sh`,
   the worker UID and GID, a private work-tree mount at `/work`, and the
   configured volumes. No Docker socket, host credentials or privileged
   mode are passed to the container. For building images, configure a
@@ -198,12 +200,18 @@ before reusing the machine.
 
 ## Validation
 
+Run `rattleforge-runner self-test` before registration. This checks the
+bundled modules, Git and a short local Shell command without a server,
+credentials or network requests. The release matrix runs the same check
+on every packaged executable before writing its archive.
+
 Run `python -m unittest discover -s runner -p test_native_executor.py` on
 each target OS. It exercises a temporary repository, pinned fetch, real
 shell execution, a log above 64 KiB, timeout and policy rejection. On a
 disposable Linux Docker host set `RF_TEST_DOCKER=1` for the additional
-container integration case. It pulls a Debian image and checks a private
-volume without passing credentials to the job.
+container integration case. It imports the system shell as a temporary
+local image and checks a private volume with container networking disabled.
+The test removes its image at the end and needs no registry access.
 
 ## Cargo and npm caches
 

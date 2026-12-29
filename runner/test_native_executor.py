@@ -3,11 +3,14 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
+import uuid
 from unittest.mock import patch
 
 import native_executor as native
@@ -72,7 +75,7 @@ class ProfileTests(unittest.TestCase):
                 native.policy(self.config, dict(job, **diff), 7200)
         for diff in (dict(historical=True), dict(tag=True), dict(timeout=7201), dict(memory=8192),
                      dict(cpu=20000), dict(cpus=8), dict(disk=2048), dict(image="example"),
-                     dict(network="yes"), dict(privileged=True), dict(downloads=[False])):
+                     dict(network="yes"), dict(privileged=True), dict(pull_policy="never"), dict(downloads=[False])):
             with self.assertRaises(native.Rejected):
                 native.policy(self.config, dict(JOB, pipeline=json.dumps(dict(SCRIPT, **diff))), 7200)
         self.assertEqual(native.policy(dict(BASE, refs=["refs/tags/main"]),
@@ -330,9 +333,18 @@ class ProfileTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux" and os.environ.get("RF_TEST_DOCKER") == "1",
                          "Requires an opted-in, dedicated Linux Docker worker")
     def test_linux_docker_live(self):
-        image = "debian:bookworm-slim"
+        # No registry or external daemon. Supply a minimal image made from
+        # the worker's system shell and its loader and shared libraries.
+        image = "rf-native-smoke:" + uuid.uuid4().hex
+        archive = self.root / "shell.tar"
+        libraries = subprocess.check_output(["ldd", "/bin/sh"], text=True, timeout=10)
+        with tarfile.open(archive, "w", dereference=True) as tar:
+            for path in ["/bin/sh", *sorted(set(re.findall(r"/[^\s]+", libraries)))]:
+                tar.add(path, arcname=path.lstrip("/"), recursive=False)
+        subprocess.run(["docker", "image", "import", str(archive), image], check=True, timeout=60)
+        self.addCleanup(subprocess.run, ["docker", "image", "rm", image], check=True, timeout=30)
         config = dict(self.config, executor="docker", images=["unused.invalid/team/base:1", image],
-                      network=False, volumes=["CARGO"], cpus=1)
+                      network=False, volumes=["CARGO"], cpus=1, pull_policy="never")
         script = dict(SCRIPT, image=image, run='test "$RF_INPUT_REGION" = local; echo stored > "$RF_VOLUME_CARGO/result"; echo done')
         client = Client(dict(JOB, pipeline=json.dumps(script)))
         with patch.object(native, "checkout"):

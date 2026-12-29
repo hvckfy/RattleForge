@@ -15,7 +15,7 @@ def package(target, revision):
     if target != f"{system}-{arch}" or not re.fullmatch("[0-9a-f]{40}", revision):
         raise SystemExit("Incorrect platform or revision")
     binary = Path("dist/rattleforge-runner" + (".exe" if sys.platform == "win32" else ""))
-    subprocess.run([binary.resolve(), "run", "--help"], check=True, timeout=60)
+    subprocess.run([binary.resolve(), "self-test"], check=True, timeout=60)
     with zipfile.ZipFile("rattleforge-runner-" + target + ".zip", "x") as archive:
         archive.write(binary, binary.name)
         archive.write("runner/NATIVE.md", "NATIVE.md")

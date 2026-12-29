@@ -32,7 +32,7 @@ IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9./_:@-]{0,511}")
 REQUIRED = {"origin", "project", "label", "refs", "login", "token", "inputs", "executor",
             "network", *LIMITS}
 OPTIONAL = {"images", "docker_config", "volumes", "work_root", "path", "masked_logs",
-            "api_scopes", "allow_protected_downloads", "systemd_scope", "buildkit"}
+            "api_scopes", "allow_protected_downloads", "systemd_scope", "buildkit", "pull_policy"}
 FIELDS = {"run", "historical", "tag", "cpu", "memory", "timeout", "inputs"}
 EXTRA = {"image", "network", "cpus", "disk", "downloads", "cache", "artifacts", "api_scope"}
 WINDOWS = sys.platform == "win32"
@@ -132,6 +132,8 @@ def read_profile(path, origin, windows_acl):
     if "masked_logs" in config:
         require(kind == "shell" and type(config["masked_logs"]) is bool,
                 "Masked logs require a trusted Shell worker")
+    if "pull_policy" in config:
+        require(kind == "docker" and config["pull_policy"] in ("always", "never"), "Invalid image pull policy")
     if kind == "docker":
         images = config.get("images")
         require(sys.platform == "linux" and type(images) is list and images and
@@ -473,6 +475,30 @@ def shell_command(spec, scoped=False):
                       str(spec["memory"] * 1024), spec["run"]]
 
 
+def self_test():
+    """Offline check of the actual slot subprocess paths without a server or credentials."""
+    import transfers
+    from masking import Masker
+
+    class Offline:
+        def flush(self):
+            pass
+
+    require(transfers.BLOCK > 0 and "test" not in Masker(["test"]).feed("test", final=True))
+    with tempfile.TemporaryDirectory(prefix="rf-check-") as tmp:
+        root = Path(tmp).resolve()
+        env = environment({}, root)
+        git = shutil.which("git", path=env["PATH"])
+        require(git and Path(git).is_absolute(), "Git unavailable")
+        deadline = time.monotonic() + 30
+        version = run([git, "--version"], root, env, Offline(), deadline, capture=True)
+        require(version.startswith(b"git version "), "Unexpected Git response")
+        spec = dict(cpu=15, cpus=1, memory=1024, network=True,
+                    run="Write-Output 'rf-ready'" if WINDOWS else "printf rf-ready")
+        result = run(shell_command(spec), root, env, Offline(), deadline, capture=True, limits=spec)
+        require(result.strip() == b"rf-ready", "Unexpected shell output")
+
+
 def execute(config, job, lease, timeout):
     spec, ref = policy(config, job, timeout)
     deadline = time.monotonic() + spec["timeout"]
@@ -499,7 +525,8 @@ def execute(config, job, lease, timeout):
             require(binary and Path(binary).is_absolute() and "," not in str(work), "Docker unavailable")
             if "docker_config" in config:
                 env["DOCKER_CONFIG"] = config["docker_config"]
-            run([binary, "pull", spec["image"]], root, env, lease, deadline)
+            if config.get("pull_policy", "always") == "always":
+                run([binary, "pull", spec["image"]], root, env, lease, deadline)
             if "api_scope" in spec:
                 # The runner and read-only download credentials never enter the
                 # container. Request only the live attempt's tagged release grant.
