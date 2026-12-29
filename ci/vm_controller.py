@@ -1,7 +1,7 @@
 """Optional, standalone power controller for a dedicated Proxmox QEMU runner.
 
 Run outside the guests as a separate user with a read-only view of forge.db.
-Neither project YAML nor build agents ever supply a URL, VM ID or API token.
+Workflows and build agents cannot set an endpoint, VM ID or API token.
 """
 import argparse
 import contextlib
@@ -31,8 +31,16 @@ def private_file(path):
     return path.read_text().strip()
 
 
-def config(path):
+def config(path, managed=False):
     cfg = json.loads(private_file(path))
+    if managed:
+        required = {"host", "runner", "token_file"}
+        require(type(cfg) is dict and required <= cfg.keys() <= required | {"port", "ca_file"})
+        require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", cfg["host"]))
+        require(type(cfg["runner"]) is int and 0 < cfg["runner"] < 2**63)
+        cfg.setdefault("port", 8006)
+        require(type(cfg["port"]) is int and 1 <= cfg["port"] <= 65535)
+        return cfg
     required = {"host", "node", "vmid", "project", "runner", "label", "token_file"}
     require(type(cfg) is dict and required <= cfg.keys() <= required | {
         "port", "ca_file", "idle_seconds", "startup_seconds"})
@@ -46,6 +54,40 @@ def config(path):
         cfg.setdefault(key, default)
         require(type(cfg[key]) is int and low <= cfg[key] <= high)
     return cfg
+
+
+def load_targets(path):
+    """Same bounded, operator-controlled inventory as src/power.rt."""
+    require(path.is_absolute() and stat.S_ISREG(path.lstat().st_mode))
+    with path.open("rb") as stream:
+        raw = stream.read(32769)
+    require(len(raw) <= 32768)
+    targets = {}
+    for line in raw.decode("ascii").split("\n"):
+        fields = line.partition("#")[0].split()
+        if not fields:
+            continue
+        require(len(fields) == 3 and len(targets) < 256)
+        runner, node, vmid = fields
+        require(re.fullmatch(r"[1-9][0-9]{0,18}", runner) and int(runner) < 2**63)
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", node) and not node.endswith("-"))
+        require(re.fullmatch(r"[1-9][0-9]{2,8}", vmid) and int(vmid) not in targets)
+        targets[int(vmid)] = (int(runner), node)
+    return targets
+
+
+def policy(db, base, targets):
+    row = db.execute("""SELECT p.node,p.vmid,p.startup,p.idle,p.revision
+        FROM rf_runner_power p JOIN rf_authorized_runners r ON r.id=p.runner
+        WHERE p.runner=? AND p.enabled=1""", (base["runner"],)).fetchone()
+    if not row:
+        return None
+    node, vmid, startup, idle, revision = row
+    if load_targets(targets).get(vmid) != (base["runner"], node):
+        return None
+    require(60 <= startup <= 3600 and 30 <= idle <= 3600)
+    return dict(base, node=node, vmid=vmid, startup_seconds=startup,
+                idle_seconds=idle, revision=revision)
 
 
 class Proxmox:
@@ -96,6 +138,21 @@ def demand(db, cfg):
     """Only turn on a dedicated, enrolled repository runner for planned work.
     Any active lease on it, including a direct job, blocks shutdown.
     """
+    if "revision" in cfg:
+        return db.execute("""
+            SELECT EXISTS(SELECT 1 FROM rf_live_leases WHERE runner_id=:runner),
+                   coalesce((SELECT max(q.id)
+                     FROM rf_run_state q
+                     JOIN rf_targets t ON t.project=q.repo_id AND t.label=q.label
+                     LEFT JOIN rf_release_jobs a ON a.run=q.id
+                     WHERE t.id=:runner AND t.paused=0 AND q.status='queued'
+                       AND (q.target IS NULL OR q.target=:runner)
+                       AND (a.run IS NULL OR a.target=:runner)
+                       AND NOT EXISTS(SELECT 1 FROM rf_deploy_guard d
+                                      WHERE d.run=q.id AND d.until_epoch<=unixepoch())
+                       AND (EXISTS(SELECT 1 FROM rf_ci_jobs j WHERE j.run=q.id)
+                         OR q.target=:runner OR EXISTS(SELECT 1 FROM rf_standalone_runs m WHERE m.run=q.id))),0)
+            """, cfg).fetchone()
     running, queued = db.execute("""
         SELECT EXISTS(SELECT 1 FROM rf_live_leases WHERE runner_id=:runner),
                coalesce((SELECT max(q.id)
@@ -108,7 +165,7 @@ def demand(db, cfg):
     return running, queued
 
 
-def reconcile(db, state, cfg, api, now):
+def reconcile(db, state, cfg, api, now, current=lambda: True):
     """Persist accepted starts. Never take ownership of an already running VM."""
     running, queued = demand(db, cfg)
     if "upid" in state:
@@ -128,7 +185,7 @@ def reconcile(db, state, cfg, api, now):
     if "pid" not in state:
         if not queued or running or queued <= state.get("blocked", 0) or now < state.get("retry", 0):
             return
-        if not api.status():
+        if not api.status() and current() and demand(db, cfg) == (running, queued):
             state["upid"] = api.power("start")
         return
 
@@ -154,11 +211,25 @@ def reconcile(db, state, cfg, api, now):
             state["blocked"] = queued
         return
     # Refresh the lease after the network round trip, before requesting a clean shutdown.
-    if demand(db, cfg) != (running, queued):
+    if not current() or demand(db, cfg) != (running, queued):
         return
     api.power("shutdown")
     state["shutdown_for"] = queued
     state["retry"] = now + 90
+
+
+def reconcile_managed(db, state, base, targets, now, client=Proxmox):
+    """A missing policy or inventory entry relinquishes the VM without a power action."""
+    cfg = policy(db, base, targets)
+    if not cfg:
+        state.clear()
+        return
+    guest = [cfg["node"], cfg["vmid"]]
+    if state.get("guest") != guest:
+        state.clear()
+        state.update(guest=guest, session={})
+    reconcile(db, state["session"], cfg, client(cfg), now,
+              current=lambda: policy(db, base, targets) == cfg)
 
 
 def main():
@@ -166,10 +237,14 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--targets", type=Path, help="Operator inventory for UI-managed power")
     args = parser.parse_args()
-    cfg = config(args.config)
-    api = Proxmox(cfg)
-    key = [cfg[k] for k in ("host", "port", "node", "vmid", "project", "runner", "label")]
+    cfg = config(args.config, args.targets is not None)
+    if args.targets:
+        key = ["managed", cfg["host"], cfg["port"], cfg["runner"]]
+    else:
+        api = Proxmox(cfg)
+        key = [cfg[k] for k in ("host", "port", "node", "vmid", "project", "runner", "label")]
     os.umask(0o077)
     folder = args.state
     folder.mkdir(mode=0o700, exist_ok=True)
@@ -186,13 +261,16 @@ def main():
             state = record["state"]
         while True:
             try:
-                before = state.copy()
+                before = json.dumps(state, sort_keys=True)
                 with contextlib.closing(sqlite3.connect(db_path, uri=True)) as db:
-                    reconcile(db, state, cfg, api, int(time.time()))
+                    if args.targets:
+                        reconcile_managed(db, state, cfg, args.targets, int(time.time()))
+                    else:
+                        reconcile(db, state, cfg, api, int(time.time()))
             except (OSError, sqlite3.Error, http.client.HTTPException, LookupError, TypeError, ValueError) as exc:
                 print("VM reconciliation deferred", type(exc).__name__, file=sys.stderr, flush=True)
             else:
-                if state != before:
+                if json.dumps(state, sort_keys=True) != before:
                     tmp = folder / "state.new"
                     with tmp.open("w") as out:
                         json.dump({"guest": key, "state": state}, out)

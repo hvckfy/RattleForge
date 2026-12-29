@@ -120,7 +120,7 @@ fn component(x:&str,max:usize)->bool{
     !x.is_empty() && x.len()<=max && x.bytes().all(|b|b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-struct Grant {repo:i64,owner:i64,run:i64,attempt:i64,kind:String,platform:String,key:String,release:i64}
+struct Grant {repo:i64,owner:i64,run:i64,attempt:i64,kind:String,platform:String,key:String,release:i64,job:Option<crate::releases::JobGrant>}
 
 pub fn release_auth(s:&State,req:&Request)->Result<(i64,i64,Option<(i64,String,String)>),Error>{
     let token=bearer(req)?;
@@ -132,32 +132,32 @@ pub fn release_auth(s:&State,req:&Request)->Result<(i64,i64,Option<(i64,String,S
         _=>Err(Error::ServiceUnavailable)
     }
 }
-fn authorize_file(s:&State,req:&Request)->Result<(i64,i64),Error>{
+fn authorize_file(s:&State,req:&Request)->Result<(i64,i64,Option<crate::releases::JobGrant>),Error>{
     let (repo,owner,grant)=release_auth(s,req)?;
-    if let Some((_,tag,oid))=grant {
+    if let Some((_,tag,oid))=&grant {
         let rows=db(s)?.query("SELECT 1 FROM rf_releases WHERE repo_id=? AND id=? AND tag=? AND oid=?",
-            &[I(repo),I(number(req,b"release")?),T(tag),T(oid)]).map_err(database)?;
+            &[I(repo),I(number(req,b"release")?),T(tag.clone()),T(oid.clone())]).map_err(database)?;
         if rows.is_empty(){return Err(Error::Forbidden);}
     }
-    Ok((repo,owner))
+    Ok((repo,owner,grant))
 }
 
 fn identify(s:&State,req:&Request,asset:bool)->Result<Grant,Error>{
     let args=req.query_values().map_err(|_|Error::BadRequest)?;
     if asset {
-        let (repo,owner)=if req.header_values(b"Authorization").is_empty() {
+        let (repo,owner,job)=if req.header_values(b"Authorization").is_empty() {
             if header(req,b"Origin")?!=s.origin{return Err(Error::Forbidden);}
             let user=s.access.user(crate::web::session(req)?).map_err(|_|Error::Forbidden)?;
             let project=number(req,b"repo_id")?;
             let rows=db(s)?.query("SELECT p.owner_id FROM rf_visible v JOIN rf_repos p ON p.id=v.id
                 WHERE v.viewer_id=? AND p.id=? AND v.can_write=1",&[I(user.id),I(project)]).map_err(database)?;
             let Some([I(uid)])=rows.first().map(|x|x.as_slice()) else{return Err(Error::Forbidden);};
-            (project,*uid)
+            (project,*uid,None)
         } else {authorize_file(s,req)?};
         let key=value(&args,"name")?;
         if !filename(&key){return Err(Error::BadRequest);}
         return Ok(Grant{repo,owner,run:0,attempt:0,kind:"asset".to_string(),
-            platform:String::new(),key,release:number(req,b"release")?});
+            platform:String::new(),key,job,release:number(req,b"release")?});
     }
     let run=number(req,b"id")?;
     let attempt=number(req,b"attempt")?;
@@ -168,7 +168,7 @@ fn identify(s:&State,req:&Request,asset:bool)->Result<Grant,Error>{
     let key=optional(&args,"key")?;
     if !(kind=="artifact" && platform.is_empty() && key.is_empty() ||
          kind=="cache" && component(&platform,64) && component(&key,129)){return Err(Error::BadRequest);}
-    Ok(Grant{repo,owner,run,attempt,kind,platform,key,release:0})
+    Ok(Grant{repo,owner,run,attempt,kind,platform,key,release:0,job:None})
 }
 
 // Use a strictly increasing sequence, so successive hits in one second
@@ -247,6 +247,10 @@ fn receive(s:&State,req:&Request,reader:&mut BodyReader,g:&Grant,id:i64,size:usi
             ) WHERE bytes>?)",&[I(g.repo),I(s.files.cache_quota)]).map_err(database)?;
     }
     if g.release>0{
+        if current.job.is_some(){
+            let path=forge_git::repo_path(&s.root,g.repo).map_err(|_|Error::Internal)?;
+            crate::releases::check_job(&mut tx,current.job.as_ref(),g.repo,g.release,&path)?;
+        }
         tx.execute("INSERT INTO rf_release_files(release,file,name)
             SELECT r.id,f.id,? FROM rf_releases r JOIN rf_files f ON r.repo_id=f.repo
             WHERE r.id=? AND f.id=? AND (SELECT count(*) FROM rf_release_files WHERE release=r.id)<64",
@@ -370,7 +374,7 @@ pub fn mount(app:&mut App,state:Arc<State>)->io::Result<()>{
         private_download(artifact(&s,repo,number(req,b"run")?))
     })?;
     app.get(b"/api/v1/releases/files",move |req,_|{
-        let (repo,_)=authorize_file(&state,req)?;
+        let (repo,_,_)=authorize_file(&state,req)?;
         let name=value(&req.query_values().map_err(|_|Error::BadRequest)?,"name")?;
         private_download(asset(&state,repo,number(req,b"release")?,&name))
     })?;

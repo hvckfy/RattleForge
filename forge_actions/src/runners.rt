@@ -52,3 +52,55 @@ impl Actions {
         })
     }
 }
+
+/// Non-secret power preferences for a confirmed runner. The operator allowlist
+/// is enforced separately by both the HTTP handler and the power controller.
+pub struct Power {
+    pub revision:i64, pub enabled:bool, pub node:String, pub vmid:i64,
+    pub startup:i64, pub idle:i64,
+}
+
+impl Actions {
+    pub fn power(&self, user:i64, scope:i64, id:i64)->Result<Option<Power>,Error>{
+        use fang_sqlite::Value::{Integer as I,Text as T};
+        self.transaction(|tx|{
+            owner(tx,user,scope)?;
+            let rows=tx.query("SELECT revision,enabled,node,vmid,startup,idle FROM rf_runner_power p
+                JOIN rf_authorized_runners r ON r.id=p.runner WHERE r.repo_id=? AND r.id=?",&[I(scope),I(id)])?;
+            match rows.first().map(|r|r.as_slice()){
+                Some([I(revision),I(enabled),T(node),I(vmid),I(startup),I(idle)])=>
+                    Ok(Some(Power{revision:*revision,enabled:*enabled==1,node:node.clone(),
+                        vmid:*vmid,startup:*startup,idle:*idle})),
+                None=>Ok(None),
+                _=>Err(Error::Database)
+            }
+        })
+    }
+
+    pub fn set_power(&self,user:i64,scope:i64,id:i64,p:&Power)->Result<(),Error>{
+        use fang_sqlite::Value::{Integer as I,Text as T};
+        if !(60..=3600).contains(&p.startup) || !(30..=3600).contains(&p.idle) ||
+            !(100..=999999999).contains(&p.vmid) || p.node.is_empty() || p.node.len()>63 ||
+            !p.node.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'-') ||
+            p.revision<0 || p.revision==i64::MAX {return Err(Error::Invalid);}
+        self.transaction(|tx|{
+            owner(tx,user,scope)?;
+            if tx.query("SELECT 1 FROM rf_authorized_runners WHERE repo_id=? AND id=?",
+                &[I(scope),I(id)])?.is_empty(){return Err(Error::Missing);}
+            if p.enabled && !tx.query("SELECT 1 FROM rf_runner_power WHERE enabled=1 AND vmid=? AND runner<>?",
+                &[I(p.vmid),I(id)])?.is_empty(){return Err(Error::Conflict);}
+            let n=if p.enabled {1}else{0};
+            let params=[I(n),T(p.node.clone()),I(p.vmid),I(p.startup),I(p.idle),I(id)];
+            if p.revision==0 {
+                tx.execute("INSERT OR IGNORE INTO rf_runner_power(enabled,node,vmid,startup,idle,runner,revision)
+                    VALUES(?,?,?,?,?,?,1)",&params)?;
+            } else {
+                let mut args=params.to_vec();
+                args.extend([I(p.revision),I(n),T(p.node.clone()),I(p.vmid)]);
+                tx.execute("UPDATE rf_runner_power SET enabled=?,node=?,vmid=?,startup=?,idle=?,revision=revision+1
+                    WHERE runner=? AND revision=? AND (enabled=0 OR ?=0 OR (node=? AND vmid=?))",&args)?;
+            }
+            changed(tx,Error::Conflict)
+        })
+    }
+}

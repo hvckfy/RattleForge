@@ -8,7 +8,7 @@ use forge_actions as jobs;
 use std::io;
 use std::sync::Arc;
 
-fn failure(e: jobs::Error) -> Error {
+pub(crate) fn failure(e: jobs::Error) -> Error {
     match e {
         jobs::Error::Invalid => Error::UnprocessableContent,
         jobs::Error::Denied => Error::Forbidden,
@@ -57,7 +57,7 @@ fn agent(state: &State, req: &Request, route: &str) -> Reply {
         let allow = match req.query_u64(b"protected").map_err(|_| Error::BadRequest)? {
             None => false, Some(1) => true, _ => return Err(Error::BadRequest),
         };
-        let Some(job) = api.claim_features(token, allow,req.query_u64(b"pipeline").map_err(|_|Error::BadRequest)?==Some(1), req.query_u64(b"multi").map_err(|_|Error::BadRequest)?==Some(1)).map_err(failure)? else { return Ok(Response::no_content()); };
+        let Some(job) = api.claim_capabilities(token, allow,req.query_u64(b"pipeline").map_err(|_|Error::BadRequest)?==Some(1), req.query_u64(b"multi").map_err(|_|Error::BadRequest)?==Some(1), req.query_u64(b"api").map_err(|_|Error::BadRequest)?==Some(1)).map_err(failure)? else { return Ok(Response::no_content()); };
         return Response::json(Status::Ok, encode(&job).map_err(|_| Error::Internal)?)
             .map_err(|_| Error::Internal);
     }
@@ -65,8 +65,16 @@ fn agent(state: &State, req: &Request, route: &str) -> Reply {
     let id = number(req, b"id")?;
     let attempt = number(req, b"attempt")?;
     match route {
-        "/_runner/job-token" => {
-            let wire=api.job_token(token,id,attempt).map_err(failure)?;
+        "/_runner/job-token" | "/_runner/api-token" => {
+            let wire=if route=="/_runner/api-token"{
+                let query=req.query_values().map_err(|_|Error::BadRequest)?;
+                if value(&query,"scope")?!="release"{return Err(Error::BadRequest);}
+                api.release_token(token,id,attempt)
+            }else{
+                let read_only=req.query_u64(b"readonly").map_err(|_|Error::BadRequest)?.unwrap_or(0);
+                if read_only>1{return Err(Error::BadRequest);}
+                api.file_token(token,id,attempt,read_only==1)
+            }.map_err(failure)?;
             let out=JsonWriter::new().string("token",wire.as_bytes()).map_err(|_|Error::Internal)?.finish();
             return Response::json(Status::Ok,out).map_err(|_|Error::Internal);
         }
@@ -107,7 +115,7 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
             Ok(Response::no_content())
         })?;
     }
-    for route in ["/_runner/register", "/_runner/claim", "/_runner/log", "/_runner/job-token", "/_runner/heartbeat", "/_runner/finish"] {
+    for route in ["/_runner/register", "/_runner/claim", "/_runner/log", "/_runner/job-token", "/_runner/api-token", "/_runner/heartbeat", "/_runner/finish"] {
         let shared = state.clone();
         app.post(route.as_bytes(), move |req, _| {
             let mut response = agent(&shared, req, route)?;
@@ -148,6 +156,11 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
         None => (-user, String::from("/runners"), crate::i18n::s(en, "Мои раннеры", "My runners"), crate::i18n::s(en, "Для всех ваших репозиториев, включая закрытые.", "For all your repositories, including private ones.")),
     };
     let query=req.query_values().map_err(|_|Error::BadRequest)?;
+    let power=optional(&query,"power")?;
+    if post && !power.is_empty(){
+        crate::power::save(req,api,user,scope,positive(&power)?)?;
+        return go(&path);
+    }
     let show_inputs=project.is_some() && optional(&query,"tab")?=="inputs";
     let path=if show_inputs {format!("{}?tab=inputs",path)} else {path};
     let target = h(&if project.is_some() { mutation_path(&path, scope) } else { path.clone() });
@@ -221,9 +234,19 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
              "The label selects a queue and slots limit parallel jobs. Enter the code on the runner, then confirm here with the code from its terminal. Each code lasts 10 minutes.")));
     let list = api.runners(user, scope).map_err(failure)?;
     if list.is_empty() { html.push_str(crate::i18n::s(en, "<p>Нет зарегистрированных раннеров.</p>", "<p>No registered runners.</p>")); }
+    let targets=crate::power::inventory();
+    let mut has_power=false;
     for runner in list {
-        html.push_str(&format!(r#"<form method="post" action="{target}" class="item"><input type="hidden" name="id" value="{}">
-<b>{}</b><code>{}</code>"#, runner.id, h(&runner.name), h(&runner.label), target=target));
+        let power=if runner.pending {String::new()}else{
+            crate::power::panel(en,api,user,scope,runner.id,&runner.name,&targets,
+                &if project.is_some(){mutation_path(&path,scope)}else{path.clone()})?
+        };
+        if !power.is_empty(){
+            html.push_str(r#"<div class="vm-row">"#);
+            has_power=true;
+        }
+        html.push_str(&format!(r#"<form method="post" action="{target}" class="item runner-line"><input type="hidden" name="id" value="{}">
+<b>{}</b><code>{}</code><small class="ci-sub">#{0}</small>"#, runner.id, h(&runner.name), h(&runner.label), target=target));
         if runner.pending {
             html.push_str(crate::i18n::s(en, r#"<label>Код с машины<input type="password" name="confirmation" autocomplete="off"></label>
 <button name="action" value="approve">Подтвердить</button>"#, r#"<label>Code from the runner<input type="password" name="confirmation" autocomplete="off"></label>
@@ -239,8 +262,14 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
                 runner.active,runner.slots,action,format!("{} · {}",label,h(&runner.name)),crate::icons::icon(icon),
                 ui_0=s(en,"Занято","In use:"), ui_1=s(en,"из","of")));
         }
-        html.push_str(crate::i18n::s(en, r#"<button name="action" value="revoke">Отключить</button></form>"#, r#"<button name="action" value="revoke">Disconnect</button></form>"#));
+        let disconnect=format!("{} · {}",s(en,"Отключить раннер","Disconnect runner"),h(&runner.name));
+        html.push_str(&format!(r#"<details class="runner-disconnect">
+<summary class="square-action quiet-icon" title="{0}" aria-label="{0}">{1}</summary>
+<div><span>{0}?</span><button class="danger" name="action" value="revoke">{2}</button></div></details></form>"#,
+            disconnect,crate::icons::icon("trash"),s(en,"Отключить","Disconnect")));
+        if !power.is_empty(){html.push_str(&power);html.push_str("</div>");}
     }
+    if has_power {html.push_str(r#"<script src="/power.js" defer></script>"#);}
     if let Some(repo) = project {
         if repo.private {
             let shared = api.shared(user, scope).map_err(failure)?;
@@ -573,7 +602,7 @@ fn pipeline_panel(v:&Viewer,r:&Repo,root:&str,html:&mut String,tab:&str,default:
         html.push_str(&format!(r#"<h2>Actions</h2><form class="row ci-pref" method="post" action="{}">
 <label class="row"><input type="checkbox" name="enabled" value="1"{}>{}</label>
 <button name="op" value="explain">{}</button></form>
-<h2>{}</h2><form method="post" class="row" action="{}"><label>{}<select name="event"><option>api</option><option>webhook</option><option>release</option><option>automation</option></select></label>
+<h2>{}</h2><form method="post" class="row" action="{}"><label>{}<select name="event"><option>api</option><option>webhook</option><option>release</option><option>automation</option><option>refs</option></select></label>
 <button name="op" value="key">{}</button><button name="op" value="revoke">{}</button></form>"#,
             link,if explain{" checked"}else{""},s(en,"Показывать причины пропущенных запусков","Explain skipped runs"),
             s(en,"Сохранить","Save"),s(en,"API и вебхуки","API and webhooks"),link,s(en,"Событие","Event"),

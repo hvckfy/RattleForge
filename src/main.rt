@@ -3,6 +3,7 @@
 // The reverse-proxy and direct HTTPS modes share application routes and limits.
 mod tls;
 mod storage;
+mod power;
 mod automation;
 mod web;
 mod board;

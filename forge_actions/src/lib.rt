@@ -10,6 +10,7 @@ mod pipelines;
 mod vault;
 pub use inputs::{Input, Target};
 mod runners;
+pub use runners::Power;
 mod runs;
 mod schema;
 #[cfg(test)]

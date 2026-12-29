@@ -157,7 +157,7 @@ def running(binary, root, password):
         "PATH": "/usr/bin:/bin", "HOME": str(root), "RF_DATA": str(root), "RF_ORIGIN": ORIGIN,
         "RF_SESSION_KEY": secrets.token_hex(32), "RF_INVITE_KEY": secrets.token_hex(32),
         "RF_GIT_KEY": secrets.token_hex(32), "RF_SECRETS_KEY": secrets.token_hex(32),
-        "RF_MCP_KEY": secrets.token_hex(32),
+        "RF_MCP_KEY": secrets.token_hex(32), "RF_VM_TARGETS": str(root / "power.targets"),
     }
     subprocess.run([binary, "bootstrap", "alice"], check=True, timeout=30, cwd=root,
                    env=dict(env, RF_BOOTSTRAP_PASSWORD=password))
@@ -577,6 +577,8 @@ def actions(owner, member, root):
     owner.request(post_runners, {"action": "approve", "id": runner_id, "confirmation": token}, status=403)
     owner.request(post_runners, {"action": "approve", "id": runner_id, "confirmation": pair["confirmation"]},
                   redirect=runners)
+    from power_cases import check_power
+    check_power(owner, member, root, runners, post_runners, runner_id)
     runner_post("claim", 204, token)
 
     member.request(post_runs, {"branch": "main", "label": "linux"}, redirect=runs + "/1")

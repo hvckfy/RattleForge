@@ -1,0 +1,219 @@
+//! Optional, per-runner power policy. Never accept hostnames or credentials
+//! from a pipeline. Inventory entries belong to the server operator.
+use crate::i18n::s;
+use crate::views::h;
+use fang::{ApplicationError as Error,MultipartError,MultipartLimits,Request};
+use forge_actions::{Actions,Power};
+use std::io::Read;
+
+pub struct Target { runner:i64, node:String, vmid:i64 }
+
+fn number(raw:&str)->Option<i64>{
+    if raw.is_empty() || (raw.len()>1 && raw.starts_with('0')) ||
+        !raw.bytes().all(|c|c.is_ascii_digit()){return None;}
+    raw.parse().ok()
+}
+
+fn inventory_file()->Option<Vec<Target>>{
+    let path=std::env::var("RF_VM_TARGETS").ok()?;
+    if !path.starts_with('/'){return None;}
+    let mut raw=String::new();
+    std::fs::File::open(path).ok()?.take(32769).read_to_string(&mut raw).ok()?;
+    if raw.len()>32768 || !raw.is_ascii(){return None;}
+    let mut list=Vec::<Target>::new();
+    for line in raw.split('\n'){
+        let fields=line.split('#').next()?.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.is_empty(){continue;}
+        let [id,node,vm]=fields.as_slice() else{return None;};
+        let runner=number(id)?;
+        let vmid=number(vm)?;
+        if runner<1 || !(100..=999999999).contains(&vmid) || node.len()>63 ||
+            node.starts_with('-') || node.ends_with('-') || !node.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'-') ||
+            list.len()>=256 || list.iter().any(|t|t.vmid==vmid){return None;}
+        list.push(Target{runner,node:node.to_string(),vmid});
+    }
+    Some(list)
+}
+
+pub fn inventory()->Vec<Target>{inventory_file().unwrap_or_default()}
+
+// A closed, flat subset of YAML. Never expand aliases, tags, or templates.
+fn decode(source:&str,revision:i64)->Option<Power>{
+    if source.len()>2048{return None;}
+    let mut entries=std::collections::BTreeMap::new();
+    for line in source.lines(){
+        let line=line.split('#').next()?.trim();
+        if line.is_empty(){continue;}
+        let (key,value)=line.split_once(':')?;
+        let value=value.trim();
+        let value=value.strip_prefix('"').and_then(|v|v.strip_suffix('"'))
+            .or_else(||value.strip_prefix('\'').and_then(|v|v.strip_suffix('\''))).unwrap_or(value);
+        if entries.insert(key.trim(),value).is_some(){return None;}
+    }
+    if entries.len()!=6 || *entries.get("provider")?!="proxmox"{return None;}
+    Some(Power{revision,enabled:entries.get("enabled")?.parse().ok()?,
+        node:entries.get("node")?.to_string(),vmid:number(entries.get("vmid")?)?,
+        startup:number(entries.get("startup_seconds")?)?,idle:number(entries.get("idle_seconds")?)?})
+}
+
+pub fn save(req:&Request,api:&Actions,user:i64,scope:i64,id:i64)->Result<(),Error>{
+    let mut fields=std::collections::BTreeMap::new();
+    let limits=MultipartLimits{fields:6,files:0,field_bytes:2048,file_bytes:0,total_bytes:8192};
+    let parts=match req.multipart(&limits){
+        Ok(values)=>values.into_iter().map(|p|(p.name,p.data)).collect::<Vec<_>>(),
+        Err(MultipartError::MediaType)=>req.form_pairs().map_err(|_|Error::BadRequest)?,
+        Err(_)=>return Err(Error::BadRequest),
+    };
+    for (name,data) in parts{
+        let key=String::from_utf8(name).map_err(|_|Error::BadRequest)?;
+        let value=String::from_utf8(data).map_err(|_|Error::BadRequest)?;
+        if fields.insert(key,value).is_some(){return Err(Error::BadRequest);}
+    }
+    let get=|key:&str|fields.get(key).map(|s|s.as_str()).ok_or(Error::BadRequest);
+    let integer=|key:&str|number(get(key)?).ok_or(Error::BadRequest);
+    let revision=integer("revision")?;
+    let p=match get("mode")?{
+        "yaml" if fields.len()==3=>decode(get("yaml")?,revision).ok_or(Error::BadRequest)?,
+        "form" if fields.len()==5 || fields.len()==6=>{
+            let (node,vm)=get("target")?.split_once('/').ok_or(Error::BadRequest)?;
+            let enabled=match fields.get("enabled").map(|v|v.as_str()){
+                Some("true") if fields.len()==6=>true,
+                None if fields.len()==5=>false,
+                _=>return Err(Error::BadRequest),
+            };
+            Power{revision,enabled,node:node.to_string(),vmid:number(vm).ok_or(Error::BadRequest)?,
+                startup:integer("startup_seconds")?,idle:integer("idle_seconds")?}
+        },
+        _=>return Err(Error::BadRequest),
+    };
+    if !inventory().iter().any(|t|t.runner==id && t.node==p.node && t.vmid==p.vmid){return Err(Error::Forbidden);}
+    api.set_power(user,scope,id,&p).map_err(crate::actions::failure)
+}
+
+pub fn panel(en:bool,api:&Actions,user:i64,scope:i64,id:i64,name:&str,targets:&[Target],path:&str)->Result<String,Error>{
+    let mut list=targets.iter().filter(|t|t.runner==id);
+    let Some(first)=list.next() else{return Ok(String::new());};
+    let p=api.power(user,scope,id).map_err(crate::actions::failure)?.unwrap_or_else(||
+        Power{revision:0,enabled:false,node:first.node.clone(),vmid:first.vmid,startup:600,idle:120});
+    let mut options=String::new();
+    let mut selected=false;
+    for t in targets.iter().filter(|t|t.runner==id){
+        let current=p.node==t.node && p.vmid==t.vmid;
+        selected|=current;
+        options.push_str(&format!(r#"<option value="{0}/{1}"{2}>{0} · VM {1}</option>"#,
+            h(&t.node),t.vmid,if current{" selected"}else{""}));
+    }
+    let title=format!("{} · {}",s(en,"Питание","Power"),h(name));
+    let checked=if selected && p.enabled{" checked"}else{""};
+    Ok(format!(r#"<details class="vm-tools">
+<summary class="square-action quiet-icon" title="{title}" aria-label="{title}">{gear}</summary>
+<form method="post" enctype="multipart/form-data" class="vm-policy" action="{url}" data-en="{en}">
+<input type="hidden" name="revision" value="{revision}"><input type="hidden" name="mode" value="form">
+<div class="vm-heading"><b>Proxmox VE</b><div class="issue-view" hidden>
+<button type="button" aria-pressed="true" data-mode="form">{visual}</button>
+<button type="button" aria-pressed="false" data-mode="yaml">YAML</button></div></div>
+<fieldset><label class="vm-check"><input name="enabled" type="checkbox" value="true"{checked}>{enable}</label>
+<div class="vm-fields"><label>{vm}<select name="target">{options}</select></label>
+<label>{startup}<input type="number" name="startup_seconds" min="60" max="3600" value="{boot}" required></label>
+<label>{idle}<input type="number" name="idle_seconds" min="30" max="3600" value="{delay}" required></label></div></fieldset>
+<label hidden>YAML<textarea name="yaml" rows="7" spellcheck="false" autocapitalize="off" disabled></textarea></label>
+<p class="ci-sub">{hint}</p><p class="vm-message" role="status"></p><button class="primary">{save}</button>
+</form></details>"#,gear=crate::icons::icon("gear"),
+        url=h(&format!("{}{}power={}",path,if path.contains('?'){"&"}else{"?"},id)),
+        revision=p.revision,visual=s(en,"Конструктор","Builder"),
+        enable=s(en,"Включать по запросу","Start on demand"),
+        vm=s(en,"Виртуальная машина","Virtual machine"),
+        startup=s(en,"Ожидание запуска, с","Startup timeout, s"),boot=p.startup,
+        idle=s(en,"До выключения, с","Idle timeout, s"),delay=p.idle,
+        hint=if !selected{s(en,"Прежняя ВМ недоступна. Сохраните настройки с выключенной автоматикой перед сменой ВМ.",
+            "Previous VM unavailable. Save with automatic power off before changing the VM.")}
+            else{s(en,"Автоматически выключаются только ВМ, которые запустил контроллер.",
+                "Only VMs started by the controller shut down automatically.")},
+        save=s(en,"Сохранить","Save")))
+}
+
+pub const CSS:&str=r#"
+.item.runner-line{flex-wrap:wrap;gap:8px;min-width:0}
+.item.runner-line>span{margin-right:auto}.item.runner-line>.runner-disconnect{margin-left:0}
+.runner-disconnect summary{cursor:pointer;list-style:none}
+.runner-disconnect summary::-webkit-details-marker{display:none}
+.runner-disconnect[open]>summary,.runner-disconnect summary:hover{color:var(--danger);background:var(--hover)}
+.runner-disconnect>div{position:absolute;z-index:3;top:calc(100% + 4px);right:0;width:min(254px,65vw);padding:12px;
+ display:grid;gap:10px;justify-items:start;background:var(--panel);border:1px solid var(--line);border-radius:6px;box-shadow:0 6px 24px #0002}
+.vm-row{position:relative;border-bottom:1px solid var(--line);min-width:0}
+.vm-row>.item{padding-right:48px;min-height:58px;flex-wrap:wrap;border:0;margin:0}
+.vm-row>.vm-tools{position:static;margin:0}
+.vm-tools>summary{position:absolute;top:10px;right:2px;list-style:none;cursor:pointer}
+.vm-tools>summary::-webkit-details-marker{display:none}
+.vm-tools[open]>summary{color:var(--link);background:var(--hover)}
+form.vm-policy{display:grid;gap:14px;max-width:680px;margin:6px 10px 20px}
+@media(max-width:600px){form.vm-policy{margin-inline:0}.vm-row>.item{padding-right:44px}}
+.vm-policy [hidden]{display:none}
+.vm-policy fieldset{margin:0;padding:0;border:0;min-width:0}
+.vm-heading,.vm-policy .vm-check{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.vm-policy .vm-check{font-weight:500;cursor:pointer}
+.vm-heading{justify-content:space-between}
+.vm-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(176px,100%),1fr));gap:12px;margin-top:12px}
+.vm-fields :is(input,select),.vm-policy textarea{width:100%;max-width:none;min-width:0}
+.vm-policy textarea{font:13px/1.6 ui-monospace,monospace}
+.vm-policy p{margin:0}.vm-policy>button{justify-self:start}
+.vm-message{color:var(--danger)}.vm-message:empty{display:none}
+"#;
+
+pub const SCRIPT:&str=r#"
+'use strict';
+for (const form of document.querySelectorAll('.vm-policy')) {
+  const {mode,enabled,target,startup_seconds:boot,idle_seconds:idle,yaml}=form.elements;
+  const builder=form.querySelector('fieldset'), tabs=form.querySelector('.issue-view');
+  const message=form.querySelector('.vm-message'), en=form.dataset.en==='true';
+  const original=enabled.checked ? target.value : null;
+  const error=text=>{message.textContent=text; return false};
+  function parse() {
+    const data=new Map();
+    for (const raw of yaml.value.split('\n')) {
+      const line=raw.split('#')[0].trim();
+      if (!line) continue;
+      const match=/^([a-z_]+)\s*:\s*(['"]?)([a-zA-Z0-9-]+)\2$/.exec(line);
+      if (!match || data.has(match[1])) return false;
+      data.set(match[1], match[3]);
+    }
+    const val=k=>data.get(k), int=(k,min)=>/^[1-9]\d*$/.test(val(k)) && +val(k)>=min && +val(k)<=3600;
+    const id=val('node')+'/'+val('vmid');
+    if (data.size!==6 || val('provider')!=='proxmox' || !['true','false'].includes(val('enabled')) ||
+        ![...target.options].some(o=>o.value===id) || !int('startup_seconds',60) || !int('idle_seconds',30)) return false;
+    enabled.checked=val('enabled')==='true';
+    target.value=id; boot.value=val('startup_seconds'); idle.value=val('idle_seconds');
+    return true;
+  }
+  function valid() {
+    if (mode.value==='yaml' && !parse()) return error(en?
+      'Check YAML fields, allowed VM, startup (60–3600 s) and idle (30–3600 s).':
+      'Проверьте поля YAML, доступную ВМ, время запуска (60–3600 с) и простоя (30–3600 с).');
+    return true;
+  }
+  for(const tab of tabs.querySelectorAll('button')) tab.addEventListener('click',()=>{
+    const next=tab.dataset.mode, editor=next==='yaml';
+    if (mode.value===next || !valid() || !form.reportValidity()) return;
+    if (editor) {
+      const [node,vmid]=target.value.split('/');
+      yaml.value=['provider: proxmox','enabled: '+enabled.checked,'node: '+node,'vmid: '+vmid,
+        'startup_seconds: '+boot.value,'idle_seconds: '+idle.value].join('\n')+'\n';
+    }
+    message.textContent='';
+    mode.value=next;
+    builder.hidden=builder.disabled=editor;
+    yaml.parentElement.hidden=yaml.disabled=!editor;
+    for (const b of tabs.children) b.setAttribute('aria-pressed',String(b===tab));
+  });
+  form.addEventListener('input',()=>{message.textContent=''});
+  form.addEventListener('submit',event=>{
+    if (!valid()) {event.preventDefault(); yaml.focus(); return}
+    if (original && enabled.checked && original!==target.value) {
+      event.preventDefault();
+      error(en?'Turn off automatic power and save before changing the VM.':
+        'Перед сменой ВМ отключите автоматическое питание и сохраните настройки.');
+    }
+  });
+  tabs.hidden=false;
+}
+"#;
