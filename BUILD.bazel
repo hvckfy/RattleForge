@@ -19,4 +19,6 @@ rattle_binary(
     ],
     cc_deps = [],
     proved = False,
+    o3 = True,
+    whole_program = False,
 )

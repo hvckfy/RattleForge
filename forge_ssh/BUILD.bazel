@@ -17,6 +17,8 @@ rattle_binary(
     deps = [":forge_ssh", "@rattle//library/std"],
     cc_deps = [],
     proved = False,
+    o3 = True,
+    whole_program = False,
 )
 
 rattle_test(
