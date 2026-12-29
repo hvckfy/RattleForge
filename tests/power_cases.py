@@ -34,3 +34,45 @@ def check_power(owner, member, root, runners, submit, runner):
         owner.request(endpoint, dict(form, revision=2), status=403)
     finally:
         inventory.unlink()
+
+
+def power_cycle(owner, root, runners, submit, runner):
+    """Run the controller on a live read-only forge database without a real VM."""
+    import sqlite3
+    import sys
+    from contextlib import closing
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci"))
+    from test_vm_controller import FakePVE
+    from vm_controller import reconcile_managed
+
+    inventory = root / 'power.targets'
+    endpoint = submit + '&power=' + runner
+    form = dict(mode='form', revision=2, target='pve2/120', startup_seconds=300, idle_seconds=60)
+    config, state, api = {"runner": int(runner)}, {}, FakePVE()
+    db = (root / "forge.db").as_uri() + "?mode=ro"
+
+    def tick(now):
+        with closing(sqlite3.connect(db, uri=True)) as conn:
+            reconcile_managed(conn, state, config, inventory, now, lambda cfg: api)
+
+    inventory.write_text(f'{runner} pve2 120\n')
+    try:
+        owner.request(endpoint, dict(form, enabled="true"), redirect=runners)
+        tick(0)
+        assert not api.actions
+        yield
+        tick(10)
+        tick(20)
+        assert api.actions == ["start"]
+        yield
+        tick(400)
+        assert api.actions == ["start"]
+        yield
+        tick(459)
+        assert api.actions == ["start"]
+        tick(460)
+        assert api.actions == ["start", "shutdown"]
+        owner.request(endpoint, dict(form, revision=3), redirect=runners)
+    finally:
+        inventory.unlink()

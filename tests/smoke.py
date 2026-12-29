@@ -577,13 +577,17 @@ def actions(owner, member, root):
     owner.request(post_runners, {"action": "approve", "id": runner_id, "confirmation": token}, status=403)
     owner.request(post_runners, {"action": "approve", "id": runner_id, "confirmation": pair["confirmation"]},
                   redirect=runners)
-    from power_cases import check_power
+    from power_cases import check_power, power_cycle
     check_power(owner, member, root, runners, post_runners, runner_id)
+    cycle=power_cycle(owner, root, runners, post_runners, runner_id)
+    next(cycle)  # idle
     runner_post("claim", 204, token)
 
     member.request(post_runs, {"branch": "main", "label": "linux"}, redirect=runs + "/1")
     check("В очереди" in owner.request(runs), "Manual run missing from queue")
+    next(cycle)  # queued
     job = runner_post("claim", 200, token)
+    next(cycle)  # leased
     expected = git(root, "ls-remote", "origin", "refs/heads/main").split()[0].decode()
     check(job == {"id": 1, "attempt": 1, "owner": "alice", "name": "Demo.v1", "branch": "main",
                   "oid": expected, "label": "linux", "env": {}, "secrets": {}}, "Unexpected runner assignment")
@@ -598,6 +602,7 @@ def actions(owner, member, root):
     runner_post("log" + lease + "&offset=0", 204, token, chunk)
     runner_post("log" + lease + f"&offset={len(chunk)}", 204, token, b"Done")
     runner_post("finish" + lease + "&success=1", 204, token)
+    check(next(cycle, "done") == "done", "Controller cycle did not finish")
     runner_post("claim", 204, token)
     page = member.request(runs + "/1")
     check("Успешно" in page and "Сборка &lt;demo&gt;\nDone" in page, "Missing run status or escaped log")
