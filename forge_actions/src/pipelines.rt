@@ -5,6 +5,27 @@ use fang_sqlite::{Connection,Value};
 pub fn install(db:&mut Connection)->Result<(),Error>{
     let mut tx=db.transaction()?;
     for sql in [
+        "CREATE TABLE IF NOT EXISTS rf_standalone_runs(run INTEGER PRIMARY KEY REFERENCES rf_runs(id) ON DELETE CASCADE) STRICT",
+        "CREATE TABLE IF NOT EXISTS rf_release_jobs(run INTEGER PRIMARY KEY REFERENCES rf_runs(id) ON DELETE CASCADE,
+         target INTEGER NOT NULL REFERENCES rf_runners(id)) STRICT",
+        "CREATE TABLE IF NOT EXISTS rf_deploy_guard(run INTEGER PRIMARY KEY REFERENCES rf_runs(id) ON DELETE CASCADE,
+         until_epoch INTEGER NOT NULL) STRICT",
+        "CREATE TABLE IF NOT EXISTS rf_release_tokens(
+         run INTEGER PRIMARY KEY REFERENCES rf_runs(id) ON DELETE CASCADE, attempt INTEGER NOT NULL,
+         runner INTEGER NOT NULL, digest BLOB NOT NULL UNIQUE,
+         FOREIGN KEY(run,attempt) REFERENCES rf_run_attempts(run_id,attempt) ON DELETE CASCADE)",
+        "CREATE TRIGGER IF NOT EXISTS rf_drop_release_token AFTER UPDATE OF state,attempt ON rf_runs
+         WHEN NEW.state!='running' OR OLD.attempt!=NEW.attempt BEGIN
+         DELETE FROM rf_release_tokens WHERE run=NEW.id; END",
+        "CREATE TABLE IF NOT EXISTS rf_runner_power(
+         runner INTEGER PRIMARY KEY REFERENCES rf_runners(id) ON DELETE CASCADE,
+         revision INTEGER NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+         node TEXT NOT NULL,vmid INTEGER NOT NULL CHECK(vmid BETWEEN 100 AND 999999999),
+         startup INTEGER NOT NULL CHECK(startup BETWEEN 60 AND 3600),
+         idle INTEGER NOT NULL CHECK(idle BETWEEN 30 AND 3600)) STRICT",
+        "CREATE UNIQUE INDEX IF NOT EXISTS rf_vm_by_id ON rf_runner_power(vmid) WHERE enabled=1",
+        "CREATE TRIGGER IF NOT EXISTS rf_power_offline AFTER UPDATE OF digest ON rf_runners
+         WHEN NEW.digest IS NULL BEGIN DELETE FROM rf_runner_power WHERE runner=NEW.id; END",
         "CREATE TABLE IF NOT EXISTS rf_input_scopes(
          input INTEGER PRIMARY KEY REFERENCES rf_action_inputs(id) ON DELETE CASCADE,
          owner INTEGER NOT NULL,environment TEXT NOT NULL,name TEXT NOT NULL) STRICT",
@@ -155,7 +176,7 @@ impl Actions {
 
 impl Actions {
     pub fn trigger_key(&self,user:i64,repo:i64,event:&str,revoke:bool)->Result<String,Error>{
-        if repo<=0 || !matches!(event,"api"|"webhook"|"release"|"automation"){return Err(Error::Invalid);}
+        if repo<=0 || !matches!(event,"api"|"webhook"|"release"|"automation"|"refs"){return Err(Error::Invalid);}
         self.transaction(|tx|{
             crate::owner(tx,user,repo)?;
             tx.execute("DELETE FROM rf_ci_keys WHERE repo=? AND event=?",&[Value::Integer(repo),text(event)])?;
@@ -182,7 +203,7 @@ impl Actions {
 impl Actions {
     /// Distinct API keys never inherit the permissions of an incoming workflow trigger.
     pub fn api_grant(&self,token:&str,scope:&str)->Result<(i64,i64),Error>{
-        if !matches!(scope,"automation"|"release"){return Err(Error::Denied);}
+        if !matches!(scope,"automation"|"release"|"refs"){return Err(Error::Denied);}
         let digest=self.digest(token)?;
         self.transaction(|tx|{
             let rows=tx.query("SELECT k.repo,k.owner FROM rf_ci_keys k JOIN rf_repos p

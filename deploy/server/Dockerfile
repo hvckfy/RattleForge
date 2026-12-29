@@ -1,7 +1,7 @@
 FROM debian:trixie-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git passwd python3 python3-yaml tzdata \
+    && apt-get install -y --no-install-recommends openssh-client ca-certificates git passwd python3 python3-yaml tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10002 rattleforge \
     && useradd --uid 10002 --gid 10002 --no-create-home --no-log-init \

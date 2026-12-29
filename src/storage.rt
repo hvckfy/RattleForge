@@ -114,6 +114,26 @@ fn component(x:&str,max:usize)->bool{
 
 struct Grant {repo:i64,owner:i64,run:i64,attempt:i64,kind:String,platform:String,key:String,release:i64}
 
+pub fn release_auth(s:&State,req:&Request)->Result<(i64,i64,Option<(i64,String,String)>),Error>{
+    let token=bearer(req)?;
+    match s.actions.api_grant(token,"release") {
+        Ok((repo,owner))=>Ok((repo,owner,None)),
+        Err(forge_actions::Error::Denied)=>s.actions.release_job(token)
+            .map(|(repo,owner,id,tag,oid)|(repo,owner,Some((id,tag,oid))))
+            .map_err(|_|Error::Forbidden),
+        _=>Err(Error::ServiceUnavailable)
+    }
+}
+fn authorize_file(s:&State,req:&Request)->Result<(i64,i64),Error>{
+    let (repo,owner,grant)=release_auth(s,req)?;
+    if let Some((_,tag,oid))=grant {
+        let rows=db(s)?.query("SELECT 1 FROM rf_releases WHERE repo_id=? AND id=? AND tag=? AND oid=?",
+            &[I(repo),I(number(req,b"release")?),T(tag),T(oid)]).map_err(database)?;
+        if rows.is_empty(){return Err(Error::Forbidden);}
+    }
+    Ok((repo,owner))
+}
+
 fn identify(s:&State,req:&Request,asset:bool)->Result<Grant,Error>{
     let args=req.query_values().map_err(|_|Error::BadRequest)?;
     if asset {
@@ -125,7 +145,7 @@ fn identify(s:&State,req:&Request,asset:bool)->Result<Grant,Error>{
                 WHERE v.viewer_id=? AND p.id=? AND v.can_write=1",&[I(user.id),I(project)]).map_err(database)?;
             let Some([I(uid)])=rows.first().map(|x|x.as_slice()) else{return Err(Error::Forbidden);};
             (project,*uid)
-        } else {s.actions.api_grant(bearer(req)?,"release").map_err(|_|Error::Forbidden)?};
+        } else {authorize_file(s,req)?};
         let key=value(&args,"name")?;
         if !filename(&key){return Err(Error::BadRequest);}
         return Ok(Grant{repo,owner,run:0,attempt:0,kind:"asset".to_string(),
@@ -133,8 +153,9 @@ fn identify(s:&State,req:&Request,asset:bool)->Result<Grant,Error>{
     }
     let run=number(req,b"id")?;
     let attempt=number(req,b"attempt")?;
-    let (repo,owner)=s.actions.transfer_grant(bearer(req)?,run,attempt).map_err(|_|Error::Forbidden)?;
     let kind=value(&args,"kind")?;
+    let (repo,owner)=s.actions.transfer_grant(bearer(req)?,run,attempt,req.method()==b"GET" && kind=="artifact")
+        .map_err(|_|Error::Forbidden)?;
     let platform=optional(&args,"platform")?;
     let key=optional(&args,"key")?;
     if !(kind=="artifact" && platform.is_empty() && key.is_empty() ||
@@ -313,7 +334,7 @@ pub fn mount(app:&mut App,state:Arc<State>)->io::Result<()>{
         private_download(artifact(&s,repo,number(req,b"run")?))
     })?;
     app.get(b"/api/v1/releases/files",move |req,_|{
-        let (repo,_)=state.actions.api_grant(bearer(req)?,"release").map_err(|_|Error::Forbidden)?;
+        let (repo,_)=authorize_file(&state,req)?;
         let name=value(&req.query_values().map_err(|_|Error::BadRequest)?,"name")?;
         private_download(asset(&state,repo,number(req,b"release")?,&name))
     })?;

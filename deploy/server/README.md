@@ -159,7 +159,7 @@ For **systemd**, run these commands from the unpacked server archive. If
 `Environment` and `ReadWritePaths` to match.
 
 ```bash
-apt-get install -y --no-install-recommends git python3 python3-yaml tzdata
+apt-get install -y --no-install-recommends openssh-client git python3 python3-yaml tzdata
 install -d -o root -g root -m 0755 /opt/rattleforge-ci
 install -o root -g root -m 0644 ci/{scheduler,planner,board,housekeeping,vm_controller}.py /opt/rattleforge-ci/
 install -o root -g root -m 0644 deploy/server/rattleforge-actions.service /etc/systemd/system/
