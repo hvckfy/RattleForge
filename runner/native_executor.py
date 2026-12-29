@@ -200,8 +200,16 @@ def environment(config, directory):
     env = {"HOME": home, "TMPDIR": home, "TMP": home, "TEMP": home,
            "PATH": config.get("path", os.environ.get("PATH", os.defpath))}
     if WINDOWS:
-        env.update(SystemRoot=os.environ["SystemRoot"], USERPROFILE=home,
-                   ComSpec=str(Path(os.environ["SystemRoot"]) / "System32/cmd.exe"))
+        system = Path(os.environ["SystemRoot"])
+        # Keep the PowerShell profile and module cache local to the job.
+        # Only pass machine installation paths, never the operator's profile.
+        env.update(SystemRoot=str(system), WINDIR=str(system), USERPROFILE=home,
+                   APPDATA=home, LOCALAPPDATA=home,
+                   PSModulePath=str(system / "System32/WindowsPowerShell/v1.0/Modules"),
+                   ComSpec=str(system / "System32/cmd.exe"))
+        for key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemDrive", "PATHEXT"):
+            if key in os.environ:
+                env[key] = os.environ[key]
     return env
 
 
@@ -502,13 +510,15 @@ def self_test():
         env = environment({}, root)
         git = shutil.which("git", path=env["PATH"])
         require(git and Path(git).is_absolute(), "Git unavailable")
-        deadline = time.monotonic() + 45
+        # A cold Windows PowerShell process can spend tens of seconds
+        # initializing built-in modules on a hosted runner.
+        deadline = time.monotonic() + (90 if WINDOWS else 45)
         try:
             version = run([git, "--version"], root, env, Offline(), deadline, capture=True)
         except Rejected as exc:
             raise Rejected(f"Git self-test: {exc}") from None
         require(version.startswith(b"git version "), "Unexpected Git response")
-        spec = dict(cpu=15, cpus=1, memory=1024, network=True,
+        spec = dict(cpu=60 if WINDOWS else 15, cpus=1, memory=1024, network=True,
                     run="Write-Output 'rf-ready'" if WINDOWS else "printf rf-ready")
         lease = Offline()
         try:

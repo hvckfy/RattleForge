@@ -82,6 +82,17 @@ class ProfileTests(unittest.TestCase):
                                        dict(JOB, pipeline=json.dumps(dict(SCRIPT, tag=True))), 7200)[1],
                          "refs/tags/main")
 
+    def test_windows_module_search_and_home_are_scoped_to_the_worker(self):
+        with patch.object(native, "WINDOWS", True), patch.dict(os.environ, {
+            "SystemRoot": str(self.root / "Windows"), "APPDATA": "private",
+            "PSModulePath": "private", "LOCALAPPDATA": "private", "RF_INTERNAL": "private"
+        }):
+            env = native.environment(BASE, self.root)
+            self.assertEqual(env["APPDATA"], str(self.root))
+            self.assertEqual(env["LOCALAPPDATA"], str(self.root))
+            self.assertEqual(Path(env["PSModulePath"]), self.root / "Windows/System32/WindowsPowerShell/v1.0/Modules")
+            self.assertNotIn("RF_INTERNAL", env)
+
     def test_linux_offline_and_aggregate_limits(self):
         job = dict(JOB, pipeline=json.dumps(dict(SCRIPT, network=False, cpus=2)))
         with patch.object(native.sys, "platform", "linux"), patch.object(native, "WINDOWS", False), \
