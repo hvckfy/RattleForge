@@ -262,7 +262,10 @@ def parse(source, templates=None):
     for name,job in jobs.items():
         check(NAME.fullmatch(job["runner"]) and isinstance(job.get("run"),str) and 0<len(job["run"].encode())<=512 and "\0" not in job["run"],name)
         check(names(job.get("on",[])) and set(job.get("on",[]))<=rules.keys(),"on")
-        check(type(job.get("approval",False)) is bool or job["approval"]=="required","approval")
+        check(type(job.get("approval",False)) is bool or job["approval"] in ("required","trusted"),"approval")
+        if job.get("approval") == "trusted":
+            check("secret" in job and job.get("when","success") == "success",
+                  "trusted requires a success-only deployment with a secret and target")
         check(isinstance(job.get("paths",[]),list) and all(isinstance(v,str) for v in job.get("paths",[])),"paths")
         if "environment" in job:
             check(job["environment"] in doc.get("environments",[]),"unknown environment")
@@ -306,7 +309,10 @@ def plan(doc,event,ref,files=(),target="",action="",params=None,open_pr=False):
         elif "secret" in j and not protected:
             why.append(name+": unprotected tag")
         else:
-            selected[name]={**j,"approval":bool(rule.get("approval") or j.get("approval") or "environment" in j or protected)}
+            # A trusted candidate is still gated. Only the scheduler can
+            # authorize dispatch, and a manual trigger gate takes precedence.
+            gate = rule.get("approval") or j.get("approval") or "environment" in j or protected
+            selected[name]={**j,"approval":"trusted" if gate == "trusted" else bool(gate)}
     while True:
         skip=[n for n,j in selected.items() if not set(j.get("needs",[]))<=selected.keys()]
         if not skip:

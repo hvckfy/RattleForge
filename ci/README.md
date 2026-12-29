@@ -147,7 +147,7 @@ execution by owner approval. It does not prevent Git clients from writing tags.
 Review the exact commit before approval. An environment requires approval too.
 Use either `secret: 4` or `secrets: [4, 8]` for up to eight distinct repository
 secret IDs. Supply `target` (confirmed runner ID) on an environment job restricted
-to `on: [tag]`. Approval is still mandatory. The worker must opt in with
+to `on: [tag]`. Owner approval is the default. The worker must opt in with
 `--allow-secrets` and explicitly allow the input and `refs/tags/TAG` in `input_branches`.
 Secret jobs suppress output and cannot declare a matrix, outputs, artifact or cache transfers. The stock sandbox has no network and a minimal
 BusyBox tree. Jobs use independent snapshots with no shared workspace.
@@ -164,6 +164,66 @@ its operator profile. A job may request up to 604800 CPU seconds per process
 86400 seconds wall time (`timeout`). `network` and an exact Docker `image`
 are optional. The worker controls permission, quotas and available tools.
 Keep benchmark jobs on the isolated Linux adapter.
+
+## Optional preapproved deployments
+
+The operator can preapprove a specific release without clicking **Approve**
+for each run. This requires **both** a job marked `approval: trusted` and an
+independently reviewed, single-use grant. A tag name, merged PR or repository
+file cannot issue a grant. Only a tag job with a secret, a dedicated project
+runner, an environment and `when: success` (the default) is eligible.
+An explicit `approval: true` on the trigger still requires owner review.
+Other jobs keep their own gates, including dependencies on a protected tag.
+
+```yaml
+triggers: {tag: {pattern: "v*"}}
+protected_tags: ["v*"]
+environments: [production]
+jobs:
+  deploy:
+    on: [tag]
+    approval: trusted
+    environment: production
+    runner: dedicated
+    target: 3
+    secrets: [4, 8]
+    run: "sh ci/deploy.sh"
+```
+
+Set `RF_CI_DEPLOY_GRANTS=/etc/rattleforge/deploy.json` in the **scheduler
+service** only. The optional JSON array has at most 128 entries and 64 KiB.
+Use an absolute, root-owned, read-only regular file (e.g. 0440 with a group
+readable by the scheduler), outside `RF_DATA`, with no links. Every parent
+directory must be root-owned and unwritable by group and others. Replace
+the file atomically. Missing or invalid files leave manual review in place.
+
+```json
+[{
+  "repo": 14, "owner": 2, "revision": 7,
+  "policy_sha256": "a39325b3d47ab684cf38b29bbb8beae85465b01016c51a326df97c47895b3893",
+  "ref": "refs/tags/v1.2.0", "oid": "70797e1d5b88398c2f41e5fa08ad7ef2311f56b6",
+  "job": "deploy", "environment": "production",
+  "runner": "dedicated", "target": 3,
+  "secrets": [4, 8], "variables": [9], "expires": 1800000000
+}]
+```
+
+Replace the example values. Check the **full commit ID** independently,
+including the deployment script. For an annotated tag use the peeled commit
+ID. Review `rf_ci.config` for the specified repository, owner and revision.
+`policy_sha256` hashes its exact stored UTF-8 bytes, without adding a trailing
+newline. Use the job's secret IDs in order, and all repository plain variable
+IDs in ascending order (or `[]`). Review their values and the worker profile.
+Use an exact ref and an isolated deployment runner with `--allow-secrets`.
+
+The scheduler rechecks the tag at dispatch. `expires` is a Unix timestamp
+in seconds applying to dispatch. Removing a grant prevents future approvals.
+Cancel an already queued or running job explicitly. Rotating a bound secret
+or changing the plain variables invalidates the run. The database ledger
+`rf_ci_auto_deploy` records the run ID, repository, grant digest and time.
+The same grant cannot authorize a second run, even with a later expiration.
+A failed job retry requires manual review. A lost worker lease can still be
+retried within the original run. Make deployment commands idempotent.
 
 ## Conditions, matrices and finalizers
 

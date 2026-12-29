@@ -1,13 +1,19 @@
 import datetime
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 from planner import cron, matches, parse, plan
-from scheduler import tick
+from scheduler import deployment_grants, parse_grants, tick
 
 RULES="""
 triggers:
@@ -23,6 +29,21 @@ jobs:
   lint: {runner: linux, run: lint}
   build: {runner: docker, needs: [test,lint], run: build}
   deploy: {runner: linux, needs: [build], on: [tag], approval: required, run: deploy}
+"""
+
+DEPLOY = """
+triggers: {tag: {pattern: '**'}}
+environments: [prod]
+protected_tags: ['v*']
+jobs:
+  deploy:
+    runner: dedicated
+    on: [tag]
+    environment: prod
+    approval: trusted
+    secrets: [4,8]
+    target: 3
+    run: "sh deploy.sh"
 """
 
 
@@ -421,6 +442,115 @@ class Cases(unittest.TestCase):
         self.step()
         self.send("approve", 2)
         self.assertEqual(self.statuses(2), {"deploy": "failed"})
+
+    def prepare_deploy(self, policy=DEPLOY):
+        self.db.executescript("""
+        INSERT INTO rf_action_inputs VALUES(4,1,NULL),(8,1,NULL),(9,1,'us');
+        CREATE TABLE rf_targets(id INTEGER PRIMARY KEY,project,label,paused,scope);
+        INSERT INTO rf_targets VALUES(3,1,'dedicated',0,1);
+        """)
+        self.send("apply", policy)
+        self.assertEqual(self.msg(), "Saved")
+        self.git("tag", "-a", "v1", "-m", "release")
+        self.step()
+        self.assertEqual(self.statuses(), {"deploy": "approval"})
+        cfg = self.db.execute("SELECT * FROM rf_ci").fetchone()
+        return dict(repo=1, owner=1, revision=cfg["revision"], job="deploy", environment="prod",
+                    target=3, runner="dedicated", secrets=[4,8], variables=[9],
+                    ref="refs/tags/v1", oid=self.git("rev-parse","HEAD"),
+                    policy_sha256=hashlib.sha256(cfg["config"].encode()).hexdigest(),
+                    expires=int(time.time()) + 600)
+
+    def grant_step(self, grant):
+        with patch("scheduler.deployment_grants", return_value=parse_grants(json.dumps([grant]).encode())):
+            self.step()
+
+    def test_operator_deployment_is_single_use_and_pinned(self):
+        grant = self.prepare_deploy()
+        db = self.db
+        for field, value in (("repo", True), ("owner", 2), ("revision", 1), ("job", "other"),
+                             ("environment", "stage"), ("target", 2), ("runner", "shared"),
+                             ("secrets", [4]), ("variables", []), ("ref", "refs/tags/v*"),
+                             ("ref", "refs/heads/v1"), ("oid", "a"*40), ("policy_sha256","b"*64),
+                             ("expires", 1), ("extra", "ignored")):
+            with self.subTest(field=field):
+                self.grant_step({**grant, field: value})
+                self.assertEqual(self.statuses(), {"deploy":"approval"})
+        db.execute("UPDATE rf_targets SET scope=0")
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(), {"deploy":"approval"})
+        db.execute("UPDATE rf_targets SET scope=1,paused=1")
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(), {"deploy":"approval"})
+        db.execute("UPDATE rf_targets SET paused=0")
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(), {"deploy":"queued"})
+        self.assertEqual(tuple(db.execute("SELECT secret_id,target,oid FROM rf_runs").fetchone()), (4,3,grant["oid"]))
+        self.assertEqual(tuple(db.execute("SELECT run,repo FROM rf_ci_auto_deploy").fetchone()), (1,1))
+        db.execute("UPDATE rf_runs SET state='failed'")
+        self.step()
+        self.send("retry",1)
+        self.grant_step({**grant,"expires":grant["expires"]+600})
+        self.assertEqual(self.statuses(), {"deploy":"approval"})
+        self.git("tag", "-d", "v1")
+        self.step()
+        self.git("tag", "v1")
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(2), {"deploy":"approval"})
+        self.send("approve",2)
+        self.assertEqual(self.statuses(2), {"deploy":"queued"})
+        self.assertEqual(db.execute("SELECT count(*) FROM rf_ci_auto_deploy").fetchone()[0],1)
+
+    def test_auto_deployment_uses_current_tag_and_variable_generations(self):
+        grant = self.prepare_deploy()
+        self.git("commit", "--allow-empty", "-qm", "different")
+        self.git("tag", "-f", "v1")
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(), {"deploy":"approval"})
+        self.assertEqual(self.statuses(2), {"deploy":"approval"})
+        grant["oid"] = self.git("rev-parse","HEAD")
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(2), {"deploy":"queued"})
+        self.db.execute("DELETE FROM rf_action_inputs WHERE id=9")
+        self.assertEqual(self.statuses(2), {"deploy":"cancelled"})
+
+    def test_operator_grant_does_not_override_explicit_manual_gate(self):
+        grant = self.prepare_deploy(DEPLOY.replace("pattern: '**'", "pattern: '**', approval: true"))
+        self.grant_step(grant)
+        self.assertEqual(self.statuses(), {"deploy":"approval"})
+        self.send("approve",1)
+        self.assertEqual(self.statuses(), {"deploy":"queued"})
+        self.assertRaises(ValueError,parse,RULES.replace("approval: required","approval: trusted"))
+        self.assertRaises(ValueError,parse,DEPLOY.replace("target: 3","target: 3\n    when: always"))
+
+    def test_deployment_grants_reject_repository_control_and_bad_records(self):
+        with self.assertRaises(ValueError):
+            parse_grants(b'[{"expires":1,"expires":2}]')
+        with self.assertRaises(ValueError):
+            parse_grants(b'[{"expires":true}]')
+        with self.assertRaises(ValueError):
+            parse_grants(b" "*65537)
+        file = self.root / "grants.json"
+        file.write_text('[{"expires":9999999999}]')
+        with patch.dict(os.environ, RF_CI_DEPLOY_GRANTS=str(file)), patch("scheduler.sys.stderr"):
+            self.assertEqual(deployment_grants(self.root), {})
+            file.unlink()
+            self.assertEqual(deployment_grants(self.root), {})
+
+    def test_operator_file_permissions(self):
+        file = (self.root / "grants.json").resolve()
+        grant = self.prepare_deploy()
+        file.write_text(json.dumps([grant]))
+        directory = SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+        regular = SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o440, st_nlink=1)
+        with patch.dict(os.environ, RF_CI_DEPLOY_GRANTS=str(file)), patch("scheduler.sys.stderr"), \
+                patch.object(Path, "stat", return_value=directory), patch("os.fstat", return_value=regular):
+            for meta, field, setting in ((regular,"st_uid",501), (regular,"st_nlink",2),
+                                         (regular,"st_mode",stat.S_IFREG | 0o640),
+                                         (directory,"st_mode",stat.S_IFDIR | 0o775)):
+                with patch.object(meta, field, setting):
+                    self.assertFalse(deployment_grants(self.repo))
+            self.assertTrue(deployment_grants(self.repo))
 
     def test_large_benchmark_log_final_record_across_chunks(self):
         self.start("""

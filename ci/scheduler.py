@@ -1,10 +1,12 @@
 """One coordinator per RF_DATA directory. No repository code runs here."""
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import statistics
 import subprocess
 import sys
@@ -239,6 +241,102 @@ def job_spec(task):
     return spec
 
 
+def deployment_grants(data):
+    """Optional operator grants. Nothing in RF_DATA can authorize a deployment."""
+    location = os.environ.get("RF_CI_DEPLOY_GRANTS")
+    if not location:
+        return {}
+    try:
+        path = Path(location)
+        check(path.is_absolute() and path.resolve(strict=True) == path
+              and data.resolve() not in path.parents, "grant location")
+        for directory in path.parents:
+            meta = directory.stat()
+            check(meta.st_uid == 0 and not meta.st_mode & 0o022, "grant directory")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            meta = os.fstat(stream.fileno())
+            check(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and meta.st_uid == 0
+                  and not meta.st_mode & 0o222, "grant permissions")
+            raw = stream.read(65537)
+        return parse_grants(raw)
+    except (OSError, ValueError, RecursionError, RuntimeError):
+        print("Invalid RF_CI_DEPLOY_GRANTS. Manual approval required.", file=sys.stderr, flush=True)
+        return {}
+
+
+def parse_grants(raw):
+    def unique(pairs):
+        result = dict(pairs)
+        check(len(result) == len(pairs), "duplicate grant field")
+        return result
+
+    check(len(raw) <= 65536, "grant file too large")
+    records = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    check(type(records) is list and len(records) <= 128, "grant list")
+    grants = {}
+    for record in records:
+        check(type(record) is dict and type(record.get("expires")) is int, "grant expiry")
+        expires = record.pop("expires")
+        key = json.dumps(record, sort_keys=True, allow_nan=False)
+        check(key not in grants, "duplicate grant")
+        grants[key] = expires
+    return grants
+
+
+def authorize_deployment(db, path, cfg, p, data, name):
+    job = data["jobs"][name]
+    if (job["approval"] != "trusted" or job.get("when","success") != "success"
+            or "secret" not in job or p["event"] != "tag" or not data["tag"]
+            or data["historical"] or data["inputs"] or p["pr"]
+            or p["revision"] != cfg["revision"]):
+        return None
+    grants = deployment_grants(path.parent.parent)
+    if not grants:
+        return None
+    repo = cfg["repo"]
+    ref = "refs/tags/" + p["ref"]
+    # Exact comparisons only, including the immutable generations of all
+    # inputs. JSON string comparison distinguishes true from 1, 1.0, etc.
+    variables = [row[0] for row in db.execute("""SELECT id FROM rf_action_inputs
+        WHERE repo_id=? AND plain IS NOT NULL ORDER BY id""", (repo,))]
+    key = json.dumps(dict(
+        repo=repo, owner=cfg["owner"], revision=cfg["revision"],
+        policy_sha256=hashlib.sha256(cfg["config"].encode()).hexdigest(),
+        ref=ref, oid=p["oid"], job=name, environment=job["environment"],
+        target=job["target"], runner=job["runner"], variables=variables,
+        secrets=job.get("secrets", [job["secret"]])), sort_keys=True)
+    if grants.get(key, 0) <= time.time():
+        return None
+    if not db.execute("""SELECT 1 FROM rf_targets t JOIN rf_repos r ON r.id=t.project
+        WHERE t.id=? AND t.project=? AND t.scope=t.project AND t.label=? AND t.paused=0
+        AND r.owner_id=? AND r.ready=1""", (job["target"], repo, job["runner"], cfg["owner"])).fetchone():
+        return None
+    # Ledger writes and dispatch share BEGIN IMMEDIATE. Retrying a job,
+    # recreating a tag or extending the expiry cannot spend the same grant.
+    db.execute("""CREATE TABLE IF NOT EXISTS rf_ci_auto_deploy(
+        run INTEGER PRIMARY KEY,repo INTEGER NOT NULL REFERENCES rf_repos(id) ON DELETE CASCADE,
+        grant_sha256 TEXT NOT NULL UNIQUE,created INTEGER NOT NULL)""")
+    digest = hashlib.sha256(key.encode()).hexdigest()
+    if db.execute("SELECT 1 FROM rf_ci_auto_deploy WHERE grant_sha256=?", (digest,)).fetchone():
+        return None
+    try:
+        head = git(path, "--no-replace-objects", "rev-parse", "--verify", ref+"^{commit}").strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if head != p["oid"].encode() or grants[key] <= time.time():
+        return None
+    # The server resolves ordinary inputs at claim. A change after dispatch
+    # must invalidate the grant, just as rotating a secret invalidates a run.
+    for event, row in (("INSERT", "NEW"), ("DELETE", "OLD"), ("UPDATE", "OLD"), ("UPDATE", "NEW")):
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS rf_ci_auto_variable_{event}_{row}
+            AFTER {event} ON rf_action_inputs WHEN {row}.plain IS NOT NULL BEGIN
+            UPDATE rf_runs SET state='cancelled',lease_until=0
+            WHERE repo_id={row}.repo_id AND state IN ('queued','running')
+                AND id IN (SELECT run FROM rf_ci_auto_deploy WHERE repo={row}.repo_id);
+            END""")
+    return digest
+
+
 def dispatch(db, cfg, p, data, name, bench, states, runs, outputs):
     j = data["jobs"][name]
     repo = cfg["repo"]
@@ -272,6 +370,7 @@ def dispatch(db, cfg, p, data, name, bench, states, runs, outputs):
                        ((rid, source) for source in task["downloads"]))
     if bench.get("job") == name:
         db.execute("INSERT INTO rf_bench_pending(run) VALUES(?)", (rid,))
+    return rid
 
 
 def dependency_state(job, states):
@@ -301,7 +400,7 @@ def pipeline_states(db, pid):
     return {n: state for n, state, _ in rows}, {n: rid for n, _, rid in rows}
 
 
-def advance(db,cfg,doc):
+def advance(db,cfg,doc,path):
     repo = cfg["repo"]
     busy = set()
     pending = db.execute("SELECT id FROM rf_ci_pipes WHERE repo=? AND status IN ('active','approval') ORDER BY id",
@@ -328,13 +427,21 @@ def advance(db,cfg,doc):
             if decision == "waiting":
                 continue
             if decision == "ready":
-                if states[name] == "approval" or active >= doc.get("parallel", 4):
+                if active >= doc.get("parallel", 4):
                     continue
+                grant = None
+                if states[name] == "approval":
+                    grant = authorize_deployment(db, path, cfg, p, data, name)
+                    if grant is None:
+                        continue
                 try:
-                    dispatch(db, cfg, p, data, name, bench, states, runs, outputs)
+                    rid = dispatch(db, cfg, p, data, name, bench, states, runs, outputs)
                 except ValueError:
                     decision = "failed"
                 else:
+                    if grant:
+                        db.execute("""INSERT INTO rf_ci_auto_deploy(run,repo,grant_sha256,created)
+                            VALUES(?,?,?,?)""", (rid, repo, grant, int(time.time())))
                     states[name] = "queued"
                     active += 1
                     continue
@@ -525,7 +632,7 @@ def tick(db,data):
                 if not db.execute("SELECT 1 FROM rf_ci WHERE repo=? AND owner=? AND revision=?",(repo,cfg["owner"],cfg["revision"])).fetchone():
                     continue
                 events(db,cfg,doc,path,datetime.datetime.now(datetime.timezone.utc),current)
-                advance(db,cfg,doc)
+                advance(db,cfg,doc,path)
         except Exception as exc:
             print("Pipeline tick failed",repo,type(exc).__name__,file=sys.stderr,flush=True)
     board.tick(db,data,git)
