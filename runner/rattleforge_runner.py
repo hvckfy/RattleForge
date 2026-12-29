@@ -4,6 +4,7 @@
 import argparse
 import codecs
 import getpass
+import hashlib
 import http.client
 import json
 import os
@@ -402,6 +403,34 @@ def execute(path, job, lease, timeout):
         proc.wait()
 
 
+def benchmark_context(job):
+    """Only public hardware characteristics. Never include a host name or token."""
+    spec = json.loads(job["pipeline"])
+    model = "unknown"
+    try:
+        with open("/proc/cpuinfo", encoding="ascii", errors="replace") as info:
+            for line in info:
+                key, _, value = line.partition(":")
+                if key.strip() == "model name":
+                    model = " ".join(value.split())[:96]
+                    break
+    except OSError:
+        pass
+    system = os.uname()
+    affinity = sorted(os.sched_getaffinity(0)) if hasattr(os,"sched_getaffinity") else []
+    limits = []
+    for key in ("cpu.max", "memory.max"):
+        try:
+            limits.append((Path("/sys/fs/cgroup") / key).read_text(encoding="ascii").strip()[:48])
+        except OSError:
+            limits.append("unknown")
+    # Hash ordinary parameters and placement for equality without displaying their values.
+    parameters = [job["label"], spec["inputs"], job["env"], affinity, limits]
+    stamp = hashlib.sha256(json.dumps(parameters, sort_keys=True).encode()).hexdigest()
+    return {"arch": system.machine, "kernel": system.release[:64], "model": model, "cpus": len(affinity),
+            "memory": spec["memory"], "cpu": spec["cpu"], "match": stamp}
+
+
 def once(client, path, timeout, *, allow_secrets=False, pipelines=False):
     protected_claim = path is not None and allow_secrets
     flags = {"protected": 1} if protected_claim else {}
@@ -427,6 +456,11 @@ def once(client, path, timeout, *, allow_secrets=False, pipelines=False):
             lease.append("Runner channel check passed. No workload executed.\n")
         else:
             execute(path, job, lease, timeout)
+            if not lease.protected and "pipeline" in job and "benchmark" in json.loads(job["pipeline"]):
+                lease.append("\nRF_CONTEXT " + json.dumps(benchmark_context(job)) + "\n")
+    except (ValueError, KeyError, TypeError, RecursionError):
+        lease.finish(False, "Invalid pipeline report")
+        return False
     except JobFailure as error:
         lease.finish(False, str(error))
         return False

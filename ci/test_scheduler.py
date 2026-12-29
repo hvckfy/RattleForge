@@ -38,8 +38,9 @@ class Cases(unittest.TestCase):
         PRAGMA foreign_keys=ON;
         CREATE TABLE rf_repos(id INTEGER PRIMARY KEY,owner_id,ready);
         INSERT INTO rf_repos VALUES(1,1,1);
-        CREATE TABLE rf_pulls(repo_id,number,head_ref,base_ref,merged,head_oid);
-        CREATE TABLE rf_runs(id INTEGER PRIMARY KEY,repo_id,author_id,branch,oid,label,state DEFAULT 'queued',lease_until,secret_id,target);
+        CREATE TABLE rf_pulls(repo_id,number,head_ref,base_ref,merged,head_oid,closed DEFAULT 0);
+        CREATE TABLE rf_runs(id INTEGER PRIMARY KEY,repo_id,author_id,branch,oid,label,state DEFAULT 'queued',lease_until,secret_id,target,attempt DEFAULT 1,runner_id);
+        CREATE TABLE rf_run_attempts(run_id,attempt,runner_id,log);
         CREATE VIEW rf_run_state AS SELECT *,state AS status FROM rf_runs;
         """)
         src=(Path(__file__).parent.parent/"forge_actions/src/pipelines.rt").read_text()
@@ -95,12 +96,66 @@ class Cases(unittest.TestCase):
         self.git("switch","-qc","dev/a")
         self.git("commit","--allow-empty","-qm","change")
         db=self.db
-        db.execute("INSERT INTO rf_pulls VALUES(1,1,'dev/a','main',0,?)",(self.git("rev-parse","HEAD"),))
+        db.execute("INSERT INTO rf_pulls VALUES(1,1,'dev/a','main',0,?,0)",(self.git("rev-parse","HEAD"),))
         self.step()
         self.assertEqual([x[0] for x in db.execute("SELECT event FROM rf_ci_pipes")],["pull_request"])
         self.git("commit","--allow-empty","-qm","change again")
         self.step()
         self.assertEqual(db.execute("SELECT count(*) FROM rf_runs WHERE state='cancelled'").fetchone()[0],2)
+
+    def test_skip(self):
+        self.git("branch","wip")
+        self.step()
+        db=self.db
+        self.assertEqual(db.execute("SELECT reason FROM rf_ci_decisions").fetchone()[0],"ref does not match")
+        db.execute("INSERT INTO rf_ci_preferences VALUES(1,0)")
+        db.execute("INSERT INTO rf_pulls VALUES(1,1,'wip','main',0,?,1)",(self.git("rev-parse","HEAD"),))
+        self.git("branch","wip2")
+        self.step()
+        self.assertEqual(db.execute("SELECT count(*) FROM rf_ci_decisions").fetchone()[0],1)
+        self.assertEqual(db.execute("SELECT count(*) FROM rf_runs").fetchone()[0],0)
+
+    def test_benchmarks(self):
+        cfg="""
+        triggers: {manual: {}}
+        jobs:
+          speed: {runner: linux, run: ./measure}
+          next: {runner: linux, run: build, needs: [speed]}
+        benchmarks:
+          job: speed
+          baseline: main
+          repeats: 3
+          results: test.json
+          on_regression: fail
+          metrics: {rps: {better: higher, tolerance: 2%}}
+        """
+        for bad in ["../test.json","/file.json","a.txt"]:
+            self.assertRaises(ValueError,parse,cfg.replace("test.json",bad))
+        self.send("apply",cfg)
+        self.assertEqual(self.msg(),"Saved")
+        self.git("branch","feature")
+        db=self.db
+        def finish(branch,runner,values,outcome,verdict):
+            self.send("manual",json.dumps({"ref":branch}))
+            rid=db.execute("SELECT max(run) FROM rf_bench_pending").fetchone()[0]
+            self.assertIsNotNone(rid)
+            ctx=dict(model="Test",arch="x86_64",kernel="test",match="a"*64,cpu=180,memory=512,cpus=4)
+            log="".join("RF_SAMPLE "+json.dumps(dict(rps=x))+"\n" for x in values)+"RF_CONTEXT "+json.dumps(ctx)+"\n"
+            db.execute("INSERT INTO rf_run_attempts VALUES(?,1,?,?)",(rid,runner,log))
+            db.execute("UPDATE rf_runs SET state='success',runner_id=? WHERE id=?",(runner,rid))
+            self.step()
+            self.assertEqual(db.execute("SELECT state FROM rf_runs WHERE id=?",(rid,)).fetchone()[0],outcome)
+            self.assertEqual(db.execute("SELECT verdict FROM rf_bench_reports WHERE run=?",(rid,)).fetchone()[0],verdict)
+            self.assertEqual(db.execute("SELECT count(*) FROM rf_bench_pending").fetchone()[0],0)
+            if outcome=="failed":
+                self.assertEqual(db.execute("SELECT max(id) FROM rf_runs").fetchone()[0],rid)
+            db.execute("UPDATE rf_runs SET state='success' WHERE state='queued'")
+            self.step()
+        finish("main",1,[90,100,999],"success","first")
+        finish("feature",1,[98,98,98],"success","ok")
+        finish("feature",1,[97,97,999],"failed","fail")
+        finish("feature",2,[1,1,1],"success","different")
+        finish("feature",1,[1,1],"failed","invalid")
 
     def test_tag(self):
         self.git("tag","v1")

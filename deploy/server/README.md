@@ -145,6 +145,40 @@ systemctl enable --now rattleforge.service
 systemctl status rattleforge.service
 ```
 
+## Actions and board automation
+
+Start one scheduler per data directory after the upgraded server has opened
+the database. It evaluates pipeline rules and board transitions even when
+no runner is connected. Stop the scheduler before replacing the server or
+backing up the database. Keep the two versions in sync on each upgrade.
+See the [Actions guide](../../docs/actions.md) and
+[scheduler reference](../../ci/README.md).
+
+For **systemd**, run these commands from the unpacked server archive. If
+`RF_DATA` differs from the default, update both the scheduler unit's
+`Environment` and `ReadWritePaths` to match.
+
+```bash
+apt-get install -y --no-install-recommends git python3 python3-yaml tzdata
+install -d -o root -g root -m 0755 /opt/rattleforge-ci
+install -o root -g root -m 0644 ci/{scheduler,planner,board}.py /opt/rattleforge-ci/
+install -o root -g root -m 0644 deploy/server/rattleforge-actions.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable rattleforge-actions.service
+systemctl restart rattleforge-actions.service
+```
+
+For **Docker**, reuse the server image and its data mount. The scheduler
+does not need the TLS key or the server environment file.
+
+```bash
+docker run -d --name rattleforge-actions --restart unless-stopped \
+  --network none --cap-drop ALL --security-opt no-new-privileges=true \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+  --mount type=bind,src=/var/lib/rattleforge,dst=/var/lib/rattleforge \
+  --entrypoint /usr/bin/python3 rattleforge:pilot -EsB /opt/rattleforge-ci/scheduler.py
+```
+
 ## Pilot checks and backups
 
 1. Open `/login` at the configured HTTPS origin. Confirm that the certificate

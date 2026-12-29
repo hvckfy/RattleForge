@@ -1,5 +1,6 @@
 """Pure rules shared by the scheduler and the Actions simulator."""
 import json
+import math
 import re
 from zoneinfo import ZoneInfo
 import yaml
@@ -7,6 +8,7 @@ import yaml
 EVENTS = {"push", "pull_request", "tag", "schedule", "manual", "api", "webhook", "pipeline"}
 NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 PARAM = re.compile(r"[A-Z][A-Z0-9_]{0,47}")
+REPORT_FILE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}\.json")
 
 
 def check(ok, message):
@@ -71,6 +73,33 @@ def cron(expr, now):
     return result[0] and result[1] and day and result[3]
 
 
+def benchmark_config(bench, jobs):
+    check(isinstance(bench, dict) and set(bench) <= {
+        "job", "baseline", "results", "repeats", "metrics", "on_regression"
+    }, "invalid benchmarks settings")
+    if "job" not in bench and len(jobs) == 1:
+        bench["job"] = next(iter(jobs))
+    name = bench.get("job")
+    check(isinstance(name, str) and name in jobs and "secret" not in jobs[name],
+          "benchmarks.job must name one unprotected job")
+    check(type(bench.get("repeats", 1)) is int and 1 <= bench.get("repeats", 1) <= 15, "benchmarks.repeats")
+    check(bench.get("on_regression", "warn") in ("warn", "fail"), "benchmarks.on_regression")
+    check(isinstance(bench.get("baseline"), str) and 1 <= len(bench["baseline"]) <= 200
+          and not any(ord(c) < 33 for c in bench["baseline"]), "benchmarks.baseline")
+    check(isinstance(bench.get("results"), str) and REPORT_FILE.fullmatch(bench["results"]), "benchmarks.results")
+    metrics = bench.get("metrics")
+    check(isinstance(metrics, dict) and 1 <= len(metrics) <= 16 and names(list(metrics)), "benchmarks.metrics")
+    for metric, rule in metrics.items():
+        check(isinstance(rule, dict) and set(rule) <= {"better", "tolerance", "unit"}
+              and rule.get("better") in ("higher", "lower"), metric)
+        check(isinstance(rule.get("unit", ""), str) and len(rule.get("unit", "")) <= 16, metric)
+        tolerance = rule.get("tolerance", 0)
+        if isinstance(tolerance, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?%", tolerance):
+            tolerance = float(tolerance[:-1])
+        check(type(tolerance) in (float, int) and 0 <= tolerance <= 100 and math.isfinite(tolerance), metric)
+        rule["tolerance"] = tolerance
+
+
 def parse(source, templates=None):
     check(len(source.encode()) <= 16384, "configuration too large")
     doc = yaml.load(source, Loader=Strict)
@@ -79,7 +108,7 @@ def parse(source, templates=None):
         key = doc.pop("extends")
         check(isinstance(key,str) and key in (templates or {}), "unknown template")
         doc = {**templates[key], **doc}
-    check(set(doc) <= {"triggers","jobs","required","parallel","cancel_stale","prefer_pr","protected_tags","environments"}, "unknown setting")
+    check(set(doc) <= {"triggers","jobs","required","parallel","cancel_stale","prefer_pr","protected_tags","environments","benchmarks"}, "unknown setting")
     rules, jobs = doc["triggers"], doc["jobs"]
     check(isinstance(rules,dict) and rules and set(rules)<=EVENTS, "invalid triggers")
     check(isinstance(jobs,dict) and 1<=len(jobs)<=32 and names(list(jobs)), "invalid jobs")
@@ -122,6 +151,8 @@ def parse(source, templates=None):
     for _ in jobs:
         done.update(n for n,j in jobs.items() if set(j.get("needs",[]))<=done)
     check(len(done)==len(jobs),"dependency cycle")
+    if "benchmarks" in doc:
+        benchmark_config(doc["benchmarks"], jobs)
     return doc
 
 

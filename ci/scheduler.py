@@ -5,12 +5,14 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import statistics
 import subprocess
 import sys
 import re
 import time
 from zoneinfo import ZoneInfo
 from planner import check, cron, parse, plan
+import board
 
 
 def git(path,*args):
@@ -23,7 +25,7 @@ def snapshot(path,db,repo):
         key,oid,peeled=line.split(" ")
         refs[key[5:]]=peeled or oid
     prs={str(n):[head,base,merged,oid] for n,head,base,merged,oid in db.execute(
-        "SELECT number,head_ref,base_ref,merged,head_oid FROM rf_pulls WHERE repo_id=?",(repo,))}
+        "SELECT number,head_ref,base_ref,merged,head_oid FROM rf_pulls WHERE repo_id=? AND closed=0",(repo,))}
     return dict(refs=refs,prs=prs)
 
 
@@ -33,9 +35,21 @@ def files(path,old,oid):
 
 
 def stop(db,pid):
-    db.execute("""UPDATE rf_runs SET state='cancelled',lease_until=0 WHERE state IN ('running','queued')
+    db.execute("""UPDATE rf_runs SET state='cancelled',lease_until=0 WHERE (state IN ('running','queued')
+        OR (state='success' AND id IN (SELECT run FROM rf_bench_pending)))
         AND id IN (SELECT run FROM rf_ci_jobs WHERE pipe=?)""",(pid,))
     db.execute("UPDATE rf_ci_pipes SET status='cancelled' WHERE id=?",(pid,))
+    db.execute("DELETE FROM rf_bench_pending WHERE run IN (SELECT run FROM rf_ci_jobs WHERE pipe=?)",(pid,))
+
+
+def record_skip(db,cfg,event,ref,oid,why):
+    repo=cfg["repo"]
+    if db.execute("SELECT 1 FROM rf_ci_preferences WHERE repo=? AND explain=0",(repo,)).fetchone():
+        return
+    db.execute("INSERT INTO rf_ci_decisions(repo,revision,event,ref,oid,reason) VALUES(?,?,?,?,?,?)",
+               (repo,cfg["revision"],event,ref,oid,"; ".join(why)[:300]))
+    db.execute("""DELETE FROM rf_ci_decisions WHERE repo=? AND id NOT IN
+        (SELECT id FROM rf_ci_decisions WHERE repo=? ORDER BY id DESC LIMIT 100)""",(repo,repo))
 
 
 def create(db,cfg,doc,event,ref,oid,changes=(),pr=0,target="",action="",params=None,covered=False,tag=False,historical=False):
@@ -46,17 +60,117 @@ def create(db,cfg,doc,event,ref,oid,changes=(),pr=0,target="",action="",params=N
              ((event='push' AND (?=0 OR ?=1)) OR (event='pull_request' AND pr=?)) AND status IN ('active','approval')""",(repo,ref,pr,int(doc.get("prefer_pr",True)),pr)).fetchall():
             stop(db,pid)
     if not selected:
+        if event in ("push","pull_request","tag","schedule"):
+            record_skip(db,cfg,event,ref,oid,why)
         return False
     payload=json.dumps(dict(jobs=selected,inputs=params or {},historical=historical,tag=event=="tag" or tag))
     pid=db.execute("""INSERT INTO rf_ci_pipes(repo,revision,event,ref,oid,pr,plan,status)
         VALUES(?,?,?,?,?,?,?,'active')""",(repo,cfg["revision"],event,ref,oid,pr,payload)).lastrowid
     for name,j in selected.items():
-        spec=json.dumps(dict(run=j["run"],historical=historical,tag=event=="tag" or tag,inputs=params or {},
-                         cpu=j.get("cpu",180),memory=j.get("memory",512),timeout=j.get("timeout",300)),ensure_ascii=False)
+        task=dict(run=j["run"],historical=historical,tag=event=="tag" or tag,inputs=params or {},
+                  cpu=j.get("cpu",180),memory=j.get("memory",512),timeout=j.get("timeout",300))
+        bench=doc.get("benchmarks",{})
+        if bench.get("job")==name:
+            task["benchmark"]={"results":bench["results"],"repeats":bench.get("repeats",1)}
+        spec=json.dumps(task,ensure_ascii=False)
         check(len(json.dumps(spec))<3000,"job payload too large")
         db.execute("INSERT INTO rf_ci_jobs(pipe,name,spec,status) VALUES(?,?,?,?)",
                    (pid,name,spec,"approval" if j["approval"] else "waiting"))
     return True
+
+
+def read_samples(log,bench,runner):
+    lines=log.rstrip().split("\n")
+    check(lines[-1].startswith("RF_CONTEXT ") and len(lines[-1])<=1024,"missing context")
+    ctx=json.loads(lines.pop()[11:])
+    check(type(ctx) is dict and set(ctx)=={"model","arch","kernel","match","cpus","cpu","memory"},"context")
+    for key in ("model","arch","kernel","match"):
+        check(type(ctx[key]) is str and 0<len(ctx[key])<=96 and ctx[key].isprintable(),"metadata")
+    for key in ("cpus","cpu","memory"):
+        check(type(ctx[key]) is int and 1<=ctx[key]<=65536,"capacity")
+    check(re.fullmatch("[a-f0-9]{64}",ctx["match"]),"parameters")
+    samples=[]
+    for line in lines:
+        check(not line.startswith("RF_CONTEXT "),"duplicate context")
+        if line.startswith("RF_SAMPLE "):
+            check(len(line)<=4096,"sample too large")
+            sample=json.loads(line[10:])
+            check(type(sample) is dict and sample.keys()==bench["metrics"].keys(),"metrics")
+            for value in sample.values():
+                check(type(value) in (float,int) and (value==0 or 1e-30<=value<=1e30),"bad measurement")
+            samples.append(sample)
+    check(len(samples)==bench.get("repeats",1),"missing sample")
+    machine=f'#{runner} · {ctx["model"]} · {ctx["arch"]} · {ctx["cpus"]} CPU · {ctx["memory"]} MiB · {ctx["kernel"]}'
+    return samples,machine,json.dumps([runner,ctx],sort_keys=True)
+
+
+def spark(values):
+    if len(values)<2:
+        return ""
+    lo,hi=min(values),max(values)
+    return "".join("▁▂▃▄▅▆▇█"[round((v-lo)/(hi-lo)*7)] for v in values) if hi>lo else "▄"*len(values)
+
+
+def evaluate(db,p,data,bench,states):
+    """Finalize the last successful attempt before releasing dependent jobs."""
+    job=bench["job"]
+    if states.get(job) not in ("success","failed","cancelled"):
+        return
+    row=db.execute("""SELECT q.id,q.runner_id,a.log FROM rf_ci_jobs j JOIN rf_runs q ON q.id=j.run
+        JOIN rf_bench_pending b ON b.run=q.id LEFT JOIN rf_run_attempts a
+        ON a.run_id=q.id AND a.attempt=q.attempt AND a.runner_id=q.runner_id
+        WHERE j.pipe=? AND j.name=? AND q.secret_id IS NULL""",(p["id"],job)).fetchone()
+    if row is None:
+        return
+    rid,runner,log=row
+    db.execute("DELETE FROM rf_bench_pending WHERE run=?",(rid,))
+    if states[job]!="success":
+        return
+    base=bench["baseline"]
+    previous=None
+    values=[]
+    try:
+        samples,machine,context=read_samples(log or "",bench,runner)
+    except (ValueError,TypeError,KeyError,RecursionError,OverflowError):
+        samples,machine,context,verdict=[],"","","invalid"
+    else:
+        # A tag or a historical replay named like a branch must never set its baseline.
+        prior=db.execute("""SELECT b.run,b.context,b.samples FROM rf_bench_reports b JOIN rf_runs r ON r.id=b.run
+            WHERE b.repo=? AND b.revision=? AND b.job=? AND b.ref=? AND b.run<?
+            AND b.event NOT IN ('tag','historical','pull_request') AND r.state='success'
+            ORDER BY b.run DESC LIMIT 10""",(p["repo"],p["revision"],job,base,rid)).fetchall()
+        verdict="first" if not prior else "different"
+        history=[]
+        if prior and prior[0][1]==context and json.loads(context)[1]["model"]!="unknown":
+            verdict="ok"
+            previous=prior[0][0]
+            history=[json.loads(s) for _,ctx,s in reversed(prior) if ctx==context]
+        for name,rule in bench["metrics"].items():
+            medians=[statistics.median(s[name] for s in batch) for batch in history+[samples]]
+            now=medians[-1]
+            delta=old=""
+            worse=False
+            if history:
+                before=medians[-2]
+                old=f"{before:.8g}"
+                if before:
+                    delta=f"{(now-before)*100/before:+.2f}%"
+                elif not now:
+                    delta="0%"
+                loss=now-before if rule["better"]=="lower" else before-now
+                worse=loss>before*rule["tolerance"]/100
+                if worse:
+                    verdict=bench.get("on_regression","warn")
+            values.append((rid,name,rule.get("unit",""),rule["better"],str(rule["tolerance"]),
+                           f"{now:.8g}",old,delta,int(worse),spark(medians)))
+    event="tag" if data["tag"] else "historical" if data["historical"] else p["event"]
+    db.execute("INSERT INTO rf_bench_reports VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (rid,p["repo"],p["revision"],job,p["ref"],p["oid"],event,context,machine,base,previous,
+                verdict,json.dumps(samples),len(samples)))
+    db.executemany("INSERT INTO rf_bench_values VALUES(?,?,?,?,?,?,?,?,?,?)",values)
+    if verdict in ("invalid","fail"):
+        db.execute("UPDATE rf_runs SET state='failed' WHERE id=?",(rid,))
+        states[job]="failed"
 
 
 def advance(db,cfg,doc):
@@ -66,6 +180,8 @@ def advance(db,cfg,doc):
         data=json.loads(p["plan"])
         states=dict(db.execute("""SELECT j.name,coalesce(r.status,j.status) FROM rf_ci_jobs j
             LEFT JOIN rf_run_state r ON j.run=r.id WHERE j.pipe=?""",(pid,)))
+        if "benchmarks" in doc:
+            evaluate(db,p,data,doc["benchmarks"],states)
         active=sum(v in ("queued","running") for v in states.values())
         for name,j in data["jobs"].items():
             if states[name]!="waiting" or active>=doc.get("parallel",4):
@@ -81,6 +197,8 @@ def advance(db,cfg,doc):
             rid=db.execute("""INSERT INTO rf_runs(repo_id,author_id,branch,oid,label,secret_id,target)
                  VALUES(?,?,?,?,?,?,?)""",(repo,cfg["owner"],p["ref"],p["oid"],j["runner"],j.get("secret"),j.get("target"))).lastrowid
             db.execute("UPDATE rf_ci_jobs SET run=? WHERE pipe=? AND name=?",(rid,pid,name))
+            if doc.get("benchmarks",{}).get("job")==name:
+                db.execute("INSERT INTO rf_bench_pending(run) VALUES(?)",(rid,))
             states[name]="queued"
             active+=1
         status=("active" if active else "failed" if {"failed","cancelled"}&set(states.values())
@@ -101,7 +219,7 @@ def events(db,cfg,doc,path,now,current):
         key="heads/"+head
         oid=refs.get(key,original)
         if merged:
-            if not before or not before[2]:
+            if (not before or not before[2]) and "heads/"+base in refs:
                 create(db,cfg,doc,"pull_request",base,refs["heads/"+base],pr=int(n),target=base,action="merged")
             continue
         if key not in refs or "heads/"+base not in refs:
@@ -119,6 +237,7 @@ def events(db,cfg,doc,path,now,current):
             continue
         kind,ref=key.split("/",1)
         if ref in covered and kind=="heads" and doc.get("prefer_pr",True):
+            record_skip(db,cfg,"push",ref,oid,["covered by PR"])
             continue
         create(db,cfg,doc,"tag" if kind=="tags" else "push",ref,oid,files(path,old.get(key),oid))
     rule=doc["triggers"].get("schedule")
@@ -244,6 +363,7 @@ def tick(db,data):
                 advance(db,cfg,doc)
         except Exception as exc:
             print("Pipeline tick failed",repo,type(exc).__name__,file=sys.stderr,flush=True)
+    board.tick(db,data,git)
 
 
 def main():

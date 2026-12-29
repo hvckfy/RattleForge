@@ -11,4 +11,5 @@ docs/licenses/**
 !ci/
 ci/**
 !ci/planner.py
+!ci/board.py
 !ci/scheduler.py

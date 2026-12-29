@@ -55,7 +55,9 @@ impl Actions {
     pub fn runs(&self, viewer: i64, repo: i64) -> Result<Vec<Run>, Error> {
         self.transaction(|tx| {
             access(tx, viewer, repo, false)?;
-            let rows = tx.query("SELECT q.id,q.branch,q.oid,q.label,u.name,q.status,q.attempt,coalesce(r.name,'')
+            let rows = tx.query("SELECT q.id,q.branch,q.oid,q.label,u.name,
+                CASE WHEN q.status='success' AND EXISTS(SELECT 1 FROM rf_bench_pending b WHERE b.run=q.id)
+                    THEN 'running' ELSE q.status END,q.attempt,coalesce(r.name,'')
                 FROM rf_run_state q JOIN rf_users u ON u.id=q.author_id LEFT JOIN rf_runners r ON r.id=q.runner_id
                 WHERE q.repo_id=? ORDER BY q.id DESC LIMIT 100", &[Value::Integer(repo)])?;
             let mut result = Vec::new();
@@ -68,7 +70,9 @@ impl Actions {
         if id <= 0 { return Err(Error::Invalid); }
         self.transaction(|tx| {
             access(tx, viewer, repo, false)?;
-            let rows = tx.query("SELECT q.id,q.branch,q.oid,q.label,u.name,q.status,q.attempt,coalesce(r.name,'')
+            let rows = tx.query("SELECT q.id,q.branch,q.oid,q.label,u.name,
+                CASE WHEN q.status='success' AND EXISTS(SELECT 1 FROM rf_bench_pending b WHERE b.run=q.id)
+                    THEN 'running' ELSE q.status END,q.attempt,coalesce(r.name,'')
                 FROM rf_run_state q JOIN rf_users u ON u.id=q.author_id LEFT JOIN rf_runners r ON r.id=q.runner_id
                 WHERE q.repo_id=? AND q.id=?", &[Value::Integer(repo), Value::Integer(id)])?;
             let mut run = decode(first(&rows, Error::Missing)?)?;

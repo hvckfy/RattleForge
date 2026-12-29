@@ -7,9 +7,9 @@ RUN apt-get update \
     && useradd --uid 10002 --gid 10002 --no-create-home --no-log-init \
         --home-dir /var/lib/rattleforge --shell /usr/sbin/nologin rattleforge \
     && install -d -m 0700 -o 10002 -g 10002 /var/lib/rattleforge /var/lib/rattleforge/repos \
-    && install -d -m 0755 /etc/rattleforge /etc/rattleforge/tls
+    && install -d -m 0755 /etc/rattleforge /etc/rattleforge/tls /opt/rattleforge-ci
 
-COPY --chmod=0644 ci/planner.py ci/scheduler.py /opt/rattleforge-ci/
+COPY --chmod=0644 ci/planner.py ci/scheduler.py ci/board.py /opt/rattleforge-ci/
 COPY --chmod=0755 bin/rattleforge /usr/local/bin/rattleforge
 COPY --chmod=0755 bin/rattleforge_ssh /usr/local/bin/rattleforge_ssh
 

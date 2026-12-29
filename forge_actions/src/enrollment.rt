@@ -69,6 +69,14 @@ pub(crate) fn cleanup(tx: &mut Transaction<'_>) -> Result<(), Error> {
 }
 
 impl Actions {
+    pub fn unused_codes(&self,viewer:i64,repo:i64)->Result<i64,Error>{
+        self.transaction(|tx|{
+            owner(tx,viewer,repo)?;
+            crate::integer(&tx.query("SELECT count(*) FROM rf_runner_invites WHERE repo_id=? AND expires>unixepoch()",
+                &[Value::Integer(repo)])?)
+        })
+    }
+
     /// Scope, label, and slots come from the owner, never the worker.
     pub fn invite(&self, viewer: i64, repo: i64, label: &str, slots: i64) -> Result<String, Error> {
         if !valid_name(label) || slots < 1 || slots > MAX_SLOTS { return Err(Error::Invalid); }

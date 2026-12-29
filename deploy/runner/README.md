@@ -98,8 +98,11 @@ docker run --rm --init --name rattleforge-runner --read-only --cap-drop ALL \
   --mount type=bind,src=/srv/rattleforge-runner/executor.json,dst=/etc/rattleforge-runner/executor.json,readonly \
   rattleforge-runner:local --origin https://forge.example \
   --token-file /var/lib/rattleforge-runner/token.json \
-  run --executor /opt/rattleforge-runner/linux_executor.py
+  run --pipelines --executor /opt/rattleforge-runner/linux_executor.py
 ```
+
+The bundled executor accepts pipeline jobs, including benchmark reports.
+Omit `--pipelines` for a worker dedicated to manual workflow jobs.
 
 Many container security profiles block the namespace or mount operations
 Bubblewrap needs. Check the runtime on a disposable worker before enrolling

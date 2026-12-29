@@ -1,3 +1,4 @@
+use crate::i18n::s;
 use crate::views::{base, h, mutation_path, page as render, secret};
 use crate::web::{Reply, Viewer, go, optional, param, value};
 use crate::State;
@@ -137,21 +138,22 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
         },
         None => (-user, String::from("/runners"), crate::i18n::s(en, "Мои раннеры", "My runners"), crate::i18n::s(en, "Для всех ваших репозиториев, включая закрытые.", "For all your repositories, including private ones.")),
     };
+    let query=req.query_values().map_err(|_|Error::BadRequest)?;
+    let show_inputs=project.is_some() && optional(&query,"tab")?=="inputs";
+    let path=if show_inputs {format!("{}?tab=inputs",path)} else {path};
     let target = h(&if project.is_some() { mutation_path(&path, scope) } else { path.clone() });
-    let mut html = format!(r#"<h1>{}</h1><p>{} {ui_0}</p>
-<h2>{ui_1}</h2><p>{ui_2}</p>
-<form class="row" method="post" action="{target}">
-<label>{ui_3}<input name="label" value="linux" maxlength="64" required></label>
-<label>{ui_4}<input type="number" name="slots" min="1" max="16" value="1" required></label>
-<button name="action" value="invite" class="primary">{ui_5}</button>
-<button name="action" value="invalidate">{ui_6}</button></form>"#, title, caption, target=target, ui_0=crate::i18n::s(en,"Метка определяет очередь, слоты ограничивают число одновременных заданий.","Labels select a queue; slots set the number of concurrent jobs."), ui_1=crate::i18n::s(en,"Подключить раннер","Connect a runner"), ui_2=crate::i18n::s(en,"Передайте одноразовый код на нужную машину. После регистрации введите код подтверждения из её терминала. Каждый код действует 10 минут.","Enter the one-use code on the intended machine. After registration enter the confirmation code from its terminal here. Each code lasts ten minutes."), ui_3=crate::i18n::s(en,"Метка","Label"), ui_4=crate::i18n::s(en,"Слоты","Slots"), ui_5=crate::i18n::s(en,"Получить код подключения","Get enrollment code"), ui_6=crate::i18n::s(en,"Отозвать неиспользованные коды","Revoke unused codes"));
+    let mut html=String::new();
+    if let Some(repo)=project {
+        html.push_str(&crate::settings::repo_tabs(en,repo,if show_inputs {"inputs"}else{"runners"}));
+    }
+    let mut issued=String::new();
     if post {
         let form = req.form_values().map_err(|_| Error::BadRequest)?;
         let action = value(&form, "action")?;
         if action == "invite" {
             let code = api.invite(user, scope, &value(&form, "label")?, positive(&value(&form, "slots")?)?)
                 .map_err(failure)?;
-            html.push_str(&secret(crate::i18n::s(en, "Одноразовый код подключения", "One-use enrollment code"), &code));
+            issued=secret(s(en, "Одноразовый код подключения", "One-use enrollment code"), &code);
         } else {
             match action.as_str() {
                 "invalidate" => api.cancel_invites(user, scope).map_err(failure)?,
@@ -172,6 +174,34 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
             return go(&path);
         }
     }
+    if show_inputs {
+        inputs(en, &mut html, api, user, scope, &target)?;
+        return render(v,project,s(en,"Переменные и секреты","Variables and secrets"),&html);
+    }
+    let count=api.unused_codes(user,scope).map_err(failure)?;
+    let invite=s(en,"Получить код подключения","Get enrollment code");
+    let revoke=s(en,"Отозвать неиспользованные коды","Revoke unused codes");
+    html.push_str(&format!(r#"<h1>{}</h1><p class="ci-sub">{}</p>
+<div class="ci-enroll"><form class="row" method="post" action="{}">
+<label>{}<input name="label" value="linux" maxlength="64" required></label>
+<label>{}<input type="number" name="slots" min="1" max="16" value="1" required></label>
+<button name="action" value="invite" class="primary ci-icon" title="{}" aria-label="{}">
+<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></button></form>"#,
+        title,caption,target,s(en,"Метка","Label"),s(en,"Слоты","Slots"),invite,invite));
+    if count>0 {
+        html.push_str(&format!(r#"<details class="ci-revoke"><summary class="ci-icon" title="{}" aria-label="{}">{}</summary>
+<form method="post" action="{}"><span>{} ({})?</span><button class="danger" name="action" value="invalidate">{}</button></form></details>"#,
+            revoke,revoke,crate::icons::icon("trash"),target,revoke,count,s(en,"Отозвать","Revoke")));
+    } else {
+        html.push_str(&format!(r#"<button class="ci-icon" title="{}" aria-label="{}" disabled>{}</button>"#,
+            s(en,"Нет активных кодов","No active codes"),revoke,crate::icons::icon("trash")));
+    }
+    html.push_str("</div>");
+    html.push_str(&issued);
+    html.push_str(&format!(r#"<details class="ci-help"{}><summary>{}</summary><p>{}</p></details>"#,
+        if issued.is_empty(){""}else{" open"},s(en,"Как подключить раннер","How to connect a runner"),
+        s(en,"Метка выбирает очередь, слоты ограничивают параллельность. Передайте код раннеру и введите здесь код из его терминала. Каждый код действует 10 минут.",
+             "The label selects a queue and slots limit parallel jobs. Enter the code on the runner, then confirm here with the code from its terminal. Each code lasts 10 minutes.")));
     let list = api.runners(user, scope).map_err(failure)?;
     if list.is_empty() { html.push_str(crate::i18n::s(en, "<p>Нет зарегистрированных раннеров.</p>", "<p>No registered runners.</p>")); }
     for runner in list {
@@ -197,7 +227,6 @@ pub fn runners(v: &Viewer, project: Option<&Repo>, req: &Request, post: bool, gl
                 if shared { "unshare" } else { "share" },
                 if shared { crate::i18n::s(en, "Запретить общий пул", "Disable shared pool") } else { crate::i18n::s(en, "Разрешить общий пул", "Allow shared pool") }, target=target, ui_0=crate::i18n::s(en,"Общий пул сервера","Shared runner pool"), ui_1=crate::i18n::s(en,"Общие раннеры получат задания этого закрытого проекта.","Shared runners will receive jobs from this private project.")));
         }
-        inputs(en, &mut html, api, user, scope, &target)?;
     }
     render(v, project, title, &html)
 }
@@ -331,12 +360,40 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
             html.push_str(&format!(r#"<form method="post" action="{}"><button>{}</button></form>"#,
                 h(&mutation_path(&format!("{}/{}",root,id),r.id)), crate::i18n::s(en,"Отменить запуск","Cancel run")));
         }
+        html.push_str(&benchmarks(v,r,&run.oid,id));
         html.push_str(&format!(r#"<h2>{ui_0}</h2><pre>{}</pre><a href="{}/{}">{ui_1}</a>"#,
             h(&run.log), root, id, ui_0=crate::i18n::s(en,"Журнал","Log"), ui_1=crate::i18n::s(en,"Обновить","Refresh")));
         if run.status=="queued" || run.status=="running" {html.push_str(r#"<script src="/refresh.js" defer></script>"#);}
         return render(v, Some(r), "Actions", &html);
     }
-    let mut html = String::from("<h1>Actions</h1>");
+    let query=req.query_values().map_err(|_|Error::BadRequest)?;
+    let tab=optional(&query,"tab")?;
+    let owner=v.user.name==r.owner;
+    if !(tab.is_empty() || (r.write && tab=="launch") || (owner && matches!(tab.as_str(),"rules"|"simulate"|"settings"))) {
+        return Err(Error::Forbidden);
+    }
+    let mut html=String::new();
+    if tab=="settings" {
+        html.push_str(&crate::settings::repo_tabs(en,r,"actions"));
+    }else{
+        html.push_str(r#"<div class="ci-top"><h1>Actions</h1>"#);
+        if r.write && tab!="launch" {
+            html.push_str(&format!(r#"<a class="btn primary ci-launch" href="{}?tab=launch">{}</a>"#,root,s(en,"Запустить","Run")));
+        }
+        html.push_str("</div>");
+        if owner || tab=="launch" {
+            html.push_str(&format!(r#"<div class="settings-tabs ci-tabs" role="navigation"><a href="{}"{}>{}</a>"#,root,active(tab.is_empty()),s(en,"Запуски","Runs")));
+            if tab=="launch" {html.push_str(&format!(r#"<a aria-current="page" href="{}?tab=launch">{}</a>"#,root,s(en,"Запустить","Run")));}
+            if owner {
+                for (key,label) in [("rules",s(en,"Правила","Rules")),("simulate",s(en,"Симулятор","Simulator"))] {
+                    html.push_str(&format!(r#"<a href="{}?tab={}"{}>{}</a>"#,root,key,active(tab==key),label));
+                }
+                html.push_str(&format!(r#"<a href="{}?tab=settings" title="{}" aria-label="{}">{}</a>"#,root,
+                    s(en,"Настройки Actions","Actions settings"),s(en,"Настройки Actions","Actions settings"),crate::icons::icon("gear")));
+            }
+            html.push_str("</div>");
+        }
+    }
     if r.write {
         let store = forge_git::repo_path(&v.state.root, r.id).map_err(|_| Error::Internal)?;
         if post {
@@ -352,10 +409,14 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
             let op=optional(&form,"op")?;
             if !op.is_empty(){
                 if v.user.name!=r.owner{return Err(Error::Forbidden);}
+                if op=="explain" {
+                    api.explain(user,r.id,Some(optional(&form,"enabled")?=="1")).map_err(failure)?;
+                    return go(&format!("{}?tab=settings",root));
+                }
                 if op=="key" || op=="revoke"{
                     let event=value(&form,"event")?;
                     let key=api.trigger_key(user,r.id,&event,op=="revoke").map_err(failure)?;
-                    if key.is_empty(){return go(&root);}
+                    if key.is_empty(){return go(&format!("{}?tab=settings",root));}
                     return render(v,Some(r),"Actions",&secret("Bearer · Actions",&key));
                 }
                 let arg=if op=="simulate" || op=="manual" {
@@ -366,6 +427,7 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
                     String::from_utf8(obj.finish()).map_err(|_|Error::BadRequest)?
                 }else{optional(&form,"arg")?};
                 api.pipeline(user,r.id,Some((&op,&arg))).map_err(failure)?;
+                if op=="simulate" && tab=="simulate"{return go(&format!("{}?tab=simulate",root));}
                 return go(&root);
             }
             if optional(&form, "mode")? == "protected" {
@@ -385,66 +447,201 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
             let id = api.enqueue(user, r.id, &branch, &oid, &label).map_err(failure)?;
             return go(&format!("{}/{}", root, id));
         }
-        if r.owner==v.user.name {pipeline_panel(v,r,&root,&mut html)?;}
-        let branches = forge_git::branches(&store).map_err(|_| Error::ServiceUnavailable)?;
+        let mut branches=Vec::new();
+        let mut default=String::from("main");
+        if matches!(tab.as_str(),"rules"|"simulate"|"launch"){
+            branches=forge_git::branches(&store).map_err(|_|Error::ServiceUnavailable)?;
+            if let Ok(branch)=forge_git::default_branch(&store){default=branch;}
+            if !branches.iter().any(|b|b.name==default) {
+                if let Some(first)=branches.first(){default=first.name.clone();}
+            }
+        }
+        if owner {pipeline_panel(v,r,&root,&mut html,&tab,&default)?;}
+        if !tab.is_empty() && tab!="launch" {return render(v,Some(r),"Actions",&html);}
+        if tab=="launch" {
+        html.push_str("<h2>workflow.sh</h2>");
         if branches.is_empty() {
             html.push_str(crate::i18n::s(en, "<p>Отправьте первую ветку, чтобы запустить задание.</p>", "<p>Push the first branch to run a job.</p>"));
         } else {
             html.push_str(&format!(r#"<form method="post" action="{}" class="row"><label>{}<select name="branch">"#,
                 h(&mutation_path(&root,r.id)), crate::i18n::s(en,"Ветка","Branch")));
             for b in &branches {
-                html.push_str(&format!(r#"<option value="{}">{}</option>"#, h(&b.name), h(&b.name)));
+                html.push_str(&format!(r#"<option value="{}"{}>{}</option>"#, h(&b.name), if b.name==default{" selected"}else{""}, h(&b.name)));
             }
             html.push_str(crate::i18n::s(en, r#"</select></label><label>Метка раннера<input name="label" required maxlength="64" value="linux"></label>
 <button class="primary">Запустить</button></form>"#, r#"</select></label><label>Runner label<input name="label" required maxlength="64" value="linux"></label>
 <button class="primary">Run</button></form>"#));
             if r.owner == v.user.name { protected_form(&mut html, v, r, &branches)?; }
         }
+        return render(v,Some(r),"Actions",&html);
+        }
     }
     let runs = api.runs(user, r.id).map_err(failure)?;
     if runs.is_empty() { html.push_str(crate::i18n::s(en, "<p>Запусков пока нет.</p>", "<p>No runs yet.</p>")); }
     for run in runs {
-        html.push_str(&format!(r#"<a href="{}/{}" class="item"><b>#{}</b><span>{}</span>
-<code>{}</code><span>{}</span><b>{}</b></a>"#, root, run.id, run.id, h(&run.branch),
-            h(&run.oid), h(&run.label), status(en, &run.status)));
+        let short=run.oid.get(..8).unwrap_or(&run.oid);
+        html.push_str(&format!(r#"<a href="{}/{}" class="ci-run"><b>#{}</b><span>{}</span>
+<code title="{}">{}</code><span>{}</span><b data-state="{}">{}</b></a>"#, root, run.id, run.id, h(&run.branch),
+            h(&run.oid),h(short),h(&run.label),h(&run.status),status(en,&run.status)));
     }
     render(v, Some(r), "Actions", &html)
 }
 
-fn pipeline_panel(v:&Viewer,r:&Repo,root:&str,html:&mut String)->Result<(),Error>{
-    let (config,msg,list)=v.state.actions.pipeline(v.user.id,r.id,None).map_err(failure)?;
+fn active(yes:bool)->&'static str {
+    if yes {r#" aria-current="page""#}else{""}
+}
+
+fn pipeline_panel(v:&Viewer,r:&Repo,root:&str,html:&mut String,tab:&str,default:&str)->Result<(),Error>{
+    let en=v.en;
+    let api=&v.state.actions;
     let link=h(&mutation_path(root,r.id));
-    let example=r#"{"triggers":{"push":{"branches":["main"]},"manual":{},"pull_request":{"target":"main"}},"jobs":{"test":{"runner":"linux","run":"sh .rattleforge/workflow.sh"}}}"#;
-    let source=if config.is_empty(){example}else{config.as_str()};
-    html.push_str(&format!(r#"<section class="pipelines"><h2>Пайплайны</h2><p>{}</p>
-<details><summary>Настроить правила запуска</summary>
-<form method="post" class="stack" action="{1}"><label>YAML · .rattleforge/ci.yml<textarea spellcheck="false" rows="14" name="arg" required>{2}</textarea></label>
-<div class="row"><button class="primary" name="op" value="apply">Применить правила</button></div>
-<small>Смена правил отменит незавершённые пайплайны. Требуется служба планировщика.</small></form>
-<form method="post" class="row" action="{1}"><label>Ветка для импорта<input name="arg" value="main" required></label>
-<button name="op" value="import">Импортировать из Git</button></form>
-<form method="post" action="{1}"><button name="op" value="disable">Отключить и отменить пайплайны</button></form></details>
-<details><summary>API и вебхуки</summary>
-<form method="post" class="row" action="{1}"><select aria-label="Событие" name="event"><option>api</option><option>webhook</option></select>
-<button name="op" value="key">Создать или заменить токен</button><button name="op" value="revoke">Отозвать</button></form></details>
-<details><summary>Проверить правило или запустить</summary>
-<form method="post" class="stack" action="{1}"><div class="row">
-<label>Событие симулятора<select name="event"><option>push</option><option>pull_request</option><option>tag</option><option>manual</option><option>schedule</option><option>api</option><option>webhook</option><option>pipeline</option></select></label>
-<label>Ветка или тег<input name="ref" value="main" required></label>
-<label>Целевая ветка PR<input name="target" value="main"></label>
-<label>Действие PR<select name="action"><option>opened</option><option>updated</option><option>merged</option></select></label></div>
-<label>Изменённые файлы через запятую<input name="files" placeholder="src/main.rt"></label>
-<label>SHA в истории ветки (необязательно)<input name="sha"></label>
-<label>Параметры JSON · без секретов<input name="inputs" value="{{}}"></label>
-<div class="row"><button name="op" value="simulate">Симулировать</button>
-<button name="op" value="manual">Запустить вручную</button></div></form></details>"#,h(&msg),link,h(source)));
-    for (id,label) in list {
-        html.push_str(&format!(r#"<form class="row" method="post" action="{}"><input type="hidden" name="arg" value="{}"><span>#{} · {}</span>"#,link,id,id,h(&label)));
-        for (status,op,title) in [("approval","approve","Подтвердить"),("failed","retry","Повторить упавшие"),("active","cancel","Отменить"),("approval","cancel","Отменить")]{
-            if label.split(" · ").nth(3)==Some(status){html.push_str(&format!(r#"<button name="op" value="{}">{}</button>"#,op,title));}
-        }
-        html.push_str("</form>");
+    if tab=="settings" {
+        let explain=api.explain(v.user.id,r.id,None).map_err(failure)?;
+        html.push_str(&format!(r#"<h2>Actions</h2><form class="row ci-pref" method="post" action="{}">
+<label class="row"><input type="checkbox" name="enabled" value="1"{}>{}</label>
+<button name="op" value="explain">{}</button></form>
+<h2>{}</h2><form method="post" class="row" action="{}"><label>{}<select name="event"><option>api</option><option>webhook</option></select></label>
+<button name="op" value="key">{}</button><button name="op" value="revoke">{}</button></form>"#,
+            link,if explain{" checked"}else{""},s(en,"Показывать причины пропущенных запусков","Explain skipped runs"),
+            s(en,"Сохранить","Save"),s(en,"API и вебхуки","API and webhooks"),link,s(en,"Событие","Event"),
+            s(en,"Создать или заменить токен","Create or replace token"),s(en,"Отозвать","Revoke")));
+        return Ok(());
     }
-    html.push_str(r#"</section><script src="/pipeline.js" defer></script>"#);
+    let (config,msg,list)=api.pipeline(v.user.id,r.id,None).map_err(failure)?;
+    if !msg.is_empty(){
+        html.push_str(&format!(r#"<p class="ci-sub" role="status">{}</p>"#,h(&msg)));
+    }
+    let branch=h(default);
+    if tab=="rules" {
+        let escaped=default.replace('\\',"\\\\").replace('"',"\\\"");
+        let example=r#"{"triggers":{"push":{"branches":["@default"]},"manual":{},"pull_request":{"target":"@default"}},"jobs":{"test":{"runner":"linux","run":"sh .rattleforge/workflow.sh"}}}"#.replace("@default",&escaped);
+        let source=if config.is_empty(){example.as_str()}else{config.as_str()};
+        html.push_str(&format!(r#"<section class="pipelines ci-editor">
+<form method="post" class="row ci-import" action="{}"><label>{}<input name="arg" value="{}" required></label>
+<button name="op" value="import">{}</button></form>
+<form method="post" class="stack" action="{}">
+<label>YAML · .rattleforge/ci.yml<textarea spellcheck="false" rows="16" name="arg" data-default="{}" data-new="{}" required>{}</textarea></label>
+<div class="row"><button class="primary" name="op" value="apply">{}</button><small>{}</small></div></form>"#,
+            link,s(en,"Ветка","Branch"),branch,s(en,"Импортировать .rattleforge/ci.yml","Import .rattleforge/ci.yml"),
+            link,branch,config.is_empty(),h(source),s(en,"Применить правила","Apply rules"),
+            s(en,"Смена правил отменит незавершённые пайплайны.","Changing rules cancels unfinished pipelines.")));
+        if !config.is_empty() {
+            html.push_str(&format!(r#"<details><summary>{}</summary>
+<form method="post" action="{}"><button name="op" value="disable">{}</button></form></details>"#,
+                s(en,"Отключить пайплайны","Disable pipelines"),link,
+                s(en,"Отключить и отменить запуски","Disable and cancel runs")));
+        }
+        html.push_str(r#"</section><script src="/pipeline.js" defer></script>"#);
+    }else if tab=="simulate" {
+        let link=h(&mutation_path(&format!("{}?tab=simulate",root),r.id));
+        html.push_str(&format!(r#"<form method="post" class="stack ci-sim" action="{}"><div class="row">
+<label>{}<select name="event"><option>push</option><option>pull_request</option><option>tag</option><option>manual</option><option>schedule</option><option>api</option><option>webhook</option><option>pipeline</option></select></label>
+<label>{}<input name="ref" value="{}" required></label>
+<label data-pr>{}<input name="target" value="{}"></label>
+<label data-pr>{}<select name="action"><option>opened</option><option>updated</option><option>merged</option></select></label></div>
+<label>{}<input name="files" placeholder="src/main.rt, README.md"></label>
+<label>{}<input name="inputs" value="{{}}"></label>
+<button name="op" value="simulate">{}</button></form><script src="/pipeline.js" defer></script>"#,
+            link,s(en,"Событие","Event"),s(en,"Ветка или тег","Branch or tag"),branch,
+            s(en,"Целевая ветка PR","PR target"),branch,s(en,"Действие PR","PR action"),
+            s(en,"Изменённые файлы","Changed files"),s(en,"Параметры JSON · без секретов","JSON inputs · no secrets"),
+            s(en,"Проверить без запуска","Simulate without running")));
+    }else if tab=="launch" {
+        if !config.is_empty(){
+            html.push_str(&format!(r#"<h2>{}</h2><form method="post" class="row" action="{}">
+<label>{}<input name="ref" value="{}" required></label><label>{}<input name="sha"></label>
+<label>{}<input name="inputs" value="{{}}"></label>
+<button name="op" value="manual" class="primary">{}</button></form>"#,
+                s(en,"Пайплайн","Pipeline"),link,s(en,"Ветка","Branch"),branch,
+                s(en,"SHA · необязательно","SHA · optional"),s(en,"Параметры JSON · без секретов","JSON inputs · no secrets"),
+                s(en,"Запустить","Run")));
+        }
+    }else{
+        if !list.is_empty(){
+            let waiting=list.iter().any(|(_,label)|label.split(" · ").nth(3)==Some("approval"));
+            html.push_str(&format!("<details class=\"ci-pipes\"{}><summary>{}</summary>",if waiting{" open"}else{""},s(en,"Пайплайны","Pipelines")));
+            for (id,label) in list {
+                html.push_str(&format!(r#"<form class="row" method="post" action="{}"><input type="hidden" name="arg" value="{}"><span>#{} · {}</span>"#,link,id,id,h(&label)));
+                for (state,op,title) in [("approval","approve",s(en,"Подтвердить","Approve")),("failed","retry",s(en,"Повторить упавшие","Retry failed")),("active","cancel",s(en,"Отменить","Cancel")),("approval","cancel",s(en,"Отменить","Cancel"))]{
+                    if label.split(" · ").nth(3)==Some(state){html.push_str(&format!(r#"<button name="op" value="{}">{}</button>"#,op,title));}
+                }
+                html.push_str("</form>");
+            }
+            html.push_str("</details>");
+        }
+        let why=explanations(v,r);
+        if !why.is_empty() {
+            html.push_str(&format!("<details class=\"ci-pipes\"><summary>{}</summary>",s(en,"Пропущенные события","Skipped events")));
+            for (oid,tip) in why.iter().take(10){
+                html.push_str(&format!(r#"<div class="ci-skip"><code>{}</code>{}</div>"#,h(oid.get(..8).unwrap_or(oid)),tip));
+            }
+            html.push_str("</details>");
+        }
+    }
     Ok(())
+}
+
+pub fn explanations(v:&Viewer,r:&Repo)->Vec<(String,String)>{
+    let mut list=Vec::new();
+    let Ok(items)=v.state.actions.decisions(v.user.id,r.id) else{return list;};
+    for (oid,raw) in items {
+        let details=if v.en {raw} else {
+            raw.replace("trigger disabled","триггер не настроен или выключен")
+                .replace("ref does not match","ветка или тег не подходят")
+                .replace("target does not match","другая целевая ветка")
+                .replace("action does not match","другое событие PR")
+                .replace("no matching paths","нет изменений в выбранных путях")
+                .replace("covered by PR","вместо push запущена проверка PR")
+                .replace("event/path filter","фильтр события или пути")
+                .replace("unprotected tag","незащищённый тег")
+                .replace("dependency skipped","пропущена зависимость")
+        };
+        let why=h(&details);
+        list.push((oid,format!(r#"<details class="ci-why"><summary title="{}" aria-label="{}">?</summary><span>{}</span></details>"#,
+            why,s(v.en,"Почему не запустилось","Why was this skipped?"),why)));
+    }
+    list
+}
+
+pub fn hint<'a>(why:&'a [(String,String)], oid:&str)->&'a str{
+    for (revision,tip) in why {
+        if revision==oid{return tip.as_str();}
+    }
+    ""
+}
+
+pub fn benchmarks(v:&Viewer,r:&Repo,oid:&str,run:i64)->String{
+    let Ok(rows)=v.state.actions.benchmark_report(v.user.id,r.id,oid,run) else{return String::new();};
+    let Some(top)=rows.first() else{return String::new();};
+    let en=v.en;
+    let verdict=match top[2].as_str(){
+        "ok"=>s(en,"В пределах допуска","Within tolerance"),
+        "warn"=>s(en,"Есть регрессия","Regression"),
+        "fail"=>s(en,"Превышен порог","Threshold exceeded"),
+        "different"=>s(en,"Разные условия · без сравнения","Conditions differ · no comparison"),
+        "first"=>s(en,"Нет базового замера","No baseline"),
+        _=>s(en,"Некорректный отчёт","Invalid report"),
+    };
+    let actions=format!("{}/actions",base(r));
+    let mut html=format!(r#"<details class="ci-bench"{}><summary>{} · {} · <b data-state="{}">{}</b></summary>
+<p><a href="{}/{}">#{}</a> · {} · {} {}</p>"#,
+        if run>0{" open"}else{""},s(en,"Замеры","Benchmarks"),h(&top[1]),h(&top[2]),verdict,
+        actions,h(&top[0]),h(&top[0]),h(&top[3]),s(en,"Повторов","Samples"),h(&top[6]));
+    if !top[7].is_empty(){
+        let mut baseline=h(&top[4]);
+        if !top[5].is_empty(){
+            baseline=format!(r#"<a href="{}/{}">{} #{}</a>"#,actions,h(&top[5]),baseline,h(&top[5]));
+        }
+        html.push_str(&format!(r#"<div class="ci-scroll"><table><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>Δ</th><th>{}</th><th>{}</th></tr></thead><tbody>"#,
+            s(en,"Метрика","Metric"),baseline,s(en,"Медиана","Median"),s(en,"Допуск","Tolerance"),s(en,"Тренд","Trend")));
+        for row in &rows {
+            html.push_str(&format!(r#"<tr data-loss="{}"><th scope="row">{} {} {}</th><td>{}</td><td>{}</td><td>{}</td><td>{}%</td><td>{}</td></tr>"#,
+                h(&row[14]),h(&row[7]),h(&row[8]),if row[9]=="higher"{"↑"}else{"↓"},
+                if row[12].is_empty(){String::from("—")}else{h(&row[12])},h(&row[11]),
+                if row[13].is_empty(){String::from("—")}else{h(&row[13])},h(&row[10]),h(&row[15])));
+        }
+        html.push_str("</tbody></table></div>");
+    }
+    html.push_str("</details>");
+    html
 }

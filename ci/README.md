@@ -2,7 +2,7 @@
 
 The scheduler is an optional companion process. Keep the existing server and
 runner for manual workflow.sh jobs. Upgrade both before enabling pipelines.
-Install python3, python3-yaml, tzdata and git. Copy planner.py and scheduler.py
+Install python3, python3-yaml, tzdata and git. Copy planner.py, board.py and scheduler.py
 to /opt/rattleforge-ci (root-owned). Install deploy/server/rattleforge-actions.service
 alongside rattleforge.service. Set RF_DATA to the same directory for both services
 and enable the scheduler after starting the new server. Run one coordinator per
@@ -15,6 +15,9 @@ can collapse into one event. Deleted transient refs and missed schedule minutes
 are not replayed. First activation snapshots existing refs without deploying them.
 
 ## Configure
+
+See [Actions and benchmarks](../docs/actions.md) for rule templates, skipped
+events, runner enrollment and automated performance comparisons.
 
 The owner can edit the form under Actions or import .rattleforge/ci.yml from
 a chosen branch. Stored settings are a reviewed snapshot, shown as JSON (valid

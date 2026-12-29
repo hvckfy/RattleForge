@@ -16,6 +16,26 @@ pub fn install(db:&mut Connection)->Result<(),Error>{
          name TEXT NOT NULL,run INTEGER UNIQUE REFERENCES rf_runs(id) ON DELETE CASCADE,spec TEXT NOT NULL,status TEXT NOT NULL,PRIMARY KEY(pipe,name))",
         "CREATE TABLE IF NOT EXISTS rf_ci_keys(repo INTEGER REFERENCES rf_repos(id) ON DELETE CASCADE,
          owner INTEGER NOT NULL,event TEXT NOT NULL,digest BLOB NOT NULL UNIQUE,PRIMARY KEY(repo,event))",
+        "CREATE TABLE IF NOT EXISTS rf_ci_preferences(repo INTEGER PRIMARY KEY REFERENCES rf_repos(id) ON DELETE CASCADE,
+         explain INTEGER NOT NULL CHECK(explain IN (0,1)))",
+        "CREATE TRIGGER IF NOT EXISTS rf_ci_pref_transfer AFTER UPDATE OF owner_id,ready ON rf_repos BEGIN
+         DELETE FROM rf_ci_preferences WHERE repo=OLD.id; END",
+        "CREATE TABLE IF NOT EXISTS rf_ci_decisions(id INTEGER PRIMARY KEY AUTOINCREMENT,
+         repo INTEGER NOT NULL REFERENCES rf_ci(repo) ON DELETE CASCADE,revision INTEGER NOT NULL,
+         event TEXT NOT NULL, ref TEXT NOT NULL, oid TEXT NOT NULL, reason TEXT NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS rf_ci_reasons ON rf_ci_decisions(repo,id)",
+        "CREATE TABLE IF NOT EXISTS rf_bench_pending(run INTEGER PRIMARY KEY REFERENCES rf_runs(id) ON DELETE CASCADE)",
+        "CREATE TABLE IF NOT EXISTS rf_bench_reports(run INTEGER PRIMARY KEY REFERENCES rf_runs(id) ON DELETE CASCADE,
+         repo INTEGER NOT NULL REFERENCES rf_ci(repo) ON DELETE CASCADE,revision INTEGER NOT NULL,
+         job TEXT NOT NULL, ref TEXT NOT NULL, oid TEXT NOT NULL, event TEXT NOT NULL,
+         context TEXT NOT NULL, machine TEXT NOT NULL, baseline TEXT NOT NULL, base_run INTEGER,
+         verdict TEXT NOT NULL, samples TEXT NOT NULL, repeats INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS rf_bench_revision ON rf_bench_reports(repo,oid,run)",
+        "CREATE INDEX IF NOT EXISTS rf_bench_base ON rf_bench_reports(repo,revision,job,ref,run)",
+        "CREATE TABLE IF NOT EXISTS rf_bench_values(run INTEGER NOT NULL REFERENCES rf_bench_reports(run) ON DELETE CASCADE,
+         metric TEXT NOT NULL, unit TEXT NOT NULL, better TEXT NOT NULL, tolerance TEXT NOT NULL,
+         measured TEXT NOT NULL, previous TEXT NOT NULL, delta TEXT NOT NULL, worse INTEGER NOT NULL,
+         trend TEXT NOT NULL, PRIMARY KEY(run,metric))",
         "CREATE TRIGGER IF NOT EXISTS rf_ci_transfer AFTER UPDATE OF owner_id,ready ON rf_repos BEGIN
          DELETE FROM rf_ci_keys WHERE repo=OLD.id; DELETE FROM rf_ci WHERE repo=OLD.id; DELETE FROM rf_ci_requests WHERE repo=OLD.id; END"
     ]{tx.execute(sql,&[])?;}
@@ -24,6 +44,64 @@ pub fn install(db:&mut Connection)->Result<(),Error>{
 }
 
 impl Actions {
+    pub fn explain(&self,user:i64,repo:i64,update:Option<bool>)->Result<bool,Error>{
+        self.transaction(|tx|{
+            crate::owner(tx,user,repo)?;
+            if let Some(enabled)=update {
+                tx.execute("INSERT INTO rf_ci_preferences(repo,explain) VALUES(?,?)
+                    ON CONFLICT(repo) DO UPDATE SET explain=excluded.explain",
+                    &[Value::Integer(repo),Value::Integer(if enabled{1}else{0})])?;
+                if !enabled {
+                    tx.execute("DELETE FROM rf_ci_decisions WHERE repo=?",&[Value::Integer(repo)])?;
+                }
+                return Ok(enabled);
+            }
+            Ok(tx.query("SELECT 1 FROM rf_ci_preferences WHERE repo=? AND explain=0",
+                        &[Value::Integer(repo)])?.is_empty())
+        })
+    }
+
+    pub fn decisions(&self,user:i64,repo:i64)->Result<Vec<(String,String)>,Error>{
+        let rows=self.db.lock().map_err(|_|Error::Unavailable)?.query(
+            "SELECT d.oid,d.event||' · '||d.ref||' · '||d.reason FROM rf_ci_decisions d
+             JOIN rf_ci c ON c.repo=d.repo AND c.revision=d.revision
+             JOIN rf_visible v ON v.id=d.repo AND v.viewer_id=?
+             WHERE d.repo=? ORDER BY d.id DESC LIMIT 100",
+             &[Value::Integer(user),Value::Integer(repo)])?;
+        let mut list=Vec::new();
+        for row in rows {
+            if let [Value::Text(oid),Value::Text(reason)]=row.as_slice(){
+                list.push((oid.clone(),reason.clone()));
+            }
+        }
+        Ok(list)
+    }
+
+    pub fn benchmark_report(&self,user:i64,repo:i64,oid:&str,run:i64)->Result<Vec<Vec<String>>,Error>{
+        // A PR only shows the last report for this SHA under the current policy.
+        // A run permalink continues to show its pinned policy after changes.
+        let rows=self.db.lock().map_err(|_|Error::Unavailable)?.query(
+            "SELECT cast(b.run AS TEXT),b.job,b.verdict,b.machine,b.baseline,coalesce(cast(b.base_run AS TEXT),''),
+             cast(b.repeats AS TEXT),coalesce(m.metric,''),coalesce(m.unit,''),coalesce(m.better,''),coalesce(m.tolerance,''),
+             coalesce(m.measured,''),coalesce(m.previous,''),coalesce(m.delta,''),coalesce(cast(m.worse AS TEXT),''),coalesce(m.trend,'')
+             FROM rf_bench_reports b LEFT JOIN rf_bench_values m ON b.run=m.run
+             WHERE b.run=(SELECT x.run FROM rf_bench_reports x JOIN rf_visible v ON x.repo=v.id AND v.viewer_id=?
+                 JOIN rf_ci c ON c.repo=x.repo WHERE x.repo=? AND x.oid=?
+                 AND (x.run=? OR (?=0 AND c.revision=x.revision)) ORDER BY x.run DESC LIMIT 1)
+             ORDER BY m.metric",
+             &[Value::Integer(user),Value::Integer(repo),text(oid),Value::Integer(run),Value::Integer(run)])?;
+        let mut result=Vec::new();
+        for row in rows {
+            let mut cells=Vec::new();
+            for value in row {
+                if let Value::Text(cell)=value {cells.push(cell);} else {return Err(Error::Database);}
+            }
+            if cells.len()!=16{return Err(Error::Database);}
+            result.push(cells);
+        }
+        Ok(result)
+    }
+
     pub fn pipeline(&self,user:i64,repo:i64,request:Option<(&str,&str)>)->Result<(String,String,Vec<(i64,String)>),Error>{
         self.transaction(|tx|{
             let args=[Value::Integer(repo),Value::Integer(user)];

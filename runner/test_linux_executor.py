@@ -64,3 +64,16 @@ class ExecutorTests(unittest.TestCase):
         spec["memory"]=513
         with self.assertRaises(worker.Rejected):
             task()
+
+    def test_benchmark(self):
+        prefix=b"run ok\nRF_BENCH_FILE\n"
+        self.assertEqual(worker.benchmark_sample(prefix+b'{"rps": 12.5}\n'),
+                         b'run ok\nRF_SAMPLE {"rps":12.5}\n')
+        for bad in (b'{}',b'{"rps":true}',b'{"x":1,"x":2}',b'{"x":-1}',b'{"x":NaN}',b'{"x":"1"}',b' '*4097):
+            with self.assertRaises(worker.Rejected):
+                worker.benchmark_sample(prefix+bad)
+        spec=dict(historical=False,tag=False,run="sh bench.sh",timeout=120,cpu=12,memory=128,inputs={})
+        for filename,count in [("../a.json",1),("a.json",16),(".config",1),("a.json",True),("a/b.json",1)]:
+            spec["benchmark"]={"results":filename,"repeats":count}
+            with self.assertRaises(worker.Rejected):
+                worker.assignment(io.BytesIO(json.dumps(dict(self.job,pipeline=json.dumps(spec))).encode()))

@@ -13,11 +13,12 @@ install -m755 runner/{rattleforge_runner,linux_executor}.py "$stage/$worker/runn
 cp runner/{LINUX,README}.md "$stage/$worker/runner/"
 cp -r deploy/server "$stage/$server/deploy"
 cp -r deploy/runner "$stage/$worker/deploy"
-mkdir -p "$stage/$server/ci"
-cp ci/{planner.py,scheduler.py,README.md} "$stage/$server/ci/"
+install -d -m0755 "$stage/$server/ci"
+install -m0644 ci/{planner.py,scheduler.py,board.py,README.md} "$stage/$server/ci/"
+(cd "$stage/$server/ci" && /usr/bin/python3 -EsB -c "import board, planner, scheduler")
 cp README.md "$stage/$server/"
 mkdir -p "$stage/$server/docs/licenses"
-cp docs/web-interface.md "$stage/$server/docs/"
+cp docs/{actions,boards,history,mcp,web-interface}.md "$stage/$server/docs/"
 cp docs/licenses/markdown-it-MIT.txt docs/licenses/rattle-fang-favicon-Apache-2.0.txt "$stage/$server/docs/licenses/"
 cp forge_ssh/README.md "$stage/$server/SSH.md"
 for service in "$server" "$worker"; do
@@ -45,7 +46,9 @@ for component in server runner; do
         file=$(command -v "$binary")
         test -x "$file"
         if ldd "$file" 2>&1 | grep -q "not found"; then exit 1; fi
-      done'
+      done
+      cd /opt/rattleforge-ci
+      /usr/bin/python3 -EsB -c "import board, planner, scheduler"'
   fi
   images+=("$ref")
 done

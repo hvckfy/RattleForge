@@ -4,6 +4,7 @@
 import base64
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -70,7 +71,14 @@ def assignment(stream):
     require(set(job) in (JOB_FIELDS, JOB_FIELDS | {"pipeline"}))
     if "pipeline" in job:
         spec = json.loads(job["pipeline"], object_pairs_hook=unique)
-        require(type(spec) is dict and set(spec) == {"run", "historical", "tag", "cpu", "memory", "timeout", "inputs"})
+        fields = {"run", "historical", "tag", "cpu", "memory", "timeout", "inputs"}
+        require(type(spec) is dict and set(spec) in (fields, fields | {"benchmark"}))
+        if "benchmark" in spec:
+            bench = spec["benchmark"]
+            require(type(bench) is dict and set(bench) == {"results", "repeats"})
+            require(type(bench["results"]) is str and
+                    re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}\.json", bench["results"]))
+            require(type(bench["repeats"]) is int and 1 <= bench["repeats"] <= 15)
         require(type(spec["historical"]) is bool and type(spec["tag"]) is bool and type(spec["run"]) is str and 0 < len(spec["run"]) <= 512)
         for key, cap in (("cpu", 180), ("memory", 512), ("timeout", 300)):
             require(type(spec[key]) is int and 1 <= spec[key] <= cap)
@@ -235,6 +243,17 @@ def snapshot(directory, src, job, url, header):
     materialize(src, entries, io.BytesIO(blobs))
 
 
+def benchmark_sample(output):
+    log, sep, body = output.rpartition(b"\nRF_BENCH_FILE\n")
+    require(sep and 0 < len(body) <= 4096)
+    sample = document(io.BytesIO(body), 4096)
+    require(1 <= len(sample) <= 16)
+    for metric, value in sample.items():
+        require(re.fullmatch(r"[A-Za-z0-9._-]{1,64}", metric))
+        require(type(value) in (int, float) and 0 <= value <= 1e30 and math.isfinite(value))
+    return log + b"\nRF_SAMPLE " + json.dumps(sample, separators=(",", ":")).encode("ascii") + b"\n"
+
+
 def sandbox(src, inputs, spec=None):
     spec = spec or {}
     for kind, maximum in ((resource.RLIMIT_AS, spec.get("memory", 512) * MIB),
@@ -249,6 +268,13 @@ def sandbox(src, inputs, spec=None):
     # Only the trusted tool tree, read-only snapshot and fresh scratch mounts
     # are visible. Keep secrets in the child environment, outside argv.
     env = {b"PATH": b"/bin", b"HOME": b"/work", b"LC_ALL": b"C", **inputs}
+    bench = spec.get("benchmark")
+    shell = 'cp -R /src/. /work/ && exec /bin/sh -ec "$1"'
+    if bench:
+        # Never bind a host output directory. Read only through the sandbox,
+        # discard stale files from the checkout and limit the report to 4 KiB.
+        shell = ('cp -R /src/. /work/ && rm -f "$2" && /bin/sh -ec "$1" && '
+                 'test -f "$2" && test ! -L "$2" && printf "\\nRF_BENCH_FILE\\n" && head -c 4097 "$2"')
     command = [
         str(BWRAP), "--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net",
         "--unshare-uts", "--unshare-cgroup-try", "--die-with-parent", "--new-session",
@@ -256,10 +282,30 @@ def sandbox(src, inputs, spec=None):
         "--ro-bind", str(ROOTFS), "/", "--ro-bind", str(src), "/src",
         "--dev", "/dev", "--size", str(32 * MIB), "--tmpfs", "/tmp",
         "--size", str(96 * MIB), "--tmpfs", "/work", "--chdir", "/work",
-        "--", "/bin/sh", "-ec", 'cp -R /src/. /work/ && exec /bin/sh -ec "$1"' , "pipeline", spec.get("run", "exec /bin/sh .rattleforge/workflow.sh"),
+        "--", "/bin/sh", "-ec", shell, "pipeline", spec.get("run", "exec /bin/sh .rattleforge/workflow.sh"),
     ]
-    subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    options = dict(env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    close_fds=True, check=True, timeout=spec.get("timeout", 300))
+    if not bench:
+        subprocess.run(command, **options)
+        return
+    command.append(bench["results"])
+    # One fresh sandbox per sample. Keep the aggregate output and time limits.
+    import time
+    deadline = time.monotonic() + options["timeout"]
+    remaining = 64000
+    for _ in range(bench["repeats"]):
+        options["timeout"] = deadline - time.monotonic()
+        require(options["timeout"] > 0)
+        with tempfile.TemporaryFile() as output:
+            subprocess.run(command, stdout=output, **options)
+            output.seek(0)
+            result = benchmark_sample(output.read(65537))
+            require(output.read(1) == b"")
+            remaining -= len(result)
+            require(remaining >= 0)
+            sys.stdout.buffer.write(result)
+            sys.stdout.buffer.flush()
 
 
 def main():

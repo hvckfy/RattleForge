@@ -1,17 +1,79 @@
+pub const CSS:&str=r###"
+.ci-top,.ci-tabs,.ci-enroll,.ci-pref,.ci-skip{display:flex;align-items:center;gap:12px}
+.ci-top{justify-content:space-between;margin-bottom:16px}.ci-top h1{margin:0}
+.ci-tabs{gap:4px 18px}.ci-tabs a:last-child:not([aria-current]){margin-left:auto}
+.ci-tabs a{display:inline-flex;align-items:center}
+.ci-sub,.ci-help,.ci-pipes,.ci-bench p{color:var(--sub);font-size:13px}
+.ci-help,.ci-pipes{margin:14px 0}.ci-pipes form.row{align-items:center;margin:0;padding:9px 0;border-bottom:1px solid var(--line)}
+.ci-pipes span{flex:1}.ci-pipes button{min-height:30px}
+.ci-enroll,.ci-enroll form.row{align-items:flex-end;gap:8px;flex-wrap:wrap}
+.ci-enroll form.row{margin:0}.ci-enroll .ci-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;width:38px;height:38px;padding:0;list-style:none;border-radius:6px;border-color:transparent}
+.ci-icon::-webkit-details-marker,.ci-why summary::-webkit-details-marker{display:none}
+.ci-icon:disabled{opacity:.42;cursor:default}.ci-revoke .ci-icon{color:var(--sub)}
+.ci-revoke .ci-icon:hover,.ci-revoke[open] .ci-icon{color:var(--danger);background:var(--hover)}
+.ci-revoke form,.ci-why>span{position:absolute;z-index:6;inset:auto 0 auto auto;top:calc(100% + 6px);display:grid;gap:12px;padding:12px;border:1px solid var(--line);border-radius:6px;background:var(--panel);box-shadow:var(--shadow);width:min(270px,75vw);font:13px/1.5 system-ui;color:var(--ink);white-space:normal;overflow-wrap:anywhere}
+.ci-run{display:grid;align-items:center;grid-template-columns:5em minmax(0,1fr) 9em minmax(0,1fr) minmax(8em,auto);gap:10px;padding:11px 8px;border-block-start:1px solid var(--line);color:var(--mid);font-size:13px}
+.ci-run code,.ci-run b:first-child{color:var(--link)}.ci-run b:last-child{text-align:right}
+.ci-run:hover{background:var(--hover);text-decoration:none}.ci-run [data-state=failed],.ci-bench [data-state=fail],.ci-bench [data-state=invalid],.ci-bench [data-loss="1"] td:nth-child(4){color:var(--danger)}
+.ci-run [data-state=success],.ci-bench [data-state=ok]{color:light-dark(#217044,#82d7af)}.ci-run [data-state=running]{color:var(--link)}
+.ci-bench [data-state=warn]{color:light-dark(#965400,#efb862)}
+.ci-why{display:inline-block;vertical-align:middle;flex:none}.ci-why summary{display:grid;place-items:center;list-style:none;width:24px;height:24px;color:var(--sub);font:600 13px/1 system-ui;border-radius:50%}
+.ci-why:is(:hover,[open],:focus-within) summary{background:var(--hover);color:var(--link)}.ci-why[open]{z-index:6}
+.ci-skip{padding-top:6px}.ci-skip .ci-why>span{position:static;display:inline;color:var(--mid);background:none;border:0;box-shadow:none;padding:0}
+.ci-skip .ci-why{display:flex;align-items:baseline;gap:8px}.ci-skip .ci-why::details-content{content-visibility:visible}
+.ci-bench{margin:16px 0}.ci-bench summary{font-weight:550}.ci-scroll{overflow:auto}
+.ci-bench table{border-collapse:collapse;font:13px/1.6 var(--mono);font-variant-numeric:tabular-nums;width:100%}
+.ci-bench :is(td,th){text-align:right;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+.ci-bench th:first-child{text-align:left}.ci-bench td:last-child{color:var(--link)}
+.ci-pref.row,.ci-pref label.row{align-items:center}.ci-sim{max-width:760px}.ci-sim [hidden],.ci-editor [hidden]{display:none}
+.pipelines.ci-editor{margin:0;border:0;padding:0}.ci-editor .stack{grid-template-columns:minmax(0,1fr)}
+.ci-editor textarea{width:100%;margin:0;white-space:pre;tab-size:2}
+.ci-editor .ci-import{padding-bottom:18px;border-bottom:1px solid var(--line)}
+.ci-editor .ci-modes{display:flex;gap:5px;flex-wrap:wrap}.ci-modes button{min-height:32px;border-color:transparent;color:var(--sub)}
+.ci-modes button[aria-pressed=true]{background:var(--hover);color:var(--link)}.ci-modes select{min-height:32px;margin-left:auto}
+.ci-editor h3{margin:20px 0 6px}.ci-editor .ci-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(224px,100%),1fr));gap:4px 16px}
+.ci-editor .ci-grid details[open]{grid-column:1/-1}.ci-editor details{border-bottom:1px solid var(--line);padding:4px 0}
+.ci-editor summary{color:var(--mid)}.ci-editor summary[data-enabled=true]{color:var(--link)}
+.ci-editor .ci-fields{display:flex;flex-wrap:wrap;gap:12px 16px;align-items:center;margin:10px 0}
+.ci-editor .ci-fields label{min-width:0;max-width:100%}.ci-editor .ci-fields label.row{align-items:center;margin:0}
+.ci-editor .ci-fields input[type=number]{width:8em}.ci-editor .ci-fields input[type=text]{min-width:0;width:100%}
+.ci-editor .stack .row{align-items:center;margin:0}.ci-editor .stack small{margin:0}
+@media(max-width:600px){
+ .ci-run{grid-template-columns:auto minmax(0,1fr) auto;gap:4px 12px}.ci-run code{grid-area:2/2}.ci-run b:last-child{grid-area:1/3}.ci-run span:nth-child(4){text-align:right}
+ .ci-enroll form.row{display:grid;grid-template-columns:minmax(0,1fr) 70px 38px;flex:1}.ci-enroll form.row input{width:100%;min-width:0}
+ .ci-enroll{flex-wrap:nowrap}.ci-revoke form{width:min(240px,72vw)}
+ .ci-why>span{position:fixed;inset:auto 16px 16px 16px;width:auto}.ci-tabs{gap:4px 10px}
+}
+"###;
 pub const SCRIPT:&str=r###"
 (()=>{
- const editor=document.querySelector('.pipelines textarea[name=arg]');
+ const sim=document.querySelector('.ci-sim');
+ if(sim){
+   const set=()=>sim.querySelectorAll('[data-pr]').forEach(label=>label.hidden=sim.elements.event.value!=='pull_request');
+   sim.elements.event.addEventListener('change',set);set()
+ }
+ const editor=document.querySelector('.ci-editor textarea[name=arg]');
  if(!editor)return;
- const root=document.createElement('div');
- editor.closest('label').before(root);
+ const branch=editor.dataset.default, en=document.documentElement.lang==='en';
+ const t=(ru,eng)=>en?eng:ru;
  const make=(parent,tag,text)=>{
-   const node=document.createElement(tag);node.textContent=text||'';parent.append(node);return node
+   const node=document.createElement(tag);node.textContent=text||'';parent.append(node);
+   if(tag==='button')node.type='button';
+   return node
  };
+ const source=editor.closest('label'),bar=document.createElement('div'),root=document.createElement('div');
+ source.before(bar,root);bar.className='ci-modes';
+ const builder=make(bar,'button',t('Конструктор','Builder')),yaml=make(bar,'button','YAML');
+ function mode(raw){
+   builder.setAttribute('aria-pressed',String(!raw));yaml.setAttribute('aria-pressed',String(raw));
+   source.hidden=!raw;root.hidden=raw
+ }
  function draw(){
    root.replaceChildren();
    let doc;
-   try{doc=JSON.parse(editor.value)}catch{return}
-   if(!doc?.triggers||!doc?.jobs)return;
+   try{doc=JSON.parse(editor.value)}catch{return false}
+   const map=v=>v&&typeof v==='object'&&!Array.isArray(v);
+   if(!map(doc?.triggers)||!map(doc?.jobs)||![...Object.values(doc.triggers),...Object.values(doc.jobs)].every(map))return false;
    const update=()=>{editor.value=JSON.stringify(doc,null,2)};
    function field(row,name,obj,key,initial,kind='text'){
      const label=make(row,'label',name);
@@ -26,54 +88,89 @@ pub const SCRIPT:&str=r###"
        update()
      }
    }
-   function line(parent){const row=make(parent,'div');row.className='row';return row}
+   function line(parent){const row=make(parent,'div');row.className='ci-fields';return row}
    const prefs=line(root);
-   field(prefs,'Параллельность',doc,'parallel',4,'number');
-   field(prefs,'Обязательные проверки',doc,'required',[]);
-   field(prefs,'Отменять устаревшие',doc,'cancel_stale',true,'checkbox');
-   field(prefs,'Приоритет PR',doc,'prefer_pr',true,'checkbox');
-   make(root,'h3','События');
+   field(prefs,t('Параллельность','Parallel jobs'),doc,'parallel',4,'number');
+   field(prefs,t('Обязательные проверки','Required checks'),doc,'required',[]);
+   field(prefs,t('Отменять устаревшие','Cancel stale runs'),doc,'cancel_stale',true,'checkbox');
+   field(prefs,t('Приоритет PR','Prefer PR'),doc,'prefer_pr',true,'checkbox');
+   make(root,'h3',t('События','Events'));
+   const grid=make(root,'div');grid.className='ci-grid';
    for(const [event,name,defaults] of [
-      ['push','Push',{}],['pull_request','Pull request',{target:'main'}],['tag','Тег',{pattern:'v*'}],
-      ['manual','Вручную',{}],['schedule','Расписание',{cron:'0 3 * * *',timezone:'UTC',branch:'main'}],
-      ['api','API',{}],['webhook','Вебхук',{}],['pipeline','После пайплайна',{after:'push',status:'success'}]]){
-     const details=make(root,'details'),rule=doc.triggers[event]||defaults;
+      ['push','Push',{}],['pull_request','Pull request',{target:branch}],['tag',t('Тег','Tag'),{pattern:'v*'}],
+      ['manual',t('Вручную','Manual'),{}],['schedule',t('Расписание','Schedule'),{cron:'0 3 * * *',timezone:'UTC',branch}],
+      ['api','API',{}],['webhook',t('Вебхук','Webhook'),{}],['pipeline',t('После пайплайна','After pipeline'),{after:'push',status:'success'}]]){
+     const details=make(grid,'details'),rule=doc.triggers[event]||defaults;
      const title=make(details,'summary');
-     function refresh(){title.textContent=name+(doc.triggers[event]&&rule.enabled!==false?' · включено':' · отключено')}
+     function refresh(){
+       const active=!!doc.triggers[event]&&rule.enabled!==false;
+       title.textContent=name+(active?t(' · вкл.',' · on'):t(' · выкл.',' · off'));
+       title.dataset.enabled=String(active)
+     }
      refresh();
      const row=line(details);
-     const label=make(row,'label','Включить');label.className='row';
+     const label=make(row,'label',t('Включить','Enabled'));label.className='row';
      const enabled=make(label,'input');enabled.type='checkbox';enabled.checked=!!doc.triggers[event]&&rule.enabled!==false;
      function sync(){doc.triggers[event]=rule;rule.enabled=enabled.checked;refresh();update()}
      row.addEventListener('change',sync);
-     field(row,'Подтверждение',rule,'approval',false,'checkbox');
+     field(row,t('Подтверждение','Approval'),rule,'approval',false,'checkbox');
      for(const key of Object.keys(defaults))field(row,key,rule,key,defaults[key]);
-     if(event!=='tag'&&event!=='schedule')field(row,'Ветки',rule,'branches',[]);
-     if(event==='pull_request')field(row,'Действия',rule,'actions',[]);
-     if(['push','pull_request','tag'].includes(event))field(row,'Пути',rule,'paths',[]);
-     if(['api','webhook','manual'].includes(event))field(row,'Параметры',rule,'inputs',[]);
+     if(event!=='tag'&&event!=='schedule')field(row,t('Ветки','Branches'),rule,'branches',[]);
+     if(event==='pull_request')field(row,t('Действия','Actions'),rule,'actions',[]);
+     if(['push','pull_request','tag'].includes(event))field(row,t('Пути','Paths'),rule,'paths',[]);
+     if(['api','webhook','manual'].includes(event))field(row,t('Параметры','Inputs'),rule,'inputs',[]);
    }
-   make(root,'h3','Задания');
+   make(root,'h3',t('Задания','Jobs'));
    for(const [name,job] of Object.entries(doc.jobs)){
-     const d=make(root,'details');make(d,'summary',name);
+     const d=make(root,'details');make(d,'summary',name+' · '+(job.runner||''));
      const row=line(d);
-     field(row,'Раннер',job,'runner','linux');field(row,'Зависимости',job,'needs',[]);
-     field(row,'События',job,'on',[]);field(row,'Подтверждение',job,'approval',false,'checkbox');
-     field(d,'Команда',job,'run','');
+     field(row,t('Раннер','Runner'),job,'runner','linux');field(row,t('Зависимости','Needs'),job,'needs',[]);
+     field(row,t('События','Events'),job,'on',[]);field(row,t('Подтверждение','Approval'),job,'approval',false,'checkbox');
+     field(d,t('Команда','Command'),job,'run','');
      const caps=line(d);
-     field(caps,'CPU, с',job,'cpu',180,'number');field(caps,'Память, МиБ',job,'memory',512,'number');
-     field(caps,'Тайм-аут, с',job,'timeout',300,'number');
-     const del=make(d,'button','Убрать задание');del.type='button';
+     field(caps,t('CPU, с','CPU, s'),job,'cpu',180,'number');field(caps,t('Память, МиБ','Memory, MiB'),job,'memory',512,'number');
+     field(caps,t('Тайм-аут, с','Timeout, s'),job,'timeout',300,'number');
+     const del=make(d,'button',t('Убрать задание','Remove job'));
      del.onclick=()=>{delete doc.jobs[name];update();draw()}
    }
-   const add=make(root,'button','Добавить задание');add.type='button';
+   const form=line(root),jobName=make(form,'input');jobName.placeholder=t('Имя задания','Job name');
+   jobName.setAttribute('aria-label',jobName.placeholder);
+   const add=make(form,'button',t('Добавить задание','Add job'));
    add.onclick=()=>{
-     const name=prompt('Имя задания');
-     if(name&&/^[a-zA-Z0-9._-]{1,64}$/.test(name)&&!(name in doc.jobs)){
-       doc.jobs[name]={runner:'linux',run:'sh .rattleforge/workflow.sh'};update();draw()
+     const name=jobName.value.trim();
+     if(!/^[a-zA-Z0-9._-]{1,64}$/.test(name)||name in doc.jobs){
+       jobName.setCustomValidity(t('Укажите уникальное имя: a-z, A-Z, 0-9, ._-','Use a unique name: a-z, A-Z, 0-9, ._-'));
+       jobName.reportValidity();jobName.setCustomValidity('');return
      }
+     doc.jobs[name]={runner:'linux',run:'sh .rattleforge/workflow.sh'};update();draw()
+   };
+   if(doc.benchmarks)make(root,'small',t('Замеры настроены в YAML','Benchmarks configured in YAML'));
+   return true
+ }
+ const info=make(bar,'small');
+ builder.onclick=()=>{
+   if(draw()){mode(false);info.textContent=''}
+   else info.textContent=t('Примените YAML и откройте правила снова.','Apply YAML and reopen Rules.')
+ };
+ yaml.onclick=()=>mode(true);
+ if(editor.dataset.new==='true'){
+   const select=make(bar,'select');
+   select.setAttribute('aria-label',t('Шаблон','Template'));
+   for(const title of [t('Выбрать шаблон','Choose template'),t('Основная ветка и PR','Default branch and PRs'),t('Теги версий','Version tags'),t('По расписанию','Scheduled'),t('Замеры','Benchmarks')])make(select,'option',title);
+   select.onchange=()=>{
+     const job={runner:'linux',run:'sh .rattleforge/workflow.sh'};
+     const common={push:{branches:[branch]},manual:{},pull_request:{target:branch}};
+     const options=[null,common,{tag:{pattern:'v*'},manual:{}},{schedule:{cron:'0 3 * * *',timezone:'UTC',branch},manual:{}},common];
+     const idx=select.selectedIndex;select.selectedIndex=0;
+     if(!idx||!confirm(t('Заменить черновик шаблоном?','Replace draft with this template?')))return;
+     const doc={triggers:options[idx],jobs:{test:job}};
+     if(idx===4){
+       job.run='sh .rattleforge/bench.sh';
+       doc.benchmarks={job:'test',baseline:branch,results:'benchmark.json',repeats:3,on_regression:'warn',metrics:{rps:{unit:'req/s',better:'higher',tolerance:2},p99:{unit:'ms',better:'lower',tolerance:2}}}
+     }
+     editor.value=JSON.stringify(doc,null,2);draw();mode(idx===4)
    }
  }
- draw();editor.oninput=draw;
+ mode(!draw())
 })();
 "###;
