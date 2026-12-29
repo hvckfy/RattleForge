@@ -71,7 +71,10 @@ label, system and architecture. Use a different label for each trust boundary.
 The worker checks the checksum before extracting a download.
 
 The runner requests a file token with `POST /_runner/job-token?id=N&attempt=A`.
-It can only transfer bundles for that live unprotected pipeline attempt.
+This form transfers bundles for a live unprotected pipeline attempt.
+Protected jobs with approved imports use the separate `&readonly=1` mode.
+That credential permits only downloads of declared artifact dependencies.
+It cannot upload files or read caches. Requesting the wrong mode returns 403.
 Reissuing the token, revoking the runner, cancelling the run, finishing or
 losing the lease ends access. The worker keeps both credentials out of build
 scripts. This token cannot publish releases or change project settings.

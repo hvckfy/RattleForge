@@ -137,7 +137,9 @@ impl Actions {
         })
     }
 
-    /// One revocable file capability per unprotected pipeline attempt.
+    /// One revocable file capability per live attempt. Protected jobs only
+    /// receive an explicit dependency reader. Never upgrade a read-only
+    /// request to a normal writer, even on a job eligible for writes.
     /// The runner credential never goes to the blob service or build script.
     pub fn file_token(&self,token:&str,id:i64,attempt:i64,read_only:bool)->Result<String,Error>{
         let tag=self.digest(token)?;
@@ -148,8 +150,10 @@ impl Actions {
                 SELECT l.id,l.attempt,l.runner_id,? FROM rf_live_leases l
                 JOIN rf_runs q ON l.id=q.id JOIN rf_ci_jobs j ON j.run=l.id
                 WHERE l.id=? AND l.attempt=? AND l.runner_id=? AND
-                  ((q.secret_id IS NULL AND NOT EXISTS(SELECT 1 FROM rf_release_jobs a WHERE a.run=q.id))
-                    OR (?=1 AND EXISTS(SELECT 1 FROM rf_ci_downloads d WHERE d.run=q.id)))
+                  CASE WHEN ?=1 THEN
+                    (q.secret_id IS NOT NULL OR EXISTS(SELECT 1 FROM rf_release_jobs a WHERE a.run=q.id))
+                    AND EXISTS(SELECT 1 FROM rf_ci_downloads d WHERE d.run=q.id)
+                  ELSE q.secret_id IS NULL AND NOT EXISTS(SELECT 1 FROM rf_release_jobs a WHERE a.run=q.id) END
                 ON CONFLICT(run) DO UPDATE SET digest=excluded.digest,attempt=excluded.attempt,runner=excluded.runner",
                 &[digest,Value::Integer(id),Value::Integer(attempt),Value::Integer(runner),Value::Integer(read_only as i64)])?;
             changed(tx,Error::Denied)?;

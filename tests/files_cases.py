@@ -152,6 +152,7 @@ jobs:
     checksum = sha256(bundle).hexdigest()
     upload = "/_runner/blob" + lease
     cache = "&kind=cache&platform=linux-x86_64&key=cargo-f00d"
+    runner_post("job-token" + lease + "&readonly=1", 403, worker)
     old_token = runner_post("job-token" + lease, 200, worker)["token"]
     token = runner_post("job-token" + lease, 200, worker)["token"]
     check(token != old_token, "Transfer token not rotated")
@@ -171,6 +172,7 @@ jobs:
     check(json.loads(deploy["pipeline"])["downloads"] == [build["id"]], "Missing artifact dependency")
     next_lease = f"?id={deploy['id']}&attempt={deploy['attempt']}"
     download = "/_runner/blob" + next_lease
+    runner_post("job-token" + next_lease + "&readonly=1", 403, worker)
     token = runner_post("job-token" + next_lease, 200, worker)["token"]
     request(download + "&kind=artifact&source=1", token, status=403)
     check(request(download + f"&kind=artifact&source={build['id']}", token) == bundle, "Wrong dependency bytes")
