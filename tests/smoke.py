@@ -707,7 +707,12 @@ def mcp(owner, member):
     check("a+b & 1.txt" in result["content"][0]["text"], "MCP tree read failed")
     prior = rpc("tools/call", {"name": "tree", "arguments": args}, credential=member_token)
     check("a+b & 1.txt" in prior["content"][0]["text"], "MCP did not honor repository membership")
+    check("alice/Demo.v1" in call("search", {"query":"Demo"}, member_token)["content"][0]["text"],
+          "MCP search missed a visible repository")
     revoke(owner, member)
+    after = call("search", {"query":"Demo"}, member_token)
+    check(not after["isError"] and "alice/Demo.v1" not in after["content"][0]["text"],
+          "MCP search retained a revoked repository")
     denied = rpc("tools/call", {"name": "tree", "arguments": args}, credential=member_token)
     check(denied.get("isError"), "MCP retained access after membership removal")
     current = Controls(owner.request(settings))
@@ -720,6 +725,21 @@ def mcp(owner, member):
     for restricted in ("delete_issue", "delete_repository", "invite_member", "add_user", "get_secret", "remove_runner"):
         blocked = call(restricted, write, writer)
         check(blocked["isError"] and "Скажите" in blocked["content"][0]["text"], "Missing manual instructions")
+    picture = {"display":"Alice","bio":"CI profile"}
+    for illegal in ("","f","0011","bad!"):
+        check(call("update_profile",dict(picture,avatar_hex=illegal),writer)["isError"], "Invalid MCP avatar")
+    png = ("89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c02"
+           "0000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082")
+    check(not call("update_profile",dict(picture,avatar_hex=png),writer)["isError"], "Profile write")
+    check(call("avatar", {"name":"alice"},writer)["content"][0]["text"].lower()==png, "MCP avatar round trip")
+    for mode in ("on","off"):
+        check(not call("pin_repository",dict(write,mode=mode),writer)["isError"], "MCP pin")
+    release = dict(write,name="mcp-test",branch="main",sha=json.loads(result["content"][0]["text"])["commit"],
+                   notes="MCP release",filename="build.bin",asset_hex="0100ff")
+    check(call("publish_release",dict(release,filename="../file"),writer)["isError"], "Invalid attachment name")
+    check(not call("publish_release",release,writer)["isError"], "Publish MCP release")
+    asset = call("release_asset",dict(project,name="mcp-test"),writer)
+    check(not asset["isError"] and asset["content"][0]["text"].lower()=="0100ff", "MCP attachment round trip")
     bad = dict(write, repo_id=repo["id"]+1, title="Stale")
     check(call("create_issue", bad, writer)["isError"], "Unexpected repository generation accepted")
     new = call("create_issue", dict(write, title="MCP fixture", body="First\nSecond"), writer)

@@ -15,6 +15,11 @@ pub fn install(db:&mut Connection)->Result<(),fang_sqlite::Error>{
 pub fn publish(db:&mut Connection,user:i64,repo:i64,store:&str,tag:String,source:&str,oid:&str,
     notes:String,name:String,bytes:Vec<u8>)->Result<(),Error>{
     if !forge_git::valid_branch(&tag) || !forge_git::valid_oid(oid) || notes.len()>8192{return Err(Error::BadRequest);}
+    if name.is_empty()!=bytes.is_empty() || bytes.len()>49152 || name.len()>128 ||
+        (!name.is_empty() && (!name.as_bytes()[0].is_ascii_alphanumeric() ||
+            !name.bytes().all(|b|b.is_ascii_alphanumeric() || b"._-".contains(&b)))){
+        return Err(Error::BadRequest);
+    }
         let mut tx=db.transaction().map_err(|_|Error::Internal)?;
         if tx.query("SELECT 1 FROM rf_visible WHERE viewer_id=? AND id=? AND can_write=1",
             &[Value::Integer(user),Value::Integer(repo)]).map_err(|_|Error::Internal)?.is_empty(){return Err(Error::Forbidden);}
@@ -45,8 +50,6 @@ pub fn show(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
             if part.name.as_slice()==b"asset" {
                 if !part.data.is_empty(){
                     name=String::from_utf8(part.filename.ok_or(Error::BadRequest)?).map_err(|_|Error::BadRequest)?;
-                    if name.is_empty() || name.len()>128 || !name.as_bytes()[0].is_ascii_alphanumeric() ||
-                        !name.bytes().all(|b|b.is_ascii_alphanumeric() || b"._-".contains(&b)){return Err(Error::BadRequest);}
                     bytes=part.data;
                 }
                 continue;
