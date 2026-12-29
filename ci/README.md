@@ -149,7 +149,9 @@ Use either `secret: 4` or `secrets: [4, 8]` for up to eight distinct repository
 secret IDs. Supply `target` (confirmed runner ID) on an environment job restricted
 to `on: [tag]`. Owner approval is the default. The worker must opt in with
 `--allow-secrets` and explicitly allow the input and `refs/tags/TAG` in `input_branches`.
-Secret jobs suppress output and cannot declare a matrix, outputs, artifact or cache transfers. The stock sandbox has no network and a minimal
+Secret jobs suppress output by default and cannot declare a matrix, outputs,
+artifact exports or cache transfers. Only a trusted Shell worker can opt in
+to literal log masking. The stock sandbox has no network and a minimal
 BusyBox tree. Jobs use independent snapshots with no shared workspace.
 Publishing externally requires a separately provisioned compatible executor.
 
@@ -192,6 +194,39 @@ Keep each worker's input allowlist up to date. A run can receive up to
 16 plain variables and 8 secrets, all under distinct `RF_INPUT_` names.
 Conflicting names fail dispatch. Rotating a bound secret invalidates queued
 and running jobs. Update the policy and any operator grants to the new IDs.
+
+## Release jobs
+
+Use an explicitly approved job to publish files with a short-lived release
+credential. Specify the exact dedicated project runner, a matching protected
+tag, environment and `approval: required`. The protected Docker profile must
+allow publishing. Jobs using `api_scope: release` cannot request secrets,
+export artifacts, use caches, declare outputs or opt in to automatic approval.
+
+```yaml
+triggers: {tag: {pattern: "v*"}}
+protected_tags: ["v*"]
+environments: [production]
+jobs:
+  package: {runner: builder, run: "sh ci/package.sh", artifacts: [dist]}
+  publish:
+    on: [tag]
+    needs: [package]
+    approval: required
+    environment: production
+    runner: publisher
+    target: 3
+    api_scope: release
+    import_artifacts: true
+    run: "sh ci/publish.sh"
+```
+
+By default, neither secret jobs nor release jobs receive upstream artifacts.
+To import them, both the job (`import_artifacts: true`) and the worker
+profile (`allow_protected_downloads: true`) must opt in. This requires a
+dedicated project runner and manual approval. Review the producing jobs and
+files before approving. Only successful direct dependencies can provide a
+bundle. Treat downloaded files as data and do not execute them.
 
 ## Optional preapproved deployments
 

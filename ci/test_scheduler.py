@@ -46,6 +46,24 @@ jobs:
     run: "sh deploy.sh"
 """
 
+PUBLISH = """
+triggers: {tag: {pattern: '**'}}
+environments: [prod]
+protected_tags: ['v*']
+jobs:
+  package: {runner: builder, run: build, artifacts: [dist]}
+  publish:
+    needs: [package]
+    runner: dedicated
+    on: [tag]
+    environment: prod
+    approval: required
+    api_scope: release
+    import_artifacts: true
+    target: 3
+    run: "sh publish.sh"
+"""
+
 
 class Cases(unittest.TestCase):
     def setUp(self):
@@ -543,6 +561,62 @@ class Cases(unittest.TestCase):
                 self.send("retry",1)
         self.send("approve",1)
         self.assertEqual(self.statuses(), {"deploy":"queued"})
+
+    def prepare_publisher(self, source=PUBLISH):
+        db = self.db
+        db.executescript("""
+        CREATE TABLE rf_targets(id INTEGER PRIMARY KEY,project,label,paused,scope);
+        INSERT INTO rf_targets VALUES(3,1,'dedicated',0,1);
+        INSERT INTO rf_action_inputs VALUES(4,1,NULL,'KEY');
+        """)
+        self.send("apply", source)
+        self.assertEqual(self.msg(),"Saved")
+        self.git("tag","v1")
+        self.step()
+        self.send("approve",1)
+        db.execute("UPDATE rf_runs SET state='success'")
+        self.step()
+        self.assertEqual(self.statuses(), {"package":"success","publish":"approval"})
+
+    def test_release_requires_manual_approval_and_exact_runner(self):
+        self.prepare_publisher()
+        db = self.db
+        db.execute("UPDATE rf_targets SET scope=-1")
+        self.send("approve",1)
+        self.assertEqual(self.statuses()["publish"],"failed")
+        db.execute("UPDATE rf_targets SET scope=1")
+        self.send("retry",1)
+        self.send("approve",1)
+        self.assertEqual(self.statuses()["publish"],"queued")
+        self.assertEqual(tuple(db.execute("SELECT secret_id,target FROM rf_runs WHERE id=2").fetchone()),(None,None))
+        self.assertEqual(tuple(db.execute("SELECT run,target FROM rf_release_jobs").fetchone()),(2,3))
+        self.assertEqual(tuple(db.execute("SELECT run,source FROM rf_ci_downloads").fetchone()),(2,1))
+        spec = json.loads(db.execute("SELECT spec FROM rf_ci_jobs WHERE run=2").fetchone()[0])
+        self.assertEqual(spec["api_scope"],"release")
+        self.assertEqual(spec["downloads"],[1])
+        self.assertNotIn("import_artifacts",spec)
+
+    def test_secret_download_requires_explicit_opt_in(self):
+        self.prepare_publisher(PUBLISH.replace("api_scope: release","secret: 4"))
+        self.send("approve",1)
+        spec = json.loads(self.db.execute("SELECT spec FROM rf_ci_jobs WHERE run=2").fetchone()[0])
+        self.assertEqual(spec["downloads"],[1])
+        self.assertNotIn("api_scope",spec)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM rf_release_jobs").fetchone()[0],0)
+
+    def test_release_without_import_and_invalid_scopes(self):
+        for bad in ("secret: 4", "cache: {key: k, paths: [target]}", "artifacts: [bin]",
+                    "outputs: [KEY]", "when: always"):
+            self.assertRaises(ValueError,parse,PUBLISH.replace("target: 3","target: 3\n    "+bad))
+        for before, after in (("approval: required","approval: trusted"),("approval: required",""),
+                              ("api_scope: release","api_scope: admin"),("target: 3",""),
+                              ("import_artifacts: true","import_artifacts: 1")):
+            self.assertRaises(ValueError,parse,PUBLISH.replace(before,after))
+        self.assertNotIn("publish",plan(parse(PUBLISH),"tag","other")[0])
+        self.prepare_publisher(PUBLISH.replace("import_artifacts: true",""))
+        self.send("approve",1)
+        spec = json.loads(self.db.execute("SELECT spec FROM rf_ci_jobs WHERE run=2").fetchone()[0])
+        self.assertNotIn("downloads",spec)
 
     def test_unscoped_secrets_keep_existing_approved_target_policy(self):
         self.prepare_deploy()

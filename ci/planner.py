@@ -80,7 +80,7 @@ def benchmark_config(bench, jobs):
     if "job" not in bench and len(jobs) == 1:
         bench["job"] = next(iter(jobs))
     name = bench.get("job")
-    check(isinstance(name, str) and name in jobs and "secret" not in jobs[name],
+    check(isinstance(name, str) and name in jobs and "target" not in jobs[name],
           "benchmarks.job must name one unprotected job")
     check(type(bench.get("repeats", 1)) is int and 1 <= bench.get("repeats", 1) <= 15, "benchmarks.repeats")
     check(bench.get("on_regression", "warn") in ("warn", "fail"), "benchmarks.on_regression")
@@ -106,7 +106,7 @@ AXIS = re.compile(r"\$\{([A-Z][A-Z0-9_]{0,47})\}")
 JOB_KEYS = {
     "run", "runner", "needs", "on", "approval", "environment", "secret", "secrets", "target", "paths",
     "cpu", "memory", "timeout", "cpus", "disk", "network", "image", "if", "when",
-    "matrix", "outputs", "from", "artifacts", "cache",
+    "matrix", "outputs", "from", "artifacts", "cache", "api_scope", "import_artifacts",
 }
 MAXIMUM = {"cpu": 604800, "memory": 1048576, "timeout": 86400, "cpus": 1024, "disk": 16777216}
 
@@ -156,9 +156,16 @@ def validate_job(job, name):
               and all(type(v) is int and 0 < v < 2**63 for v in ids)
               and len(ids) == len(set(ids)), "secrets")
         job["secret"] = ids[0]
-    if "secret" in job:
+    if "api_scope" in job:
+        check(job["api_scope"] == "release" and "secret" not in job
+              and job.get("approval") == "required" and job.get("when","success") == "success",
+              "release jobs require explicit approval and no secrets")
+    if "import_artifacts" in job:
+        check(job["import_artifacts"] is True and job.get("needs") and "target" in job
+              and job.get("approval") != "trusted", "protected downloads require manual approval and needs")
+    if "secret" in job or "api_scope" in job:
         check(not {"matrix", "outputs", "from", "artifacts", "cache"} & job.keys(),
-              "secret jobs cannot use a matrix, outputs or transfers")
+              "protected jobs cannot use a matrix, outputs, artifact exports or cache")
 
 
 def expand(doc):
@@ -269,9 +276,10 @@ def parse(source, templates=None):
         check(isinstance(job.get("paths",[]),list) and all(isinstance(v,str) for v in job.get("paths",[])),"paths")
         if "environment" in job:
             check(job["environment"] in doc.get("environments",[]),"unknown environment")
-        if "secret" in job or "target" in job:
+        if "secret" in job or "target" in job or "api_scope" in job:
             check("environment" in job and job.get("on")==["tag"] and doc.get("protected_tags"),"secret requires protected tag and environment")
-            check(all(type(job.get(k)) is int and 0 < job[k] < 2**63 for k in ("secret","target")),"secret/target")
+            keys = ("target",) if "api_scope" in job else ("secret", "target")
+            check(all(type(job.get(k)) is int and 0 < job[k] < 2**63 for k in keys),"secret/target")
     for _ in jobs:
         done.update(n for n,j in jobs.items() if set(j.get("needs",[]))<=done)
     check(len(done)==len(jobs),"dependency cycle")
@@ -306,7 +314,7 @@ def plan(doc,event,ref,files=(),target="",action="",params=None,open_pr=False):
             why.append(name+": event/path filter")
         elif not condition_matches(j.get("if", {}), ref, target, action, {**params, **j["params"]}):
             why.append(name+": condition not met")
-        elif "secret" in j and not protected:
+        elif "target" in j and not protected:
             why.append(name+": unprotected tag")
         else:
             # A trusted candidate is still gated. Only the scheduler can

@@ -229,7 +229,7 @@ def job_task(data, name, bench):
                 cpu=j.get("cpu", 180), memory=j.get("memory", 512), timeout=j.get("timeout", 300))
     if bench.get("job") == name:
         task["benchmark"] = {"results": bench["results"], "repeats": bench.get("repeats", 1)}
-    for key in ("cpus", "disk", "network", "image", "cache", "artifacts"):
+    for key in ("cpus", "disk", "network", "image", "cache", "artifacts", "api_scope"):
         if key in j:
             task[key] = j[key]
     return task
@@ -355,6 +355,12 @@ def dispatch(db, cfg, p, data, name, bench, states, runs, outputs):
     variables = pipeline_variables(db, cfg, environment)
     names = {field for _, field in variables}
     check(len(names) == len(variables) <= 16, "conflicting or excessive variables")
+    if "api_scope" in j or j.get("import_artifacts"):
+        check(p["event"] == "tag" and data["tag"] and not data["historical"]
+              and db.execute("""SELECT 1 FROM rf_targets t JOIN rf_repos r ON r.id=t.project
+                    WHERE t.id=? AND t.project=? AND t.scope=t.project AND t.label=? AND t.paused=0
+                    AND r.owner_id=? AND r.ready=1""", (j["target"], repo, j["runner"], cfg["owner"])).fetchone(),
+              "dedicated project runner required")
     if "secret" in j:
         for key in j.get("secrets", [j["secret"]]):
             secret = db.execute("""SELECT coalesce(s.name,a.name) FROM rf_targets t
@@ -369,23 +375,27 @@ def dispatch(db, cfg, p, data, name, bench, states, runs, outputs):
                 (cfg["owner"], repo, key, j["target"], j["runner"], environment)).fetchone()
             check(secret and secret[0] not in names, "secret unavailable or conflicting")
             names.add(secret[0])
-    else:
+    if "target" not in j:
         for param, ref in j.get("from", {}).items():
             producer, _, key = ref.rpartition(".")
             check(states[producer] == "success", "producer failed")
             if producer not in outputs:
                 outputs[producer] = output_values(db, runs[producer], data["jobs"][producer]["outputs"])
             task["inputs"][param] = outputs[producer][key]
+    if "target" not in j or j.get("import_artifacts"):
         downloads = [runs[n] for n in j.get("needs", [])
                      if states[n] == "success" and "artifacts" in data["jobs"][n]]
+        check(not j.get("import_artifacts") or downloads, "missing approved artifacts")
         if downloads:
             task["downloads"] = downloads
     spec = job_spec(task)
     rid = db.execute("""INSERT INTO rf_runs(repo_id,author_id,branch,oid,label,secret_id,target)
          VALUES(?,?,?,?,?,?,?)""", (repo, cfg["owner"], p["ref"], p["oid"], j["runner"],
-                                    j.get("secret"), j.get("target"))).lastrowid
+                                    j.get("secret"), j.get("target") if "secret" in j else None)).lastrowid
     # Even "" is explicit: direct jobs have no row and cannot use scoped inputs.
     db.execute("INSERT INTO rf_run_env(run,environment) VALUES(?,?)", (rid, environment))
+    if "api_scope" in j:
+        db.execute("INSERT INTO rf_release_jobs(run,target) VALUES(?,?)", (rid, j["target"]))
     db.execute("UPDATE rf_ci_jobs SET run=?,spec=? WHERE pipe=? AND name=?", (rid, spec, p["id"], name))
     if len(j.get("secrets", [])) > 1:
         db.executemany("INSERT INTO rf_extra_secrets(run,input) VALUES(?,?)",
