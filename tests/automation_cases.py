@@ -39,7 +39,19 @@ def check_automation(owner, post_runs, db, root, worker):
         if status == 204:
             check(not raw, "Unexpected automation body")
             return
-        return json.loads(raw)
+        result = json.loads(raw)
+        # These three responses moved from JsonWriter to generated codecs.
+        # Check the public wire format, including member order and escaping.
+        if path.startswith("branches?name=") or (path.startswith("runs") and status == 201):
+            check(response.getheader("Content-Type") == "application/json", "Wrong JSON content type")
+            if status == 201:
+                check(type(result["id"]) is int and result["id"] > 0, "Invalid run ID")
+                expected = {"id": result["id"], "sha": result["sha"]}
+            else:
+                expected = {"name": result["name"], "sha": result["sha"]}
+            check(raw == json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode(),
+                  f"Automation {path} changed JSON representation")
+        return result
 
     call("repository", status=403, token=None)
     call("repository", status=403, token=worker)
@@ -58,6 +70,13 @@ def check_automation(owner, post_runs, db, root, worker):
     check(call("tags?name=api-check", token=refs) == {"name": "api-check", "sha": ref, "commit": head},
           "Expected both tag object and peeled commit")
     check(call("branches?name=main", token=refs) == {"name": "main", "sha": head}, "Missing branch tip")
+    special = 'test/ветка"1'
+    call("branches", {"name": special, "branch": "main", "sha": head}, 204, refs)
+    check(call("branches?" + urlencode({"name": special}), token=refs) == {"name": special, "sha": head},
+          "Escaped branch name changed")
+    call("branches/delete", {"name": special, "sha": head}, 204, refs)
+    call("branches?name=main&name=other", status=400, token=refs)
+    call("branches?name=..", status=422, token=refs)
     check(call("tags", token=refs) == call("tags"), "Wrong ref scope")
     call("tags/delete", {"name": "api-check", "sha": head}, 409, refs)
     call("tags/delete", {"name": "api-check", "sha": ref}, 204, refs)

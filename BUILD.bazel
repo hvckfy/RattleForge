@@ -1,10 +1,19 @@
-load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+rattle_library(
+    name = "forge_api_models",
+    root = "api/automation.rt",
+    srcs = ["api/automation.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
 
 rattle_binary(
     name = "rattleforge",
     root = "src/main.rt",
     srcs = glob(["src/*.rt"]),
     deps = [
+        ":forge_api_models",
         "//forge_access:forge_access",
         "//forge_actions:forge_actions",
         "//forge_git:forge_git",

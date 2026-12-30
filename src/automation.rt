@@ -4,6 +4,7 @@ use crate::{State, storage::{bearer, number}, web::{Reply, optional, value}};
 use fang::{App, ApplicationError as Error, JsonArray, JsonError, JsonLimits, JsonWriter, Request, Response, Status};
 use fang_sqlite::{Connection, Value::{Integer as I, Null, Text as T}};
 use forge_actions as jobs;
+use forge_api_models::{Model_BranchTip, Model_RunCreated};
 use std::{io, sync::Arc};
 
 fn failure(error: jobs::Error) -> Error {
@@ -34,6 +35,11 @@ fn runner(row: &jobs::Runner) -> Result<JsonWriter, JsonError> {
 
 fn object(row: JsonWriter) -> Reply {
     Response::json(Status::Ok, row.finish()).map_err(encoding)
+}
+
+fn run_created(id: i64, sha: String) -> Reply {
+    let result = Model_RunCreated { f_id: id, f_sha: sha };
+    Response::json(Status::Created, result.to_json().map_err(|_| Error::Internal)?).map_err(encoding)
 }
 
 pub fn window(req: &Request, max: i64) -> Result<(i64, i64), Error> {
@@ -118,8 +124,8 @@ fn read(s: &State, repo: i64, owner: i64, route: &str, req: &Request) -> Reply {
             if query.optional("name").map_err(|_| Error::BadRequest)?.is_some() {
                 let name = value(&query, "name")?;
                 if !forge_git::valid_branch(&name) { return Err(Error::UnprocessableContent); }
-                let row = JsonWriter::new().string("name", name.as_bytes()).map_err(encoding)?;
                 if route == "/api/v1/tags" {
+                    let row = JsonWriter::new().string("name", name.as_bytes()).map_err(encoding)?;
                     let (sha, commit) = forge_git::tag_revision(&path, &name).map_err(|_| Error::NotFound)?;
                     let row = row.string("sha", sha.as_bytes()).map_err(encoding)?;
                     return object(match commit {
@@ -128,7 +134,8 @@ fn read(s: &State, repo: i64, owner: i64, route: &str, req: &Request) -> Reply {
                     }.map_err(encoding)?);
                 }
                 let sha = forge_git::resolve(&path, &name).map_err(|_| Error::NotFound)?;
-                return object(row.string("sha", sha.as_bytes()).map_err(encoding)?);
+                let tip = Model_BranchTip { f_name: name, f_sha: sha };
+                return Response::json(Status::Ok, tip.to_json().map_err(|_| Error::Internal)?).map_err(encoding);
             }
             let refs = if route == "/api/v1/tags" { forge_git::tags(&path) } else { forge_git::branches(&path) }
                 .map_err(|_| Error::ServiceUnavailable)?;
@@ -311,9 +318,7 @@ fn write(s: &State, repo: i64, owner: i64, route: &str, req: &Request) -> Reply 
             let expected = optional(&form, "sha")?;
             if !expected.is_empty() && expected != sha { return Err(Error::Conflict); }
             let id = api.enqueue(owner, repo, &branch, &sha, &label).map_err(failure)?;
-            let doc = JsonWriter::new().integer("id", id).map_err(encoding)?
-                .string("sha", sha.as_bytes()).map_err(encoding)?;
-            return Response::json(Status::Created, doc.finish()).map_err(encoding);
+            return run_created(id, sha);
         }
         "/api/v1/runs/cancel" => api.cancel_active(owner, repo, number(req, b"id")?).map_err(failure)?,
         "/api/v1/runs/retry" => {
@@ -321,9 +326,7 @@ fn write(s: &State, repo: i64, owner: i64, route: &str, req: &Request) -> Reply 
             let path = forge_git::repo_path(&s.root, repo).map_err(|_| Error::Internal)?;
             let sha = forge_git::resolve(&path, &previous.branch).map_err(|_| Error::Conflict)?;
             let id = api.retry_standalone(owner, repo, previous.id, &sha).map_err(failure)?;
-            let doc = JsonWriter::new().integer("id", id).map_err(encoding)?
-                .string("sha", sha.as_bytes()).map_err(encoding)?;
-            return Response::json(Status::Created, doc.finish()).map_err(encoding);
+            return run_created(id, sha);
         }
         "/api/v1/runners/slots" => return set_slots(s, repo, owner, req),
         "/api/v1/pipelines" | "/api/v1/pipelines/cancel" | "/api/v1/pipelines/retry" =>

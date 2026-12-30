@@ -150,3 +150,30 @@ Artifact imports require `import_artifacts: true` and runner opt-in.
 The release index and file downloads are limited to that release. Publishing
 it as latest clears the previous latest flag. Reissuing the token,
 cancellation, finish and lease loss end the grant.
+
+## Generated response models
+
+The [OpenAPI 3.2 schema](../api/automation.json) defines two response models.
+`BranchTip` covers an exact branch lookup (HTTP 200). `RunCreated` covers
+standalone run creation and retry (HTTP 201). The server still handles
+routing, permissions and form parsing. The schema deliberately leaves
+`paths` empty. Lists, errors and tags with nullable commits retain their
+existing encoders.
+
+The [checked-in codecs](../api/automation.rt) come from
+[Fang 126308d](https://github.com/hvckfy/Rattle-Fang/tree/126308d7c322d8dafa9ca126c0931a82934cb4f5/tools/fang-openapi-codegen).
+After editing the schema or changing `FANG_REV`, regenerate from the repository
+root on the Linux build host. Review the diff before committing both files.
+
+```sh
+set -eu
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+bazel run @fang//tools/fang-openapi-codegen:fang_openapi_codegen -- --json-codecs \
+  < api/automation.json > "$tmp"
+install -m 644 "$tmp" api/automation.rt
+```
+
+The release workflow compares the native generator's output byte for byte
+with the checked-in source. The HTTP smoke suite checks exact response
+bytes, including member order, escaping, content type and status codes.
