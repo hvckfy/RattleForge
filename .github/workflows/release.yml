@@ -53,6 +53,12 @@ jobs:
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
+      - name: Verify generated automation models against the pinned Fang generator
+        run: |
+          set -euo pipefail
+          bazel run --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
+            @fang//tools/fang-openapi-codegen:fang_openapi_codegen -- --json-codecs \
+            < api/automation.json | diff -u api/automation.rt -
       - name: Compile server and SSH helper
         run: |
           set -euo pipefail
@@ -63,6 +69,8 @@ jobs:
       - name: Exercise browser, Git, TLS, SSH and runner
         run: |
           set -euo pipefail
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
+            --test_output=errors //forge_access:access_test
           python3 -m unittest discover -s runner
           python3 -m unittest discover -s tests -p 'test_*.py'
           /usr/bin/python3 -c 'import yaml' || sudo apt-get install -y python3-yaml

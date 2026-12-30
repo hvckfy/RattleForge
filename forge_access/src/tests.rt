@@ -13,6 +13,44 @@ pub(crate) fn server() -> (Access, String) {
 }
 
 #[test]
+fn activity_window_preserves_utc_column_order() {
+    let mut db = Connection::memory(0).unwrap();
+    let rows = db.query("SELECT unixepoch('2026-01-15')/86400,
+        date('2026-01-15','-83 days'),date('2026-01-15')", &[]).unwrap();
+    let window = ActivityWindow::decode(&rows[0]).unwrap();
+    assert_eq!(window.today, 20468);
+    assert_eq!(window.first, "2025-10-24");
+    assert_eq!(window.last, "2026-01-15");
+
+    // Both dates are TEXT. Check the real profile SELECT against its own UTC
+    // day so a column swap fails even when the test straddles midnight.
+    let (a, admin) = server();
+    let profile = a.activity_profile(&admin, "admin").unwrap();
+    let timestamp = Value::Integer(profile.today * 86400);
+    let dates = db.query("SELECT date(?,'unixepoch','-83 days'),date(?,'unixepoch')",
+        &[timestamp.clone(), timestamp]).unwrap();
+    assert_eq!(dates[0], vec![text(&profile.first), text(&profile.last)]);
+}
+
+#[test]
+fn activity_window_rejects_malformed_rows() {
+    use fang_sqlite::RowError;
+    let day = Value::Integer(20468);
+    let first = text("2025-10-24");
+    let last = text("2026-01-15");
+    assert!(matches!(ActivityWindow::decode(&[day.clone(), first.clone()]),
+        Err(RowError::WidthMismatch { expected: 3, actual: 2 })));
+    assert!(matches!(ActivityWindow::decode(&[day.clone(), first.clone(), last.clone(), Value::Null]),
+        Err(RowError::WidthMismatch { expected: 3, actual: 4 })));
+    assert!(matches!(ActivityWindow::decode(&[text("20468"), first.clone(), last.clone()]),
+        Err(RowError::TypeMismatch { column: 0 })));
+    assert!(matches!(ActivityWindow::decode(&[day.clone(), Value::Null, last]),
+        Err(RowError::UnexpectedNull { column: 1 })));
+    assert!(matches!(ActivityWindow::decode(&[day, first, Value::Integer(0)]),
+        Err(RowError::TypeMismatch { column: 2 })));
+}
+
+#[test]
 fn configuration_and_schema_fail_closed() {
     fn shared<T: Send + Sync>() {}
     shared::<std::sync::Arc<Access>>();

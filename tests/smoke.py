@@ -3,6 +3,7 @@
 import argparse
 import base64
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from html import unescape
 from http.client import HTTPConnection
@@ -389,7 +390,11 @@ def join(owner, member, role):
 
 
 def activity(browser, count, email="alice@example.invalid"):
+    before = datetime.now(timezone.utc).date()
     page = browser.request("/activity", {"email": email})
+    after = datetime.now(timezone.utc).date()
+    check(any(f"<p>{day - timedelta(days=83)} — {day} UTC</p>" in page for day in (before, after)),
+          "Unexpected 12-week UTC activity interval")
     check(f"<h2>Коммиты · {count}</h2>" in page, "Unexpected visible commit count")
     check("Неполный результат" not in page and page.count('<li class="level') == 84,
           "Incomplete 12-week activity grid")

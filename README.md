@@ -119,6 +119,14 @@ also needs GCC, make, Perl and GnuPG. Use Python 3.9+ for the integration
 fixtures and the OpenSSL command-line tools for the temporary HTTPS certificate.
 The browser fixture expects a free loopback port 8080.
 
+The shared `FANG_REV` in [MODULE.bazel](MODULE.bazel) also pins the
+[automation model generator](docs/automation.md#generated-response-models).
+The profile and `/activity` share a typed SQLite decoder for the UTC day
+number and the two dates of the 12-week interval. It checks column count,
+storage classes and nulls at runtime. The access tests check the date order
+separately because SQLite represents both dates as text. No schema migration
+is needed.
+
 ```sh
 bazel build //:rattleforge //forge_ssh:rattleforge_ssh
 bazel test //forge_access:access_test //forge_work:work_test //forge_git_http:http_test //forge_ssh:ssh_test
