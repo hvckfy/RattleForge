@@ -2,8 +2,7 @@ use crate::i18n::s;
 use crate::views::{base, h, page};
 use crate::web::{Reply, Viewer, access, optional, value};
 use fang::{ApplicationError as Error, Request};
-use fang_sqlite::Value;
-use forge_access::ActivityProfile;
+use forge_access::{ActivityProfile, ActivityWindow};
 use std::time::{Duration, Instant};
 
 fn render_grid(v: &Viewer, days: &[i64]) -> (i64, String) {
@@ -117,8 +116,8 @@ pub fn show(v: &Viewer, req: &Request, post: bool) -> Reply {
     let mut db = forge_work::open(&v.state.db).map_err(|_| Error::ServiceUnavailable)?;
     let rows = db.query("SELECT unixepoch()/86400, date('now','-83 days'), date('now')", &[])
         .map_err(|_| Error::ServiceUnavailable)?;
-    let [Value::Integer(today), Value::Text(first), Value::Text(last)] =
-        rows.first().ok_or(Error::Internal)?.as_slice() else { return Err(Error::Internal); };
+    let ActivityWindow { today, first, last } =
+        ActivityWindow::decode(rows.first().ok_or(Error::Internal)?).map_err(|_| Error::Internal)?;
     drop(db);
     let repositories = v.state.access.repos(v.token).map_err(access)?;
     let mut completed = 0;
@@ -127,7 +126,7 @@ pub fn show(v: &Viewer, req: &Request, post: bool) -> Reply {
     for r in &repositories {
         if start.elapsed() >= Duration::from_secs(15) { break; }
         let store = forge_git::repo_path(&v.state.root, r.id).map_err(|_| Error::Internal)?;
-        let Ok(counts) = forge_git::activity(&store, &email, *today) else { continue; };
+        let Ok(counts) = forge_git::activity(&store, &email, today) else { continue; };
         if counts.len() != days.len() { continue; }
         for i in 0..days.len() { days[i] = days[i].saturating_add(counts[i]); }
         completed += 1;
