@@ -180,7 +180,7 @@ git_override(
     strip_prefix = "packages/rattle-git",
 )
 
-bazel_dep(name = "rules_cc", version = "0.3.08")
+bazel_dep(name = "rules_cc", version = "0.2.18")
 
 # Foreign images use the pinned toolchain from Rattle's own MODULE.bazel.
 bazel_dep(name = "rules_rust", version = "0.74.0")
