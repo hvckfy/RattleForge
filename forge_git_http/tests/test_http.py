@@ -75,8 +75,14 @@ def expect(port, credential, first_status, *, size=4, eager=False):
         sock.sendall(wire + (b"0000" if eager else b""))
         with sock.makefile("rb") as source:
             status = source.readline(1024)
-            assert status.startswith(f"HTTP/1.1 {first_status} ".encode("ascii")), status
+            # Fang rejects a transport-level length violation before routing.
+            # Its fixed 413 is HTTP/1.0 with Connection: close. Admission
+            # decisions and the interim 100 still use the HTTP/1.1 path.
+            version = "1.0" if first_status == 413 else "1.1"
+            assert status.startswith(f"HTTP/{version} {first_status} ".encode("ascii")), status
             headers = http.client.parse_headers(source)
+            if first_status == 413:
+                assert headers.get("Connection", "").lower() == "close"
             if first_status == 401:
                 assert headers.get_all("www-authenticate") == ['Basic realm="RattleForge"']
             if first_status == 100:
