@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use crate::{Actions, Error, Job, CHUNK_BYTES, LEASE_SECONDS, LOG_BYTES, MAX_ATTEMPTS,
+use crate::{Actions, Error, Job, CHUNK_BYTES, LOG_BYTES, MAX_ATTEMPTS,
     changed, first, text};
 use fang_sqlite::{Transaction, Value};
 
@@ -72,9 +72,10 @@ impl Actions {
                 _ => return Err(Error::Database),
             };
             if !valid_attempt(job.id, job.attempt) { return Err(Error::Conflict); }
-            tx.execute("UPDATE rf_runs SET state='running',attempt=?,runner_id=?,lease_until=unixepoch()+?
+            let until = crate::queue::claim(tx, job.id, job.attempt, runner)?;
+            tx.execute("UPDATE rf_runs SET state='running',attempt=?,runner_id=?,lease_until=?
                 WHERE id=? AND repo_id=?", &[Value::Integer(job.attempt), Value::Integer(runner),
-                    Value::Integer(LEASE_SECONDS), Value::Integer(job.id), Value::Integer(repo)])?;
+                    Value::Integer(until), Value::Integer(job.id), Value::Integer(repo)])?;
             changed(tx, Error::Conflict)?;
             tx.execute("INSERT INTO rf_run_attempts(run_id,attempt,runner_id) VALUES(?,?,?)",
                 &[Value::Integer(job.id), Value::Integer(job.attempt), Value::Integer(runner)])?;
@@ -90,9 +91,10 @@ impl Actions {
         let tag = self.digest(token)?;
         self.transaction(|tx| {
             let runner = runner_id(tx, tag)?;
-            tx.execute("UPDATE rf_runs SET lease_until=unixepoch()+? WHERE id IN
+            let until = crate::queue::renew(tx, id, attempt, runner)?;
+            tx.execute("UPDATE rf_runs SET lease_until=? WHERE id IN
                 (SELECT id FROM rf_live_leases WHERE id=? AND attempt=? AND runner_id=?)",
-                &[Value::Integer(LEASE_SECONDS), Value::Integer(id), Value::Integer(attempt), Value::Integer(runner)])?;
+                &[Value::Integer(until), Value::Integer(id), Value::Integer(attempt), Value::Integer(runner)])?;
             changed(tx, Error::Conflict)
         })
     }
@@ -224,6 +226,7 @@ impl Actions {
         let tag = self.digest(token)?;
         self.transaction(|tx| {
             let runner = runner_id(tx, tag)?;
+            crate::queue::finish(tx, id, attempt, runner, success)?;
             tx.execute("UPDATE rf_runs SET state=?,lease_until=0 WHERE id IN
                 (SELECT id FROM rf_live_leases WHERE id=? AND attempt=? AND runner_id=?)",
                 &[text(if success { "success" } else { "failed" }), Value::Integer(id),

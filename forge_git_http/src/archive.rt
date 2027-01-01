@@ -1,0 +1,165 @@
+//! A browser snapshot is authorized by session, repository and immutable
+//! commit ID. No part of the child process runs on the readiness thread.
+
+use super::{Job, Server, Session, Transfers, Work};
+use fang::{ApplicationError as Error, BinaryHeaders, BinaryProgress, BinaryReply,
+    BinarySignal, BinaryStream, BodyLimits, Request, RequestError, RouterBuilder, Status, StreamOptions};
+use fang_process_stream::{ProcessOutput, ProcessProducer, ProcessStream, process_output};
+use fang_workers::Submitter;
+use forge_access::{Access, BrowserIdentity};
+use rattle_process::{Command, Group, Stdio};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
+
+const BUSY: Error = Error::ServiceUnavailable;
+type Head = Arc<Mutex<Option<Result<ProcessOutput, Error>>>>;
+
+pub(super) struct Download {
+    identity: BrowserIdentity,
+    owner: String,
+    project: String,
+    oid: String,
+    format: &'static str,
+    max_bytes: usize,
+    deadline: Instant,
+    signal: BinarySignal,
+    head: Head,
+}
+
+fn access_error(e: forge_access::Error) -> Error {
+    match e {
+        forge_access::Error::Unavailable | forge_access::Error::Conflict => BUSY,
+        _ => Error::NotFound,
+    }
+}
+
+impl Download {
+    fn check(&self) -> Result<(), Error> {
+        if self.signal.is_cancelled() || self.signal.is_closed() ||
+            Instant::try_now().map_err(|_| BUSY)? >= self.deadline { return Err(BUSY); }
+        Ok(())
+    }
+
+    fn start(&self, server: &Server) -> Result<ProcessStream<()>, Error> {
+        self.check()?;
+        let repo = server.access.browser_repo(&self.identity, &self.owner, &self.project)
+            .map_err(access_error)?;
+        let path = forge_git::repo_path(&server.root, repo.id).map_err(|_| Error::NotFound)?;
+        forge_git::visible_commit(&path, &self.oid).map_err(|_| Error::NotFound)?;
+        self.check()?;
+        let current = server.access.browser_repo(&self.identity, &self.owner, &self.project)
+            .map_err(access_error)?;
+        if current.id != repo.id { return Err(Error::NotFound); }
+        let mut cmd = Command::new(b"/usr/bin/git");
+        cmd.cwd(b"/")
+            .env(b"PATH", b"/usr/bin:/bin")
+            .env(b"LC_ALL", b"C")
+            .env(b"GIT_CONFIG_GLOBAL", b"/dev/null")
+            .env(b"GIT_CONFIG_NOSYSTEM", b"1")
+            .env(b"GIT_TERMINAL_PROMPT", b"0")
+            .env(b"GIT_NO_REPLACE_OBJECTS", b"1")
+            .arg(b"-c").arg(b"core.hooksPath=/dev/null")
+            .arg(b"--git-dir").arg(path.as_bytes()).arg(b"archive")
+            .arg(format!("--format={}", self.format).as_bytes())
+            .arg(format!("--prefix=source-{}/", &self.oid[..8]).as_bytes())
+            .arg(self.oid.as_bytes()).arg(b"--")
+            .stdin(Stdio::Null).stdout(Stdio::Pipe).stderr(Stdio::Null).group(Group::NewGroup);
+        self.check()?;
+        let child = cmd.spawn().map_err(|_| BUSY)?;
+        ProcessStream::new(child, (), self.deadline, self.max_bytes).map_err(|_| BUSY)
+    }
+
+    pub(super) fn run(self, server: &Server) {
+        let started = self.start(server);
+        let mut work: Option<(ProcessStream<()>, ProcessProducer)> = None;
+        let reply = match started {
+            Ok(stream) => {
+                let (output, producer) = process_output(self.signal.clone());
+                work = Some((stream, producer));
+                Ok(output)
+            }
+            Err(error) => Err(error),
+        };
+        if let Ok(mut slot) = self.head.lock() { *slot = Some(reply); }
+        else { let _ = self.signal.cancel(); return; }
+        if !matches!(self.signal.notify(), Ok(true)) { let _ = self.signal.cancel(); return; }
+        if let Some((stream, producer)) = work {
+            // ProcessStream owns cancellation and reaping. Failure after
+            // headers closes the response without the success terminator.
+            let _ = stream.pump(producer, Vec::new(), None);
+        }
+    }
+}
+
+struct Route {
+    head: Head,
+    timeout: Duration,
+    attachment: String,
+    output: Option<ProcessOutput>,
+}
+
+impl BinaryStream for Route {
+    fn work_timeout(&self) -> Option<Duration> { Some(self.timeout) }
+
+    fn consume(&mut self, _: &[u8]) -> Result<BinaryProgress, Error> { Err(Error::BadRequest) }
+
+    fn reply(&mut self) -> Result<BinaryReply, Error> {
+        let result = match self.head.try_lock() {
+            Ok(mut slot) => slot.take(),
+            // The only writer always wakes us after releasing the lock.
+            Err(TryLockError::WouldBlock) => return Ok(BinaryReply::Pending),
+            Err(_) => return Err(Error::Internal),
+        };
+        let Some(output) = result else { return Ok(BinaryReply::Pending); };
+        self.output = Some(output?);
+        Ok(BinaryReply::Stream(Status::Ok, StreamOptions {
+            content_length: None, total_timeout: Some(self.timeout),
+            idle_timeout: Some(self.timeout), cancel: None,
+        }))
+    }
+
+    fn headers(&mut self, fields: &mut BinaryHeaders) -> Result<(), Error> {
+        fields.content_type(b"application/octet-stream").map_err(|_| Error::Internal)?;
+        fields.add_header(b"Cache-Control", b"private, no-store").map_err(|_| Error::Internal)?;
+        fields.add_header(b"Content-Disposition", self.attachment.as_bytes()).map_err(|_| Error::Internal)
+    }
+
+    fn produce(&mut self, output: &mut [u8]) -> Result<BinaryProgress, Error> {
+        self.output.as_mut().ok_or(Error::Internal)?.produce(output)
+    }
+}
+
+fn param<'a>(req: &'a Request, key: &[u8]) -> Result<&'a str, Error> {
+    std::str::from_utf8(req.param(key).ok_or(Error::NotFound)?).map_err(|_| Error::NotFound)
+}
+
+pub(super) fn mount(builder: &mut RouterBuilder, limits: Transfers, access: Arc<Access>,
+    session: Session, jobs: Submitter<Work>) -> Result<(), RequestError> {
+    let timeout = limits.timeout;
+    builder.add_pattern_with_binary(b"GET", b"/:owner/:project/archive", BodyLimits { bytes: 1, time: timeout },
+        move |req, _, signal| {
+            if req.has_header(b"Transfer-Encoding") ||
+                req.header(b"Content-Length").map_or(false, |len| len != b"0") { return Err(Error::BadRequest); }
+            let owner = param(req, b"owner")?;
+            let project = param(req, b"project")?;
+            if !forge_access::valid_project_path(owner, project) { return Err(Error::NotFound); }
+            let identity = access.browser_identity(session(req)?).map_err(access_error)?;
+            let query = req.query_values().map_err(|_| Error::BadRequest)?;
+            let sha = query.field("sha").map_err(|_| Error::BadRequest)?;
+            let oid = std::str::from_utf8(sha.as_bytes()).map_err(|_| Error::NotFound)?;
+            if !forge_git::valid_oid(oid) { return Err(Error::NotFound); }
+            let format = match query.field("format").map_err(|_| Error::BadRequest)?.as_bytes() {
+                b"zip" => "zip",
+                b"tar.gz" => "tar.gz",
+                _ => return Err(Error::UnprocessableContent),
+            };
+            let permit = limits.permits.try_acquire().ok_or(BUSY)?;
+            let deadline = Instant::try_now().map_err(|_| BUSY)?.checked_add(timeout).ok_or(BUSY)?;
+            let head = Arc::new(Mutex::new(None));
+            let download = Download { identity, owner: owner.to_string(), project: project.to_string(),
+                oid: oid.to_string(), format, max_bytes: limits.max_download, deadline, signal, head: head.clone() };
+            jobs.try_submit((Job::Archive(download), permit), 1, timeout).map_err(|_| BUSY)?;
+            let attachment = format!("attachment; filename=\"source-{}.{}\"", &oid[..8], format);
+            Ok(Route { head, timeout, attachment, output: None })
+        }, &[])
+}

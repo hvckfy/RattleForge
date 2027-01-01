@@ -1,91 +1,32 @@
-//! Decode only one bounded Basic header with canonical RFC 4648 padding.
-//! Access validates both fields. Only the authenticated login reaches CGI.
+//! The shared Git profile clears partial decodes on every return. Only the
+//! login and full, instance-keyed digest can cross the worker boundary.
 
-use fang::{Request, Status};
-use forge_access::{Access, Error};
-use crate::{Endpoint, Grant};
+use fang::Request;
+use fang_auth::{BasicProfile, GIT_BASIC_BYTES, with_basic};
+use fang_git_http::{Denial, ready::Lookup};
+use forge_access::{Access, Error, GitIdentity};
 
-struct Decoded([u8; 96]);
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Identity(pub(super) GitIdentity);
 
-impl Drop for Decoded {
-    fn drop(&mut self) { fang_tls_openssl::cleanse(&mut self.0); }
+impl Lookup for Identity {
+    fn heap_bytes(&self) -> usize { self.0.heap_bytes() }
 }
 
-fn digit(b: u8) -> Option<u8> {
-    if b.is_ascii_uppercase() { return Some(b - b'A'); }
-    if b.is_ascii_lowercase() { return Some(b - b'a' + 26); }
-    if b.is_ascii_digit() { return Some(b - b'0' + 52); }
-    match b {
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
+pub(super) fn denial(error: Error) -> Denial {
+    match error {
+        Error::Unavailable | Error::Conflict => Denial::Unavailable,
+        _ => Denial::Unauthorized,
     }
 }
 
-fn decode(value: &[u8], out: &mut Decoded) -> Option<usize> {
-    if value.len() <= 6 || !value[..6].eq_ignore_ascii_case(b"Basic ") { return None; }
-    let data = &value[6..];
-    if data.len() > 128 || data.len() % 4 != 0 { return None; }
-    let mut n = 0usize;
-    for i in 0..data.len() / 4 {
-        let pos = i * 4;
-        let a = digit(data[pos])?;
-        let b = digit(data[pos + 1])?;
-        let last = pos + 4 == data.len();
-        out.0[n] = (a << 2) | (b >> 4);
-        n += 1;
-        if data[pos + 2] == b'=' {
-            if !last || data[pos + 3] != b'=' || b & 15 != 0 { return None; }
-            return Some(n);
-        }
-        let c = digit(data[pos + 2])?;
-        out.0[n] = (b << 4) | (c >> 2);
-        n += 1;
-        if data[pos + 3] == b'=' {
-            if !last || c & 3 != 0 { return None; }
-            return Some(n);
-        }
-        out.0[n] = (c << 6) | digit(data[pos + 3])?;
-        n += 1;
-    }
-    Some(n)
-}
-
-pub(crate) fn authorize(req: &Request, access: &Access, endpoint: Endpoint) -> Result<Grant, Status> {
-    let owner = req.param(b"owner").ok_or(Status::NotFound)?;
-    let project = req.param(b"project").ok_or(Status::NotFound)?;
-    if project.len() <= 4 || !project.ends_with(b".git") { return Err(Status::NotFound); }
-    let owner = std::str::from_utf8(owner).map_err(|_| Status::NotFound)?;
-    let name = std::str::from_utf8(&project[..project.len() - 4]).map_err(|_| Status::NotFound)?;
-    if !forge_access::valid_project_path(owner, name) { return Err(Status::NotFound); }
-
-    let headers = req.header_values(b"Authorization");
-    if headers.len() != 1 { return Err(Status::Unauthorized); }
-    let mut decoded = Decoded([0; 96]);
-    let n = decode(headers[0], &mut decoded).ok_or(Status::Unauthorized)?;
-    let bytes = &decoded.0[..n];
-    let split = bytes.iter().position(|b| *b == b':').ok_or(Status::Unauthorized)?;
-    let login = std::str::from_utf8(&bytes[..split]).map_err(|_| Status::Unauthorized)?;
-    let token = std::str::from_utf8(&bytes[split + 1..]).map_err(|_| Status::Unauthorized)?;
-    let (actor,repo) = access.git_actor(login, token, owner, name).map_err(|e| match e {
-        Error::Unavailable | Error::Conflict => Status::ServiceUnavailable,
-        _ => Status::Unauthorized,
-    })?;
-    if endpoint.writes() && !repo.write { return Err(Status::Forbidden); }
-    Ok(Grant { id: repo.id, actor, user: login.to_string() })
-}
-
-#[test]
-fn strict_basic_credentials() {
-    let mut secret = Decoded([0; 96]);
-    for (header, expected) in [
-        ("Basic dTpw", "u:p"), ("basic dTpwdw==", "u:pw"), ("BASIC dTpwd3g=", "u:pwx"),
-    ] {
-        let n = decode(header.as_bytes(), &mut secret).unwrap();
-        assert_eq!(&secret.0[..n], expected.as_bytes());
-    }
-    for bad in ["Basic ", "Bearer dTpw", "Basic dTp", "Basic dT=p", "Basic dTpw!AAA",
-        "Basic dTpwdx==", "Basic dTpwd3h=", "Basic dTpwdw==AAAA", "Basic dTpw\n"] {
-        assert!(decode(bad.as_bytes(), &mut secret).is_none());
-    }
+pub(super) fn identify(req: &Request, access: &Access) -> Result<Identity, Denial> {
+    let mut scratch = [0; GIT_BASIC_BYTES];
+    let answer = with_basic(req, BasicProfile::Git, &mut scratch, |login, token| {
+        let user = std::str::from_utf8(login).map_err(|_| Denial::Unauthorized)?;
+        access.git_identity(user, token).map(Identity).map_err(denial)
+    });
+    // Preserve the prior erasure guarantee in addition to the parser's zero fill.
+    fang_tls_openssl::cleanse(&mut scratch);
+    answer.map_err(|_| Denial::Unauthorized)?
 }

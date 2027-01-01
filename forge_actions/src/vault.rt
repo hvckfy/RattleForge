@@ -3,20 +3,15 @@
 //! Repository secrets use AES-256-GCM. The caller reconstructs the same
 //! unambiguous context from trusted repository metadata on every read.
 
-use crate::{Error, ffi};
-use fang_tls_openssl::cleanse;
+use crate::Error;
+use fang_secrets::{Length, Secret};
 
-const KEY_BYTES: usize = 32;
-const MAX_PLAIN: usize = 1024;
-const MAX_AAD: usize = 160;
-const OVERHEAD: usize = 12 + 16; // nonce and authentication tag
+const KEY_BYTES: usize = fang_aes_gcm::KEY_BYTES;
+const MAX_PLAIN: usize = fang_aes_gcm::MAX_RECORD;
+const MAX_AAD: usize = fang_aes_gcm::MAX_AAD;
+const OVERHEAD: usize = fang_aes_gcm::NONCE_BYTES + fang_aes_gcm::TAG_BYTES;
 
-// Keep the bytes in one allocation when ownership of the key moves.
-pub(crate) struct Key(Vec<u8>);
-
-impl Drop for Key {
-    fn drop(&mut self) { cleanse(self.0.as_mut_slice()); }
-}
+pub(crate) struct Key(fang_aes_gcm::Key);
 
 fn digit(b: u8) -> Result<u8, Error> {
     match b {
@@ -32,38 +27,39 @@ impl Key {
     pub(crate) fn parse(encoded: &str) -> Result<Self, Error> {
         let hex = encoded.as_bytes();
         if hex.len() != KEY_BYTES * 2 { return Err(Error::Invalid); }
-        let mut key = Key(vec![0u8; KEY_BYTES]);
-        for i in 0..KEY_BYTES {
-            key.0[i] = (digit(hex[2 * i])? << 4) | digit(hex[2 * i + 1])?;
-        }
-        Ok(key)
+        let raw = Secret::decode(Length::Exact(KEY_BYTES), |out| {
+            for i in 0..KEY_BYTES {
+                let hi = digit(hex[2*i]).map_err(|_| fang_secrets::Error::Decode)?;
+                let lo = digit(hex[2*i+1]).map_err(|_| fang_secrets::Error::Decode)?;
+                out[i] = (hi << 4) | lo;
+            }
+            Ok(KEY_BYTES)
+        }).map_err(|_| Error::Invalid)?;
+        Ok(Key(fang_aes_gcm::Key::import(raw.bytes()).map_err(|_| Error::Unavailable)?))
     }
 
-    /// The caller retains ownership of the plaintext.
+    // Keep the installed database format: 12-byte nonce, ciphertext, 16-byte tag.
     pub(crate) fn seal(&self, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, Error> {
-        if aad.is_empty() || aad.len() > MAX_AAD || plain.is_empty() || plain.len() > MAX_PLAIN {
-            return Err(Error::Invalid);
-        }
-        let mut sealed = vec![0u8; plain.len() + OVERHEAD];
-        if !ffi::rf_vault_seal(&self.0, aad, plain, &mut sealed) {
-            return Err(Error::Unavailable);
-        }
-        Ok(sealed)
+        let record = self.0.seal(aad, plain).map_err(|error| match error {
+            fang_aes_gcm::Error::Length => Error::Invalid,
+            fang_aes_gcm::Error::Unavailable => Error::Unavailable,
+        })?;
+        let mut bytes = Vec::with_capacity(plain.len() + OVERHEAD);
+        bytes.extend_from_slice(&record.nonce);
+        bytes.extend_from_slice(&record.ciphertext);
+        bytes.extend_from_slice(&record.tag);
+        Ok(bytes)
     }
 
-    /// Wipe the returned plaintext after use. Corrupt records and provider
-    /// failures have one error path with no key, plaintext or diagnostics.
-    pub(crate) fn open(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, Error> {
+    pub(crate) fn open(&self, aad: &[u8], sealed: &[u8]) -> Result<fang_aes_gcm::Plaintext, Error> {
         if aad.is_empty() || aad.len() > MAX_AAD { return Err(Error::Invalid); }
         if sealed.len() <= OVERHEAD || sealed.len() > MAX_PLAIN + OVERHEAD {
             return Err(Error::Unavailable);
         }
-        let mut plain = vec![0u8; sealed.len() - OVERHEAD];
-        if !ffi::rf_vault_open(&self.0, aad, sealed, &mut plain) {
-            cleanse(&mut plain);
-            return Err(Error::Unavailable);
-        }
-        Ok(plain)
+        let start = fang_aes_gcm::NONCE_BYTES;
+        let end = sealed.len() - fang_aes_gcm::TAG_BYTES;
+        self.0.open(aad, &sealed[..start], &sealed[start..end], &sealed[end..])
+            .map_err(|_| Error::Unavailable)
     }
 }
 
@@ -92,7 +88,7 @@ mod tests {
         sealed.extend_from_slice(&bytes("522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"));
         sealed.extend_from_slice(&bytes("76fc6ece0f4e1768cddf8853bb2d551b"));
         let expected = bytes("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
-        assert_eq!(key.open(&aad, &sealed).unwrap(), expected);
+        assert_eq!(key.open(&aad, &sealed).unwrap().bytes(), expected.as_slice());
     }
 
     #[test]
@@ -107,12 +103,12 @@ mod tests {
         let other_case = Key::parse(&"Af".repeat(32)).unwrap();
         let one = key.seal(b"a", b"x").unwrap();
         assert_eq!(one.len(), 29);
-        assert_eq!(other_case.open(b"a", &one).unwrap().as_slice(), b"x");
+        assert_eq!(other_case.open(b"a", &one).unwrap().bytes(), b"x");
         let max_aad = vec![0u8; MAX_AAD];
         let max_plain = vec![255u8; MAX_PLAIN];
         let full = key.seal(&max_aad, &max_plain).unwrap();
         assert_eq!(full.len(), 1052);
-        assert_eq!(key.open(&max_aad, &full).unwrap(), max_plain);
+        assert_eq!(key.open(&max_aad, &full).unwrap().bytes(), max_plain.as_slice());
         assert!(key.seal(AAD, b"").is_err());
         assert!(key.seal(AAD, &vec![0u8; MAX_PLAIN + 1]).is_err());
         assert!(key.seal(b"", b"x").is_err());
@@ -132,17 +128,17 @@ mod tests {
         let sealed = key.seal(AAD, plain).unwrap();
         let second = key.seal(AAD, plain).unwrap();
         assert_ne!(&sealed[..12], &second[..12]);
-        assert_eq!(key.open(AAD, &sealed).unwrap().as_slice(), plain);
-        assert_eq!(key.open(AAD, &second).unwrap().as_slice(), plain);
+        assert_eq!(key.open(AAD, &sealed).unwrap().bytes(), plain);
+        assert_eq!(key.open(AAD, &second).unwrap().bytes(), plain);
         let wrong_key = Key::parse(&"01".repeat(KEY_BYTES)).unwrap();
-        assert_eq!(wrong_key.open(AAD, &sealed), Err(Error::Unavailable));
+        assert!(matches!(wrong_key.open(AAD, &sealed), Err(Error::Unavailable)));
         for context in ["12:alice:DEPLOY_KEY", "11:bob:DEPLOY_KEY", "11:alice:API_KEY"] {
-            assert_eq!(key.open(context.as_bytes(), &sealed), Err(Error::Unavailable));
+            assert!(matches!(key.open(context.as_bytes(), &sealed), Err(Error::Unavailable)));
         }
         for i in [0, 12, sealed.len() - 1] {
             let mut changed = sealed.clone();
             changed[i] ^= 1;
-            assert_eq!(key.open(AAD, &changed), Err(Error::Unavailable));
+            assert!(matches!(key.open(AAD, &changed), Err(Error::Unavailable)));
         }
         assert!(key.open(AAD, &sealed[..sealed.len() - 1]).is_err());
         let mut longer = sealed.clone();
@@ -151,16 +147,10 @@ mod tests {
     }
 
     #[test]
-    fn shim_rejects_mismatched_slices_and_wipes_unauthenticated_output() {
+    fn stored_layout_is_readable_as_detached_fields() {
         let key = Key::parse(KEY).unwrap();
-        let mut sealed = key.seal(AAD, b"secret").unwrap();
-        let mut out = vec![1u8; 6];
-        assert!(!ffi::rf_vault_seal(&key.0[..31], AAD, b"secret", &mut sealed));
-        assert!(!ffi::rf_vault_seal(&key.0, AAD, b"secret", &mut sealed[..32]));
-        assert!(!ffi::rf_vault_open(&key.0, AAD, &sealed, &mut out[..5]));
-        assert!(!ffi::rf_vault_open(&key.0, b"", &sealed, &mut out));
-        sealed[0] ^= 1;
-        assert!(!ffi::rf_vault_open(&key.0, AAD, &sealed, &mut out));
-        assert_eq!(out, vec![0u8; 6]);
+        let blob = key.seal(AAD, b"secret").unwrap();
+        let value = key.0.open(AAD, &blob[..12], &blob[12..18], &blob[18..]).unwrap();
+        assert_eq!(value.bytes(), b"secret");
     }
 }

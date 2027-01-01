@@ -208,3 +208,30 @@ fn credential_names_count_characters_and_reject_controls_before_trimming() {
     assert_eq!(a.git_tokens(&admin).unwrap()[0].name, name);
     assert_eq!(a.ssh_keys(&admin).unwrap()[0].name, name);
 }
+
+#[test]
+fn mcp_read_snapshots_distinguish_empty_pages_from_invalid_credentials() {
+    let (a, admin) = server();
+    let mcp = McpAccountAuth::new(&[b'a'; 64], &[1; 32], &[2; 32], &[3; 32], &[4; 32], &[5; 32]).unwrap();
+    mcp.install(&a).unwrap();
+    let wire = mcp.issue_with_access(&a, &admin, 0, true).unwrap();
+    let (id, user, write) = mcp.authenticate(&a, &wire).unwrap();
+    let owner = (id, user);
+    assert!(write && mcp.writable(&a, owner).unwrap());
+    assert!(mcp.repos(&a, owner, 0).unwrap().repos.is_empty());
+    let item = a.create_repo(&admin, "project", true).unwrap();
+    a.publish_repo(&admin, item.id).unwrap();
+    let grant = mcp.repo(&a, owner, "admin", "project").unwrap();
+    assert_eq!(mcp.repos(&a, owner, 0).unwrap().repos[0], grant.repo);
+    assert!(mcp.repos(&a, owner, item.id).unwrap().repos.is_empty());
+    assert_eq!(mcp.repos(&a, (id, user + 1), 0), Err(Error::Denied));
+    assert_eq!(mcp.repo(&a, (id, user + 1), "admin", "project"), Err(Error::Denied));
+    let replacement = mcp.issue(&a, &admin, id).unwrap();
+    assert_eq!(mcp.repos(&a, owner, item.id), Err(Error::Denied));
+    assert_eq!(mcp.recheck(&a, owner, &grant), Err(Error::Denied));
+    assert_eq!(mcp.writable(&a, owner), Err(Error::Denied));
+    let (next, viewer, writable) = mcp.authenticate(&a, &replacement).unwrap();
+    assert!(!writable && !mcp.writable(&a, (next, viewer)).unwrap());
+    mcp.revoke(&a, &admin, next).unwrap();
+    assert_eq!(mcp.repos(&a, (next, viewer), 0), Err(Error::Denied));
+}

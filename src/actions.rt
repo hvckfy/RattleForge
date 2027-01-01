@@ -2,7 +2,8 @@ use crate::i18n::s;
 use crate::views::{base, h, mutation_path, page as render, secret};
 use crate::web::{Reply, Viewer, go, optional, param, value};
 use crate::State;
-use fang::{App, ApplicationError as Error, JsonError, JsonWriter, Request, Response, Status};
+use crate::App;
+use fang::{ApplicationError as Error, JsonBuffer, JsonError, JsonLimits, JsonWriter, Request, Response, Status};
 use forge_access::Repo;
 use forge_actions as jobs;
 use std::io;
@@ -18,18 +19,20 @@ pub(crate) fn failure(e: jobs::Error) -> Error {
     }
 }
 
+// Keep runner field order and the original 64 KiB document budget. A single
+// buffer avoids allocating and copying a second JSON object for each map.
 fn encode(job: &jobs::Job) -> Result<Vec<u8>, JsonError> {
-    let mut env = JsonWriter::new();
-    let mut secrets = JsonWriter::new();
-    for (name, value) in &job.env { env = env.string(name, value.as_bytes())?; }
-    if let Some((name, value)) = &job.secret { secrets = secrets.string(name, value)?; }
-    for (name,value) in &job.additional_secrets { secrets=secrets.string(name,value)?; }
-    let mut writer=JsonWriter::new();
-    if !job.spec.is_empty(){writer=writer.string("pipeline",job.spec.as_bytes())?;}
-    Ok(writer.integer("id", job.id)?.integer("attempt", job.attempt)?
-        .string("owner", job.owner.as_bytes())?.string("name", job.name.as_bytes())?
-        .string("branch", job.branch.as_bytes())?.string("oid", job.oid.as_bytes())?
-        .string("label", job.label.as_bytes())?.object("env", env)?.object("secrets", secrets)?.finish())
+    let mut writer = JsonBuffer::with_capacity(JsonLimits::standard(), 512).object(None)?;
+    if !job.spec.is_empty() { writer = writer.string(Some("pipeline"), job.spec.as_bytes())?; }
+    writer = writer.integer(Some("id"), job.id)?.integer(Some("attempt"), job.attempt)?
+        .string(Some("owner"), job.owner.as_bytes())?.string(Some("name"), job.name.as_bytes())?
+        .string(Some("branch"), job.branch.as_bytes())?.string(Some("oid"), job.oid.as_bytes())?
+        .string(Some("label"), job.label.as_bytes())?.object(Some("env"))?;
+    for (name, value) in &job.env { writer = writer.string(Some(name.as_str()), value.as_bytes())?; }
+    writer = writer.end()?.object(Some("secrets"))?;
+    if let Some((name, value)) = &job.secret { writer = writer.string(Some(name.as_str()), value.bytes())?; }
+    for (name, value) in &job.additional_secrets { writer = writer.string(Some(name.as_str()), value.bytes())?; }
+    writer.end()?.end()?.finish()
 }
 
 fn number(req: &Request, key: &[u8]) -> Result<i64, Error> {
@@ -49,10 +52,7 @@ fn agent(state: &State, req: &Request, route: &str) -> Reply {
             .string("confirmation", confirmation.as_bytes()).map_err(|_| Error::Internal)?.finish();
         return Response::json(Status::Ok, out).map_err(|_| Error::Internal);
     }
-    let headers = req.header_values(b"Authorization");
-    if headers.len() != 1 { return Err(Error::Forbidden); }
-    let auth = std::str::from_utf8(headers[0]).map_err(|_| Error::Forbidden)?;
-    let token = auth.strip_prefix("Bearer ").ok_or(Error::Forbidden)?;
+    let token = crate::web::bearer(req)?;
     if route == "/_runner/claim" {
         let allow = match req.query_u64(b"protected").map_err(|_| Error::BadRequest)? {
             None => false, Some(1) => true, _ => return Err(Error::BadRequest),
@@ -101,10 +101,7 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     for (route,event) in [("/_actions/api","api"),("/_actions/webhook","webhook")]{
         let shared=state.clone();
         app.post(route.as_bytes(),move |req,_|{
-            let auth=req.header_values(b"Authorization");
-            if auth.len()!=1{return Err(Error::Forbidden);}
-            let token=std::str::from_utf8(auth[0]).map_err(|_|Error::Forbidden)?
-                .strip_prefix("Bearer ").ok_or(Error::Forbidden)?;
+            let token = crate::web::bearer(req)?;
             let form=req.form_values().map_err(|_|Error::BadRequest)?;
             let mut obj=JsonWriter::new();
             for key in ["ref","inputs","sha"]{
@@ -391,10 +388,10 @@ fn hex_digit(byte: u8) -> Result<u8, Error> {
 // Fang rejects control bytes in every form field. Allow line breaks and tabs
 // only in the rules editor's YAML, with exactly its two fields in either order.
 fn multiline_rules(req: &Request) -> Result<String, Error> {
-    let types = req.header_values(b"Content-Type");
-    if types.len() != 1 { return Err(Error::BadRequest); }
+    let field = req.unique_header(b"Content-Type").map_err(|_| Error::BadRequest)?
+        .ok_or(Error::BadRequest)?;
     let suffix = b"; charset=utf-8";
-    let media = if types[0].ends_with(suffix) { &types[0][..types[0].len()-suffix.len()] } else { types[0] };
+    let media = if field.ends_with(suffix) { &field[..field.len()-suffix.len()] } else { field };
     if !media.eq_ignore_ascii_case(b"application/x-www-form-urlencoded") {
         return Err(Error::BadRequest);
     }
@@ -445,7 +442,7 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
             return Response::text(&page);
         }
         if req.query_u64(b"artifact").map_err(|_|Error::BadRequest)?==Some(1){
-            return crate::storage::artifact(v.state,r.id,id);
+            return go(&format!("{}/{}/artifact",root,id));
         }
         let run = api.get(user, r.id, id).map_err(failure)?;
         let mut html = format!(r#"<a href="{}">← {ui_0}</a><h1>{ui_1} #{} · {}</h1>
@@ -458,7 +455,7 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
         }
         html.push_str(&benchmarks(v,r,&run.oid,id));
         if let Some((size,digest))=crate::storage::summary(v.state,r.id,id)?{
-            html.push_str(&format!(r#"<p><a href="{}/{}?artifact=1">{} · ZIP · {} B</a> <code>SHA-256 {}</code></p>"#,
+            html.push_str(&format!(r#"<p><a href="{}/{}/artifact">{} · ZIP · {} B</a> <code>SHA-256 {}</code></p>"#,
                 root,id,s(en,"Артефакты","Artifacts"),size,h(&digest)));
         }
         if run.attempt>0 {
@@ -767,27 +764,63 @@ const LOG_SCRIPT:&str=r#"
   const live=document.currentScript.dataset.live==='true';
   const links=[...document.querySelectorAll('[data-log-attempt]')], log=document.querySelector('#rf-log');
   if(!log||!links.length)return;
-  let generation=0, timer;
+  let generation=0, timer, source;
+  addEventListener('pagehide',()=>{generation++;clearTimeout(timer);source?.close();});
+  addEventListener('pageshow',e=>{if(e.persisted)show(links.find(a=>a.getAttribute('aria-current')==='true')||links.at(-1));});
   function show(link) {
-    clearTimeout(timer);
+    clearTimeout(timer);source?.close();
     const id=++generation, url=new URL(link.href);
     for(const a of links)a.setAttribute('aria-current',String(a===link));
-    let offset=0;
+    let offset=0, stream=live && link===links.at(-1) && !!window.EventSource;
+    function append(text,bytes){
+      if(!offset)log.textContent='';
+      offset+=bytes;
+      if(log.textContent.length+text.length>524288)log.textContent=log.textContent.slice(-262144);
+      log.append(document.createTextNode(text));
+    }
+    function follow(){
+      const feed=new URL(url.pathname+'/events',url);
+      feed.searchParams.set('attempt',url.searchParams.get('log'));
+      feed.searchParams.set('offset',String(offset));
+      const events=source=new EventSource(feed);
+      function fallback(){
+        events.close();stream=false;
+        if(id===generation){clearTimeout(timer);timer=setTimeout(read,250);}
+      }
+      events.onmessage=e=>{
+        if(id!==generation||!log.isConnected){events.close();return;}
+        if(e.data==='ping')return;
+        if(e.data==='done'){events.close();location.reload();return;}
+        if(e.data==='fallback'){fallback();return;}
+        try{
+          const text=JSON.parse(e.data);
+          const prefix=url.pathname.split('/').at(-1)+'.'+url.searchParams.get('log')+'.';
+          const size=new TextEncoder().encode(text).length;
+          if(typeof text!=='string'||e.lastEventId!==prefix+(offset+size)){fallback();return;}
+          append(text,size);
+        }catch{fallback();}
+      };
+      // EventSource handles transient errors and Last-Event-ID. A permanent
+      // refusal (capacity, old server, proxy) falls back to bounded pages.
+      events.onerror=()=>{if(events.readyState===EventSource.CLOSED)fallback();};
+    }
     async function read(){
       if(id!==generation||!log.isConnected)return;
       url.searchParams.set('offset',String(offset));
       try {
         const res=await fetch(url,{cache:'no-store',redirect:'error'});
-        if(!res.ok)return;
+        if(!res.ok){
+          if(id===generation&&(res.status===429||res.status>=500))timer=setTimeout(read,4000);
+          return;
+        }
         const bytes=await res.arrayBuffer();
         if(id!==generation||!log.isConnected)return;
         const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
-        if(!offset)log.textContent='';
+        append(text,bytes.byteLength);
         if(bytes.byteLength){
-          offset+=bytes.byteLength;
-          if(log.textContent.length+text.length>524288)log.textContent=log.textContent.slice(-262144);
-          log.append(document.createTextNode(text));
           timer=setTimeout(read,0);
+        } else if(stream){
+          follow();
         } else if(live&&link===links.at(-1)){
           const page=await fetch(location.href,{cache:'no-store',redirect:'error'});
           if(!page.ok)return;

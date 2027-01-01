@@ -1,0 +1,23 @@
+//! Share one compiled router between buffered pages and binary transfers.
+use crate::{invalid, web::Reply};
+use fang::{Request, RequestValues, RouterBuilder};
+use std::io;
+
+pub(crate) struct App(pub RouterBuilder);
+
+impl App {
+    pub fn route<F>(&mut self, method: &[u8], pattern: &[u8], callback: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Reply + Send + Sync + 'static {
+        self.0.add_pattern_with_context(method, pattern, callback, &[]).map_err(invalid)
+    }
+
+    pub fn get<F>(&mut self, pattern: &[u8], callback: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Reply + Send + Sync + 'static {
+        self.route(b"GET", pattern, callback)
+    }
+
+    pub fn post<F>(&mut self, pattern: &[u8], callback: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Reply + Send + Sync + 'static {
+        self.route(b"POST", pattern, callback)
+    }
+}

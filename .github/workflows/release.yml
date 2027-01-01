@@ -60,24 +60,60 @@ jobs:
             @fang//tools/fang-openapi-codegen:fang_openapi_codegen -- --json-codecs \
             < api/automation.json | diff -u api/automation.rt -
       - name: Compile server and SSH helper
+        id: compile
         run: |
           set -euo pipefail
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --keep_going \
-            --sandbox_default_allow_network=false //:rattleforge //forge_ssh:rattleforge_ssh
+            --sandbox_default_allow_network=false //:rattleforge //forge_ssh:rattleforge_ssh \
+            //forge_git:git_probe //forge_git_http:http_probe
           mkdir -p bin
           install -m755 bazel-bin/rattleforge bazel-bin/forge_ssh/rattleforge_ssh bin/
-      - name: Exercise browser, Git, TLS, SSH and runner
+      - name: Test access, Actions, pull requests and transfer limits
         run: |
           set -euo pipefail
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
-            --test_output=errors //forge_access:access_test
+            --test_output=errors //forge_access:access_test //forge_actions:actions_test //forge_pull:pull_test //transfer_limits:limits_test
+      - name: Check repository fixtures
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: |
+          python3 forge_git/tests/test_git.py bazel-bin/forge_git/git_probe
+      - name: Check Smart HTTP transport
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: |
+          python3 forge_git_http/tests/test_http.py bazel-bin/forge_git_http/http_probe
+      - name: Test runner, web helpers and CI scheduler
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: |
           python3 -m unittest discover -s runner
           python3 -m unittest discover -s tests -p 'test_*.py'
           /usr/bin/python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
           /usr/bin/python3 -m unittest discover -s ci
+      - name: Check web, API, logs and file transfers
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        env:
+          CHECK_LARGE: ${{ inputs.package == false }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$CHECK_LARGE" == true ]]; then
+            if (( $(df -B1 --output=avail /tmp | tail -1) > 13 * 1024**3 )); then
+              export RF_SMOKE_LARGE_FILES=1
+            else
+              echo "::notice::Not enough scratch space for two simultaneous 5 GiB uploads"
+            fi
+          fi
           /usr/bin/python3 tests/smoke.py bin/rattleforge
+      - name: Check direct HTTPS
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: |
           python3 tests/https.py bin/rattleforge
+      - name: Check SSH transport
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: |
           python3 forge_ssh/tests/transport.py bin/rattleforge bin/rattleforge_ssh
+      - name: Exercise simultaneous Git, MCP and heartbeat traffic
+        if: "!cancelled() && steps.compile.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.package == false"
+        run: |
+          python3 bench/workers/run.py bin/rattleforge --seconds 3 --rounds 1 --check-burst
+          python3 bench/workers/run.py bin/rattleforge --seconds 3 --rounds 1 --check-burst --tls
       - name: Package Linux services and container images
         if: github.event_name == 'push' || inputs.package
         env:

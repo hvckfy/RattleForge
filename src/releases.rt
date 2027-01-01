@@ -3,7 +3,8 @@ use crate::web::{Viewer,Reply,go,value,optional};
 use crate::{State,storage};
 use std::io;
 use std::sync::Arc;
-use fang::{App,JsonArray,JsonError,JsonLimits,JsonWriter,Status};
+use crate::App;
+use fang::{JsonArray,JsonError,JsonLimits,JsonWriter,Status};
 use fang_sqlite::Value::{Integer as I,Text as T};
 use crate::i18n::s;
 use fang::{ApplicationError as Error, MultipartLimits, Request,Response};
@@ -126,7 +127,8 @@ pub fn show(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
         if !r.write && db.query("SELECT 1 FROM rf_public_releases WHERE repo_id=? AND id=?",
             &[I(r.id),I(release)]).map_err(|_|Error::Internal)?.is_empty(){return Err(Error::NotFound);}
         let name=value(&req.query_values().map_err(|_|Error::BadRequest)?,"name")?;
-        return storage::asset(v.state,r.id,release,&name);
+        if !storage::filename(&name){return Err(Error::BadRequest);}
+        return go(&format!("{}/files?file={}&name={}",link,release,name));
     }
     if let Some(asset)=req.query_u64(b"asset").map_err(|_|Error::BadRequest)?{
         let rows=db.query("SELECT filename,data FROM rf_releases WHERE repo_id=? AND id=? AND filename<>''
@@ -183,14 +185,14 @@ pub fn show(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
             let label=match state.as_str(){"draft"=>s(en,"Черновик","Draft"),"prerelease"=>s(en,"Предварительный","Prerelease"),
                 "latest"=>s(en,"Последний","Latest"),_=>""};
             html.push_str(&format!(r#"<article class="release-row"><h2>{}<span class="release-label">{}</span></h2>
-<a href="{}/commits?sha={}"><code>{}</code></a> · <a href="{}/explore?mode=archive&amp;sha={}&amp;format=zip">ZIP</a>"#,
+<a href="{}/commits?sha={}"><code>{}</code></a> · <a href="{}/archive?sha={}&amp;format=zip">ZIP</a>"#,
                 h(tag),label,base(r),h(oid),h(oid),base(r),h(oid)));
             if !notes.is_empty(){html.push_str(&format!("<pre>{}</pre>",h(notes)));}
             if !name.is_empty(){html.push_str(&format!(r#"<a href="{}?asset={}">↓ {}</a>"#,link,n,h(name)));}
             let files=linked_files(&mut db,r.id,*n)?;
             for item in &files{
                 if let [T(filename),I(size),T(digest)]=item.as_slice(){
-                    html.push_str(&format!(r#"<p><a href="{}?file={}&amp;name={}">↓ {} · {} B</a> <code>{}</code></p>"#,
+                    html.push_str(&format!(r#"<p><a href="{}/files?file={}&amp;name={}">↓ {} · {} B</a> <code>{}</code></p>"#,
                         link,n,h(filename),h(filename),size,h(digest)));
                 }
             }
@@ -356,6 +358,15 @@ pub fn mount(app:&mut App,state:Arc<State>)->io::Result<()>{
             Ok(response)
         })?;
     }
+    app.get(b"/api/v1/releases/uploads",move|req,_|{
+        let (offset,total,digest)=storage::progress(&state,req)?;
+        let doc=JsonWriter::new().integer("offset",offset).map_err(encode)?
+            .integer("size",total).map_err(encode)?
+            .string("sha256",digest.as_bytes()).map_err(encode)?;
+        let mut reply=Response::json(Status::Ok,doc.finish()).map_err(encode)?;
+        reply.add_header(b"Cache-Control",b"no-store").map_err(|_|Error::Internal)?;
+        Ok(reply)
+    })?;
     app.get(b"/release-files.js",|_,_|Response::binary(Status::Ok,b"text/javascript; charset=utf-8",FILES.as_bytes().to_vec()))?;
     Ok(())
 }

@@ -40,7 +40,17 @@ fn input_checks() {
 }
 
 fn snapshot(repo: &str, first: &str, tip: &str) {
-    let heads = branches(repo).unwrap();
+    let reader = forge_git::Reader::open(repo).unwrap();
+    assert_eq!(reader.default_branch().unwrap().as_str(), "main");
+    let heads = reader.branches().unwrap();
+    let tags = forge_git::tags(repo).unwrap();
+    let (annotated, commit) = forge_git::tag_revision(repo, "main").unwrap();
+    assert_ne!(annotated.as_str(), first);
+    assert_eq!(commit.unwrap().as_str(), first);
+    assert!(tags.iter().any(|tag| tag.name == "main" && tag.oid == annotated));
+    assert_eq!(forge_git::resolve_tag(repo, "tag-only").unwrap().as_str(), first);
+    assert_eq!(forge_git::tag_revision(repo, "blob-tag").unwrap().1, None);
+    assert_eq!(forge_git::resolve_tag(repo, "blob-tag"), Err(Error::Git));
     assert_eq!(heads.len(), 2);
     assert_eq!(heads[0].name.as_str(), "feature/one");
     assert_eq!(heads[0].oid.as_str(), first);
@@ -60,7 +70,8 @@ fn snapshot(repo: &str, first: &str, tip: &str) {
     assert_eq!(history[0].timestamp, 1700000000);
     assert_eq!(history[0].subject.as_str(), "Second commit");
     assert_eq!(history[1].subject.as_str(), "First commit");
-    let root = tree(repo, tip, "").unwrap();
+    let root = reader.tree(tip, "").unwrap();
+    assert_eq!(reader.readme_from(tip, &root).unwrap().unwrap().as_slice(), b"# Version 2\n");
     assert!(root.iter().any(|e| e.name.as_str() == "docs" && e.kind.as_str() == "tree"
         && e.mode.as_str() == "040000" && e.oid.len() == tip.len()));
     let docs = tree(repo, tip, "docs").unwrap();
@@ -79,6 +90,34 @@ fn snapshot(repo: &str, first: &str, tip: &str) {
     assert_eq!(readme(repo, tip).unwrap().unwrap().as_slice(), b"# Version 2\n");
 }
 
+fn guarded_refs(repo: &str, archive: &str) {
+    use forge_git::{create_at, create_ref, create_tag, delete_branch, delete_tag, protect, tag_revision};
+
+    let live = resolve(repo, "live").unwrap();
+    let (tag, peeled) = tag_revision(repo, "archive").unwrap();
+    assert_eq!(peeled.unwrap().as_str(), archive);
+    assert_ne!(tag.as_str(), archive);
+    assert!(delete_tag(repo, "archive", archive).is_err());
+    assert!(create_ref(repo, "new", "live", archive, false).is_err());
+    assert!(resolve(repo, "new").is_err());
+
+    // Only the annotated tag witnesses the commit at creation time.
+    create_at(repo, "new", archive, false).unwrap();
+    assert_eq!(resolve(repo, "new").unwrap().as_str(), archive);
+    delete_tag(repo, "archive", &tag).unwrap();
+    create_tag(repo, "copy", "new", archive).unwrap();
+    assert!(create_tag(repo, "copy", "live", &live).is_err());
+    assert_eq!(tag_revision(repo, "copy").unwrap().0.as_str(), archive);
+    delete_tag(repo, "copy", archive).unwrap();
+    assert!(delete_branch(repo, "new", &live).is_err());
+    protect(repo, "new", true).unwrap();
+    assert_eq!(delete_branch(repo, "new", archive), Err(Error::InvalidInput));
+    protect(repo, "new", false).unwrap();
+    delete_branch(repo, "new", archive).unwrap();
+    assert!(forge_git::visible_commit(repo, archive).is_err());
+    assert_eq!(delete_branch(repo, "live", &live), Err(Error::InvalidInput));
+}
+
 fn pull_request(repo: &str) {
     let base = resolve(repo, "main").unwrap();
     let head = resolve(repo, "feature/saved").unwrap();
@@ -86,6 +125,11 @@ fn pull_request(repo: &str) {
     let other = resolve(repo, "other").unwrap();
     let empty = resolve(repo, "empty").unwrap();
     let large = resolve(repo, "large").unwrap();
+    if base.len() == 64 {
+        assert_eq!(tree(repo, &base[..40], ""), Err(Error::InvalidInput));
+        assert_eq!(log(repo, &base[..40], 1), Err(Error::InvalidInput));
+        assert_eq!(blob(repo, &base[..40], "file"), Err(Error::InvalidInput));
+    }
     let patch = diff(repo, &base, &head).unwrap();
     let orphan=std::env::args().nth(3).unwrap();
     assert!(forge_git::visible_commit(repo,&orphan).is_err());
@@ -101,6 +145,15 @@ fn pull_request(repo: &str) {
     }
     forge_git::create_at(repo,"snapshot",&base,true).unwrap();
     assert_eq!(forge_git::comparison_base(repo,"snapshot").unwrap(),base);
+    let reader = forge_git::Reader::open(repo).unwrap();
+    assert_eq!(reader.comparison_base("snapshot").unwrap(),base);
+    assert_eq!(reader.comparison_base("feature/saved").unwrap(),head);
+    assert_eq!(reader.comparison_base(&head).unwrap(),head);
+    assert!(reader.comparison_base(&orphan).is_err());
+    let independent = reader.resolve("independent").unwrap();
+    forge_git::create_ref(repo, "replayed", "feature/saved", &head, false).unwrap();
+    forge_git::merge_as(repo, "replayed", &head, "independent", &independent, "rebase", "Review").unwrap();
+    assert_eq!(forge_git::delete_branch(repo, "main", &base), Err(Error::InvalidInput));
     for method in ["merge","squash","rebase"]{
         forge_git::create_at(repo,method,&base,false).unwrap();
         assert!(forge_git::merge_as(repo,method,&base,"feature/saved",&next,method,"stale").is_err());
@@ -144,12 +197,14 @@ fn main() {
         "init" => {
             init_bare(&repo, "main").unwrap();
             assert!(branches(&repo).unwrap().is_empty());
+            assert_eq!(forge_git::default_branch(&repo).unwrap().as_str(), "main");
             assert_eq!(activity(&repo, EMAIL, 20000).unwrap(), vec![0i64; 84]);
             init_bare(&repo, "main").unwrap();
             assert_eq!(init_bare(&repo, "other"), Err(Error::InvalidInput));
         }
         "snapshot" => snapshot(&repo, &std::env::args().nth(3).unwrap(), &std::env::args().nth(4).unwrap()),
         "pull" => pull_request(&repo),
+        "refs" => guarded_refs(&repo, &std::env::args().nth(3).unwrap()),
         "activity" => {
             let mut days = vec![0i64; 84];
             days[0] = 1;

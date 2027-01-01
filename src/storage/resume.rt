@@ -1,0 +1,164 @@
+//! Single-writer continuations for release API uploads. SHA state stays in
+//! memory, never serialized or reconstructed by rereading a multi-GiB file.
+//! SQL owns disk quota and garbage collection across process restarts.
+use super::{Blob,Connection, Error, Grant, I, Request, Sha256, State, Ticket, authorize_file,
+            bearer, database, db, file_name, header, number};
+use std::sync::{Condvar,Mutex};
+use std::sync::atomic::{AtomicBool,Ordering};
+use std::time::{Duration,Instant};
+
+pub(super) const MAX_PAUSED:usize=32;
+
+pub(super) struct Range { pub start:usize, pub total:usize }
+
+fn decimal(value:&str)->Result<usize,Error>{
+    if !value.bytes().all(|b|b.is_ascii_digit()){return Err(Error::BadRequest);}
+    value.parse().map_err(|_|Error::BadRequest)
+}
+
+pub(super) fn range(req:&Request,size:usize,limit:usize)->Result<Range,Error>{
+    let value=header(req,b"Content-Range")?.strip_prefix("bytes ").ok_or(Error::BadRequest)?;
+    let (interval,length)=value.split_once('/').ok_or(Error::BadRequest)?;
+    let (first,last)=interval.split_once('-').ok_or(Error::BadRequest)?;
+    let (start,end,total)=(decimal(first)?,decimal(last)?,decimal(length)?);
+    if end>=total || total>limit || start>end || end-start+1!=size{return Err(Error::BadRequest);}
+    Ok(Range{start,total})
+}
+
+#[derive(Clone,PartialEq,Eq)]
+struct Key { credential:[u8;32], release:i64, name:String }
+
+fn key(token:&str,release:i64,name:&str)->Result<Key,Error>{
+    let credential=fang_sha256::sha256(token.as_bytes()).map_err(|_|Error::ServiceUnavailable)?;
+    Ok(Key{credential,release,name:name.to_string()})
+}
+
+struct Part {
+    id:i64, repo:i64, owner:i64, total:usize, expected:String, hash:Sha256, blob:Blob,
+}
+
+// None indicates a checked-out upload, including its initial reservation.
+struct Slot { key:Key, part:Option<Part>, since:Instant }
+
+// A paused upload still occupies an anonymous inode. Sleep until the earliest
+// deadline, even when there is no further traffic to trigger reclamation.
+pub(super) struct Paused {
+    slots:Mutex<Vec<Slot>>,
+    wake:Condvar,
+    stopped:AtomicBool,
+}
+
+impl Paused {
+    pub(super) fn new()->Self{
+        Self{slots:Mutex::new(Vec::new()),wake:Condvar::new(),stopped:AtomicBool::new(false)}
+    }
+    pub(super) fn stop(&self){
+        let _guard=self.slots.lock().unwrap();
+        self.stopped.store(true,Ordering::Release);
+        self.wake.notify_all();
+    }
+    pub(super) fn expire(&self,lifetime:Duration){
+        let mut slots=self.slots.lock().unwrap();
+        while !self.stopped.load(Ordering::Acquire){
+            let mut deadline=None;
+            let mut expired=None;
+            for (i,slot) in slots.iter().enumerate(){
+                if slot.part.is_none(){continue;}
+                let age=slot.since.elapsed();
+                if age>=lifetime{expired=Some(i);break;}
+                let left=lifetime-age;
+                deadline=Some(left.min(deadline.unwrap_or(left)));
+            }
+            if let Some(i)=expired{
+                let item=slots.swap_remove(i);
+                drop(slots);
+                drop(item);
+                slots=self.slots.lock().unwrap();
+            }else if let Some(delay)=deadline{
+                slots=self.wake.wait_timeout(slots,delay).unwrap().0;
+            }else{
+                slots=self.wake.wait(slots).unwrap();
+            }
+        }
+        slots.clear();
+    }
+}
+
+pub(super) struct Claim<'a> {
+    paused:&'a Paused,
+    key:Key,
+    part:Option<Part>,
+}
+
+impl Drop for Claim<'_>{
+    fn drop(&mut self){
+        if let Ok(mut slots)=self.paused.slots.lock(){
+            if let Some(i)=slots.iter().position(|x|x.key==self.key) {
+                if self.part.is_some(){slots[i].part=self.part.take();}
+                else{slots.swap_remove(i);}
+                self.paused.wake.notify_one();
+            }
+        }
+    }
+}
+
+pub(super) fn claim<'a>(s:&'a State,t:&Ticket,g:&Grant,range:&Range,expected:&str)
+    ->Result<Claim<'a>,Error>{
+    let identity=key(t.token()?,g.release,&g.key)?;
+    let mut slots=s.files.paused.slots.lock().map_err(|_|Error::ServiceUnavailable)?;
+    slots.retain(|slot|slot.part.is_none() || slot.since.elapsed()<s.files.timeout);
+    let part=if let Some(slot)=slots.iter_mut().find(|x|x.key==identity) {
+        let p=slot.part.as_ref().ok_or(Error::Conflict)?;
+        if p.repo!=g.repo || p.owner!=g.owner || p.total!=range.total ||
+            !p.expected.eq_ignore_ascii_case(expected) || p.hash.bytes()!=range.start as u64 {
+            return Err(Error::Conflict);
+        }
+        slot.part.take()
+    }else{
+        if range.start!=0{return Err(Error::Conflict);}
+        if slots.len()>=MAX_PAUSED{return Err(Error::ServiceUnavailable);}
+        slots.push(Slot{key:identity.clone(),part:None,since:Instant::now()});
+        None
+    };
+    Ok(Claim{paused:&s.files.paused,key:identity,part})
+}
+
+impl Claim<'_>{
+    // No pathname or reopening. Continue on the exact anonymous inode
+    // held by the previous request, after renewing the same quota reservation.
+    pub(super) fn resume(&mut self,s:&State)->Result<(i64,Option<Blob>,Sha256),Error>{
+        let p=self.part.as_ref().ok_or(Error::Conflict)?;
+        let mut conn=db(s)?;
+        renew(&mut conn,s,p)?;
+        let p=self.part.take().ok_or(Error::Conflict)?;
+        Ok((p.id,Some(p.blob),p.hash))
+    }
+
+    pub(super) fn pause(&mut self,id:i64,g:&Grant,total:usize,expected:&str,hash:Sha256,blob:Blob){
+        self.part=Some(Part{id,repo:g.repo,owner:g.owner,total,expected:expected.to_string(),hash,blob});
+    }
+}
+
+fn renew(conn:&mut Connection,s:&State,p:&Part)->Result<(),Error>{
+    conn.execute("UPDATE rf_files SET expires=unixepoch()+? WHERE id=? AND repo=? AND owner=?
+        AND kind='asset' AND size=? AND digest IS NULL AND expires>unixepoch()",
+        &[I(s.files.timeout.as_secs() as i64+3600),I(p.id),I(p.repo),I(p.owner),I(p.total as i64)])
+        .map_err(database)?;
+    if !matches!(conn.query("SELECT changes()",&[]).map_err(database)?[0].as_slice(),[I(1)]){
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+pub fn progress(s:&State,req:&Request)->Result<(i64,i64,String),Error>{
+    let token=bearer(req)?;
+    let release=number(req,b"release")?;
+    let name=file_name(req)?;
+    let (repo,owner,_)=authorize_file(s,token,release)?;
+    let identity=key(token,release,&name)?;
+    let slots=s.files.paused.slots.lock().map_err(|_|Error::ServiceUnavailable)?;
+    let slot=slots.iter().find(|x|x.key==identity).ok_or(Error::NotFound)?;
+    let p=slot.part.as_ref().ok_or(Error::Conflict)?;
+    if slot.since.elapsed()>=s.files.timeout || p.repo!=repo || p.owner!=owner{return Err(Error::NotFound);}
+    Ok((p.hash.bytes() as i64,p.total as i64,p.expected.clone()))
+}

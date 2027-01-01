@@ -184,8 +184,8 @@ fn preview(en: bool, bytes: &[u8], markdown: bool) -> String {
     html
 }
 
-fn directory(en: bool,store: &str, oid: &str, path: &str, root: &str, branch: &str) -> Result<String, Error> {
-    let entries = git::tree(store, oid, path).map_err(failure)?;
+fn directory(en: bool, reader: &git::Reader<'_>, oid: &str, path: &str, root: &str, branch: &str) -> Result<String, Error> {
+    let entries = reader.tree(oid, path).map_err(failure)?;
     let mut out = String::from(r#"<div class="tree">"#);
     let prefix = if path.is_empty() { String::new() } else { format!("{}/", path) };
     for folders in [true, false] {
@@ -212,7 +212,7 @@ fn directory(en: bool,store: &str, oid: &str, path: &str, root: &str, branch: &s
     }
     out.push_str("</div>");
     if path.is_empty() {
-        match git::readme(store, oid) {
+        match reader.readme_from(oid, &entries) {
             Ok(Some(bytes)) => {
                 out.push_str(&format!(r#"<article class="readme"><small>README</small><div class="fallback">{}</div>{}</article>"#,preview(en,&bytes,true),crate::markdown::render(&bytes)));
             },
@@ -223,28 +223,33 @@ fn directory(en: bool,store: &str, oid: &str, path: &str, root: &str, branch: &s
     Ok(out)
 }
 
-pub fn browse(v: &Viewer, repo: &Repo, req: &Request, route: &str) -> Reply {
+pub fn browse(v: &Viewer, repo: &Repo, params: &fang::TextValues, route: &str,
+    stop: &std::sync::atomic::AtomicBool, deadline: std::time::Instant) -> Reply {
     let en = v.en;
     let store = git::repo_path(&v.state.root, repo.id).map_err(failure)?;
     let root = base(repo);
-    let params = req.query_values().map_err(|_| Error::BadRequest)?;
-    let requested = optional(&params, "ref")?;
-    let path = optional(&params, "path")?;
+    let requested = optional(params, "ref")?;
+    let path = optional(params, "path")?;
     let history = route.ends_with("/commits");
     let file = route.ends_with("/file");
     let title = if history { crate::i18n::s(en, "Коммиты", "Commits") } else { crate::i18n::s(en, "Код", "Code") };
-    let sha=optional(&params,"sha")?;
+    let sha=optional(params,"sha")?;
     let snapshot=!sha.is_empty();
     if snapshot && !requested.is_empty(){return Err(Error::BadRequest);}
     if history && snapshot {
-        return crate::history::detail(v,repo,&store,&sha,&optional(&params,"base")?);
+        return crate::history::detail(v,repo,&store,&sha,&optional(params,"base")?);
     }
     let mut body=crate::history::header(v,repo);
+    let reader = git::Reader::open_until(&store, stop, deadline).map_err(failure)?;
     let branches=if snapshot {
         git::visible_commit(&store,&sha).map_err(|_|Error::NotFound)?;
         vec![git::Branch{name:sha.clone(),oid:sha.clone()}]
-    }else{git::branches(&store).map_err(failure)?};
-    let default = git::default_branch(&store).map_err(failure)?;
+    }else{reader.branches().map_err(failure)?};
+    let default = if snapshot {
+        sha.clone()
+    } else {
+        reader.default_branch().map_err(failure)?
+    };
     if branches.is_empty() {
         body.push_str(crate::i18n::s(en, "<h2>Пока нет веток</h2>", "<h2>No branches yet</h2>"));
         if repo.write {
@@ -256,7 +261,7 @@ pub fn browse(v: &Viewer, repo: &Repo, req: &Request, route: &str) -> Reply {
 {ui_2}</p>
 <pre>git clone --bare https://forgejo.example/owner/project.git import.git
 git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'</pre>
-<p>{ui_3}</p>"#, remote, ui_0=crate::i18n::s(en,"Переезд из Forgejo","Import from Forgejo"), ui_1=crate::i18n::s(en,"В пустой папке склонируйте исходный проект. Замените адрес в первой строке на свой.","Clone the source project into an empty directory. Replace the first URL with your own."), ui_2=crate::i18n::s(en,"Перенесутся ветки, теги и история Git. Задачи и учётные записи останутся на прежнем сервере.","Git branches, tags and history will transfer. Issues and accounts stay on the original server."), ui_3=crate::i18n::s(en,"Для пакетов крупнее 8 МиБ замените адрес назначения на SSH из меню «Клонировать».","For packs larger than 8 MiB use the SSH destination under Clone.")));
+<p>{ui_3}</p>"#, remote, ui_0=crate::i18n::s(en,"Переезд из Forgejo","Import from Forgejo"), ui_1=crate::i18n::s(en,"В пустой папке склонируйте исходный проект. Замените адрес в первой строке на свой.","Clone the source project into an empty directory. Replace the first URL with your own."), ui_2=crate::i18n::s(en,"Перенесутся ветки, теги и история Git. Задачи и учётные записи останутся на прежнем сервере.","Git branches, tags and history will transfer. Issues and accounts stay on the original server."), ui_3=crate::i18n::s(en,"Для HTTPS используйте токен из настроек аккаунта. Адрес SSH есть в меню «Клонировать».","Use a token from your account settings for HTTPS. Find the SSH address under Clone.")));
         }
         return page(v, Some(repo), title, &body);
     }
@@ -297,7 +302,7 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
     body.push_str("</div>");
     if history {
         body.push_str(crate::i18n::s(en, "<h2>Последние коммиты</h2>", "<h2>Recent commits</h2>"));
-        let commits=git::log(&store,oid,100).map_err(failure)?;
+        let commits=reader.log(oid, git::MAX_COMMITS).map_err(failure)?;
         body.push_str(&crate::history::list(v,repo,&commits));
         return page(v, Some(repo), title, &body);
     }
@@ -320,7 +325,7 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
     }
     body.push_str("</div>");
     if file {
-        match git::blob(&store, oid, &path) {
+        match reader.blob(oid, &path) {
             Ok(raw) => {
                 let lines = raw.iter().filter(|b| **b == 10).count() + if raw.is_empty() || raw.ends_with(b"\n") { 0 } else { 1 };
                 body.push_str(&format!(r#"<div class="file-frame"><div class="file-bar"><b>{}</b><small>{} {} · {} B</small>"#,
@@ -332,7 +337,7 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
                 }
                 if repo.write && !snapshot && git::editor_text(&raw) {
                     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
-                    if git::tree(&store, oid, parent).map(|list| list.iter().any(|e| e.name == name && e.kind == "blob" && (e.mode == "100644" || e.mode == "100755"))).unwrap_or(false) {
+                    if reader.tree(oid, parent).map(|list| list.iter().any(|e| e.name == name && e.kind == "blob" && (e.mode == "100644" || e.mode == "100755"))).unwrap_or(false) {
                         body.push_str(&crate::icons::tool(&format!("{}/edit?ref={}&path={}&at={}",root,branch,url(&path),oid),"edit",crate::i18n::s(en, "Редактировать файл", "Edit file"),false));
                     }
                 }
@@ -349,11 +354,11 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
             Err(e) => return Err(failure(e)),
         }
     } else {
-        if let Some(head) = git::log(&store, oid, 1).map_err(failure)?.first() {
+        if let Some(head) = reader.log(oid, 1).map_err(failure)?.first() {
             body.push_str(&format!(r#"<a class="item latest" href="{}/commits?sha={}"><b>{}</b><span>{}</span><code>{}</code></a>"#,
                 root,oid,h(&head.author), h(&head.subject), &oid[..8]));
         }
-        match directory(en,&store, oid, &path, &root, &selector) {
+        match directory(en, &reader, oid, &path, &root, &selector) {
             Ok(tree) => body.push_str(&tree),
             Err(Error::NotFound) if !path.is_empty() =>
                 body.push_str(crate::i18n::s(en, "<p>Папка недоступна в этой ветке. Выберите «Файлы», чтобы перейти в корень.</p>", "<p>This directory is not available on this branch. Select Files to return to the root.</p>")),

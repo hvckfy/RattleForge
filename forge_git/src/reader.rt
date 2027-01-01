@@ -1,0 +1,150 @@
+//! Map bounded package reads to the existing public error and result types.
+//! Callers still authorize the database ID and any externally supplied SHA.
+
+use crate::{Branch, Commit, Entry, Error, MAX_COMMITS, valid_branch, valid_oid, validate};
+use rattle_git::{Error as ReadError, Repository};
+
+impl From<ReadError> for Error {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::InvalidInput | ReadError::NotBare => Error::InvalidInput,
+            ReadError::Limit | ReadError::Truncated => Error::Limit,
+            ReadError::InvalidData => Error::InvalidData,
+            ReadError::Git => Error::Git,
+            ReadError::Spawn => Error::Spawn,
+            ReadError::Io | ReadError::Cleanup => Error::Io,
+            ReadError::Timeout | ReadError::Cancelled => Error::Timeout,
+        }
+    }
+}
+
+/// Keep the bare repository and its object format checked once per view.
+/// Never cache a user grant, a live branch tip or an object visibility decision.
+pub struct Reader<'a> {
+    path: &'a str,
+    repo: Repository<'a>,
+}
+
+impl<'a> Reader<'a> {
+    pub fn open(path: &'a str) -> Result<Self, Error> {
+        Ok(Self { path, repo: Repository::open(path)? })
+    }
+
+    pub fn open_until(path: &'a str, stop: &'a std::sync::atomic::AtomicBool, deadline: std::time::Instant)
+        -> Result<Self, Error> {
+        Ok(Self { path, repo: Repository::open_until(path, Some(stop), deadline)? })
+    }
+
+    /// Reuse the repository check, but always resolve a live branch or tag.
+    /// Full object IDs still need a reachable ref as a witness.
+    pub fn comparison_base(&self, name: &str) -> Result<String, Error> {
+        if valid_oid(name) {
+            crate::visible_commit(self.path, name)?;
+            return Ok(name.to_string());
+        }
+        if !valid_branch(name) { return Err(Error::InvalidInput); }
+        match self.repo.resolve(name) {
+            Ok(oid) => return Ok(oid),
+            Err(ReadError::Git) => (),
+            Err(e) => return Err(e.into()),
+        }
+        let oid = self.repo.resolve_tag(name)?;
+        crate::visible_commit(self.path, &oid)?;
+        Ok(oid)
+    }
+
+    pub fn resolve(&self, name: &str) -> Result<String, Error> {
+        Ok(self.repo.resolve(name)?)
+    }
+
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool, Error> {
+        Ok(self.repo.is_ancestor(ancestor, descendant)?)
+    }
+
+    pub fn default_branch(&self) -> Result<String, Error> {
+        Ok(self.repo.symbolic_head()?.ok_or(Error::Git)?.branch)
+    }
+
+    pub fn branches(&self) -> Result<Vec<Branch>, Error> {
+        Ok(self.repo.branches()?)
+    }
+
+    pub fn log(&self, oid: &str, limit: usize) -> Result<Vec<Commit>, Error> {
+        if limit == 0 && valid_oid(oid) { return Ok(Vec::new()); }
+        Ok(self.repo.log(oid, limit)?.commits)
+    }
+
+    pub fn tree(&self, oid: &str, path: &str) -> Result<Vec<Entry>, Error> {
+        Ok(self.repo.tree(oid, path)?)
+    }
+
+    pub fn blob(&self, oid: &str, path: &str) -> Result<Vec<u8>, Error> {
+        Ok(self.repo.blob(oid, path)?)
+    }
+
+    /// Prefer Markdown. Reuse the root entries just rendered by the caller.
+    pub fn readme_from(&self, oid: &str, entries: &[Entry]) -> Result<Option<Vec<u8>>, Error> {
+        for candidate in ["README.md", "README.markdown", "README.rst", "README.txt", "README"] {
+            for item in entries {
+                if item.kind == "blob" && item.mode != "120000"
+                    && item.name.as_bytes().eq_ignore_ascii_case(candidate.as_bytes()) {
+                    return Ok(Some(self.blob(oid, &item.name)?));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+// Single-operation entry points validate caller input before touching storage.
+pub fn default_branch(repo: &str) -> Result<String, Error> {
+    Reader::open(repo)?.default_branch()
+}
+
+pub fn branches(repo: &str) -> Result<Vec<Branch>, Error> {
+    Reader::open(repo)?.branches()
+}
+
+pub fn tags(repo: &str) -> Result<Vec<Branch>, Error> {
+    Ok(Repository::open(repo)?.tags()?)
+}
+
+pub fn resolve(repo: &str, name: &str) -> Result<String, Error> {
+    if !valid_branch(name) { return Err(Error::InvalidInput); }
+    Reader::open(repo)?.resolve(name)
+}
+
+/// A tag on a tree or blob has no release commit. Capture and peel the same ref.
+pub fn tag_revision(repo: &str, name: &str) -> Result<(String, Option<String>), Error> {
+    if !valid_branch(name) { return Err(Error::InvalidInput); }
+    let tag = Repository::open(repo)?.tag_snapshot(name)?;
+    Ok((tag.raw, tag.commit))
+}
+
+pub fn resolve_tag(repo: &str, name: &str) -> Result<String, Error> {
+    tag_revision(repo, name)?.1.ok_or(Error::Git)
+}
+
+pub fn log(repo: &str, oid: &str, limit: usize) -> Result<Vec<Commit>, Error> {
+    if !valid_oid(oid) { return Err(Error::InvalidInput); }
+    if limit > MAX_COMMITS { return Err(Error::Limit); }
+    Reader::open(repo)?.log(oid, limit)
+}
+
+pub fn tree(repo: &str, oid: &str, path: &str) -> Result<Vec<Entry>, Error> {
+    if !valid_oid(oid) || (!path.is_empty() && !validate::relative(path.as_bytes())) {
+        return Err(Error::InvalidInput);
+    }
+    Reader::open(repo)?.tree(oid, path)
+}
+
+pub fn blob(repo: &str, oid: &str, path: &str) -> Result<Vec<u8>, Error> {
+    if !valid_oid(oid) || !validate::relative(path.as_bytes()) { return Err(Error::InvalidInput); }
+    Reader::open(repo)?.blob(oid, path)
+}
+
+pub fn readme(repo: &str, oid: &str) -> Result<Option<Vec<u8>>, Error> {
+    if !valid_oid(oid) { return Err(Error::InvalidInput); }
+    let reader = Reader::open(repo)?;
+    reader.readme_from(oid, &reader.tree(oid, "")?)
+}

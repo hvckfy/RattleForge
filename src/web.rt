@@ -1,5 +1,6 @@
 use crate::{State, issues, projects, style, views};
-use fang::{App, ApplicationError as Error, Redirect, Request, Response, Status, TextValues};
+use crate::App;
+use fang::{ApplicationError as Error, Redirect, Request, Response, Status, TextValues};
 use forge_access::{self, User};
 use std::io;
 use std::sync::Arc;
@@ -38,6 +39,15 @@ pub fn optional(fields: &TextValues, name: &str) -> Result<String, Error> {
 
 pub fn param<'a>(req: &'a Request, name: &[u8]) -> Result<&'a str, Error> {
     std::str::from_utf8(req.param(name).ok_or(Error::BadRequest)?).map_err(|_| Error::BadRequest)
+}
+
+// These endpoints need a borrowed wire token for their own repository,
+// lease or account check. Fang rejects repeated fields before extraction.
+pub(crate) fn bearer(req: &Request) -> Result<&str, Error> {
+    let field = req.unique_header(b"Authorization").map_err(|_| Error::Forbidden)?
+        .ok_or(Error::Forbidden)?;
+    std::str::from_utf8(field).map_err(|_| Error::Forbidden)?
+        .strip_prefix("Bearer ").ok_or(Error::Forbidden)
 }
 
 pub(crate) fn session(req: &Request) -> Result<&str, Error> {
@@ -84,8 +94,9 @@ fn authenticate(state: &State, req: &Request, path: &str) -> Reply {
 fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
     let post = req.method() == b"POST";
     if post {
-        let origins = req.header_values(b"Origin");
-        if origins.len() != 1 || origins[0] != state.origin.as_bytes() { return Err(Error::Forbidden); }
+        if req.unique_header(b"Origin").map_err(|_| Error::Forbidden)? != Some(state.origin.as_bytes()) {
+            return Err(Error::Forbidden);
+        }
     }
     let display = crate::i18n::display(req);
     if path == "/preferences" { return crate::i18n::save(req); }
@@ -177,10 +188,10 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
     if path.contains("/issues") || path.ends_with("/board") {
         return issues::page(&viewer, &repo, req, path, post);
     }
-    projects::browse(&viewer, &repo, req, path)
+    Err(Error::NotFound)
 }
 
-fn protect(reply: Reply, display: crate::i18n::Display, policy: &str) -> Reply {
+pub(crate) fn protect(reply: Reply, display: crate::i18n::Display, policy: &str) -> Reply {
     let mut response = match reply {
         Ok(r) => r,
         Err(e) => views::problem(display,e)?,
@@ -206,7 +217,6 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     app.get(b"/style.css", move |_, _| Response::binary(Status::Ok, b"text/css; charset=utf-8", css.clone()))?;
     app.get(b"/forge-mark.svg", |_, _| Response::binary(Status::Ok, b"image/svg+xml", crate::icons::FAVICON.as_bytes().to_vec()))?;
     let get = ["/personal","/avatar","/search","/:owner/:project/settings/board","/settings","/appearance","/notifications","/:owner/:project/explore","/:owner/:project/releases","/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/profile", "/", "/mine", "/activity", "/register", "/login", "/join", "/users", "/tokens", "/new", "/runners", "/server-runners",
-        "/:owner/:project", "/:owner/:project/file", "/:owner/:project/commits",
         "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/board",
         "/:owner/:project/issues/:number", "/:owner/:project/pulls", "/:owner/:project/pulls/:number",
         "/:owner/:project/actions", "/:owner/:project/actions/:number", "/:owner/:project/runners"];
@@ -217,7 +227,7 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     for (method, routes) in [("GET", &get[..]), ("POST", &post[..])] {
         for &path in routes {
             let shared = state.clone();
-            let editor = method == "GET" && (path.ends_with("/explore") || path.ends_with("/runners") || path == "/server-runners" || path.ends_with("/releases") || path.contains("/issues") || path.ends_with("/board") || path.ends_with("/commits") || path.contains("/pulls") || path == "/:owner/:project" || path == "/notifications" || path == "/:owner/:project/actions" || path == "/:owner/:project/actions/:number" || path == "/:owner/:project/edit" || path == "/:owner/:project/file");
+            let editor = method == "GET" && (path.ends_with("/explore") || path.ends_with("/runners") || path == "/server-runners" || path.ends_with("/releases") || path.contains("/issues") || path.ends_with("/board") || path.contains("/pulls") || path == "/notifications" || path == "/:owner/:project/actions" || path == "/:owner/:project/actions/:number" || path == "/:owner/:project/edit");
             let mut policy = String::from("default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
             if editor {
                 policy.push_str("; script-src 'self'; connect-src 'self'");

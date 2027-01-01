@@ -3,10 +3,12 @@
 import argparse
 import base64
 from contextlib import closing
-from http.client import HTTPSConnection
+from http.client import HTTPSConnection, parse_headers
 from http.cookies import SimpleCookie
+import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import sqlite3
 import ssl
@@ -59,12 +61,12 @@ def transfer(root, url, owner_token, writer_token, db, repo, protect):
         "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader",
     }
 
-    def git(*args, writer=False, rejected=False):
+    def git(*args, writer=False, rejected=False, timeout=45):
         user, token = ("bob", writer_token) if writer else ("alice", owner_token)
         auth = base64.b64encode(f"{user}:{token}".encode("ascii")).decode("ascii")
         command = ["git", "-c", "http.sslVerify=true", "-c", "http.followRedirects=false", *args]
         result = subprocess.run(command, cwd=root, env=dict(env, GIT_CONFIG_VALUE_0="Authorization: Basic " + auth),
-                                capture_output=True, check=not rejected, timeout=45)
+                                capture_output=True, check=not rejected, timeout=timeout)
         if rejected:
             check(result.returncode != 0 and b"remote rejected" in result.stderr,
                   "Expected receive-pack to reject the protected update")
@@ -105,10 +107,37 @@ def transfer(root, url, owner_token, writer_token, db, repo, protect):
         check(git("-C", client, "rev-parse", "origin/main") == git("-C", "work", "rev-parse", "HEAD"),
               "Incremental fetch did not transfer the new commit")
     activity(expected, "incremental fetch by owner")
+    large = os.getenv("RF_SMOKE_LARGE_GIT") == "1"
+    if large:
+        # Make both the individual blob and its incompressible pack cross
+        # 2^31. Keep the fixture generator bounded independently of Git.
+        check(shutil.disk_usage(root).free > 16 * 1024**3, "Large Git smoke needs 16 GiB free")
+        payload = root / "work" / "large.bin"
+        with payload.open("wb") as target:
+            for _ in range(2080):
+                target.write(secrets.token_bytes(1024**2))
+        git("-C", "work", "-c", "core.compression=0", "add", "large.bin", timeout=600)
+        git("-C", "work", "-c", "user.name=Alice", "-c", "user.email=alice@example.invalid",
+            "commit", "-m", "TLS transfer above two GiB", timeout=600)
+        second = git("-C", "work", "rev-parse", "HEAD").decode("ascii")
+        git("-C", "work", "-c", "pack.compression=0", "push", url, "main", timeout=1800)
+        expected.append(("alice", second))
+        activity(expected, "large push")
+        git("clone", "--bare", "--template=", url, "large.git", timeout=1800)
+        git("-C", "clone-2", "fetch", "origin", timeout=1800)
+        for directory, ref in [("large.git", "HEAD"), ("clone-2", "origin/main")]:
+            check(git("-C", directory, "rev-parse", ref).decode() == second, "Large transfer lost its tip")
+            check(int(git("-C", directory, "cat-file", "-s", ref + ":large.bin")) == payload.stat().st_size,
+                  "Wrong large blob size")
+            git("-C", directory, "fsck", "--full", timeout=1800)
+        print(f"Git HTTPS push, clone and fetch verified for {payload.stat().st_size} bytes", flush=True)
     protect()
     git("-C", "work", "-c", "user.name=Alice", "-c", "user.email=alice@example.invalid",
         "commit", "--allow-empty", "-m", "Protected update")
-    git("-C", "work", "push", url, "main", writer=True, rejected=True)
+    # receive.hideRefs omits the protected tip during negotiation. The
+    # client may need to pack and transmit the large blob again before Git
+    # reports the rejection. Still require a real remote rejection below.
+    git("-C", "work", "push", url, "main", writer=True, rejected=True, timeout=1800 if large else 45)
     check(git("-C", "work", "ls-remote", url, "refs/heads/main").split()[0].decode("ascii") == second,
           "Protected branch moved through HTTPS")
     activity(expected, "rejected update")
@@ -183,6 +212,30 @@ def exercise(root, server, origin, port, password):
     check("Notebook" not in page and "Workstation" in page, "Wrong token removed")
     discovery(spare_token, 401)
     discovery(owner_token, 200)
+
+    # HTTPSConnection normally consumes interim responses. Read the wire to
+    # check that a revoked token receives a final challenge before any 100.
+    for token, first in ((spare_token, 401), (owner_token, 100)):
+        auth = base64.b64encode(("alice:" + token).encode("ascii")).decode("ascii")
+        head = (f"POST {PRIVATE}.git/git-receive-pack HTTP/1.1\r\nHost: {HOST}:{port}\r\n"
+                f"Authorization: Basic {auth}\r\nExpect: 100-continue\r\nConnection: close\r\n"
+                "Content-Type: application/x-git-receive-pack-request\r\nContent-Length: 4\r\n\r\n")
+        with socket.create_connection((HOST, port), timeout=15) as wire:
+            with context.wrap_socket(wire, server_hostname=HOST) as tls, tls.makefile("rb") as source:
+                tls.sendall(head.encode("ascii"))
+                check(source.readline(1024).startswith(f"HTTP/1.1 {first} ".encode("ascii")),
+                      "Wrong TLS admission response")
+                fields = parse_headers(source)
+                if first == 401:
+                    check(fields.get_all("www-authenticate") == ['Basic realm="RattleForge"'],
+                          "Revoked TLS credential missing challenge")
+                else:
+                    tls.sendall(b"0000")
+                    check(source.readline(1024).startswith(b"HTTP/1.1 200 "), "Missing final TLS response")
+
+    from live_cases import notifications
+    notifications(lambda: HTTPSConnection(HOST, port, timeout=8, context=context),
+                  headers["Cookie"], lambda: request(PRIVATE + "/commits"))
     invitation = urlsplit(readonly_value(request("/users", {})))
     check(invitation.path == "/register", "Missing registration link")
     owner_cookie = headers.pop("Cookie")
@@ -227,6 +280,18 @@ def main():
             port = listener.getsockname()[1]
         env["RF_TLS_LISTEN"] = f"{HOST}:{port}"
         env["RF_ORIGIN"] = "https://" + env["RF_TLS_LISTEN"]
+        key = root / "server.key"
+        trial = root / "trial.key"
+        for data, mode in ((b"", 0o600), (b"not a PEM key", 0o600),
+                           (b"x" * 65537, 0o600), (key.read_bytes(), 0o644)):
+            trial.write_bytes(data)
+            trial.chmod(mode)
+            result = subprocess.run([binary, "serve-tls"], cwd=root, env=dict(env, RF_TLS_KEY=str(trial)),
+                                    timeout=10, capture_output=True)
+            check(result.returncode > 0 and b"PRIVATE KEY" not in result.stdout + result.stderr,
+                  "Unacceptable TLS key or unsafe diagnostic")
+        trial.unlink()
+        key.chmod(0o640)
         server = subprocess.Popen([binary, "serve-tls"], cwd=root, env=env)
         try:
             exercise(root, server, env["RF_ORIGIN"], port, password)

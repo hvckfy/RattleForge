@@ -37,10 +37,7 @@ pub fn show(v:&Viewer,req:&Request,post:bool)->Reply{
     let mut newest=0;
     for row in rows{
         if let [Value::Integer(id),Value::Text(owner),Value::Text(repo),Value::Text(kind),Value::Integer(n),Value::Text(actor),
-            Value::Text(stamp),Value::Text(subject),Value::Text(body),Value::Integer(author),Value::Integer(seen)]=row.as_slice(){
-            let mentioned=[body,subject].iter().any(|text|text.split('@').skip(1).any(|rest|
-                rest.split(|c:char|!c.is_ascii_alphanumeric() && c!='-' && c!='_').next()==Some(v.user.name.as_str())));
-            if !mentioned && *author!=v.user.id{continue;}
+            Value::Text(stamp),Value::Text(subject),_,_,Value::Integer(seen)]=row.as_slice(){
             if newest==0{newest=*id;}
             html.push_str(&format!(r#"<a class="item" href="/{}/{}/{}/{}"><b>{}{} · {} #{}</b><span>{}</span><small>{} UTC</small></a>"#,
                 url(owner),url(repo),h(kind),n,if id>seen{"● "}else{""},h(actor),h(repo),n,h(subject),h(stamp)));
@@ -49,13 +46,13 @@ pub fn show(v:&Viewer,req:&Request,post:bool)->Reply{
     if newest>0{html.push_str(&format!(r#"<form method="post" action="/notifications"><button name="seen" value="{}">{}</button></form>"#,
         newest,s(en,"Отметить прочитанными","Mark as read")));}
     else{html.push_str(s(en,"Здесь появятся упоминания и ответы на ваши задачи и PR.","Mentions and replies to your issues and PRs will appear here."));}
-    html.push_str(r#"<script src="/refresh.js" defer></script>"#);
+    html.push_str(&format!(r#"<script src="/refresh.js" data-inbox="{}" defer></script>"#,newest));
     page(v,None,title,&html)
 }
 
 fn visible(db:&mut Connection,viewer:i64,name:&str)->Result<Vec<Vec<Value>>,Error>{
     let user=Value::Integer(viewer);
-    let rows=db.query("SELECT e.id,v.owner,v.name,e.kind,e.number,u.name,e.stamp,coalesce(i.title,p.title),
+    let mut rows=db.query("SELECT e.id,v.owner,v.name,e.kind,e.number,u.name,e.stamp,coalesce(i.title,p.title),
         coalesce(ic.body,pc.body,i.body,p.title),coalesce(i.author_id,p.author_id),coalesce(seen.last_id,0)
         FROM rf_events e JOIN rf_visible v ON v.id=e.repo AND v.viewer_id=?
         JOIN rf_users u ON u.id=e.actor LEFT JOIN rf_seen seen ON seen.viewer=v.viewer_id
@@ -68,7 +65,22 @@ fn visible(db:&mut Connection,viewer:i64,name:&str)->Result<Vec<Vec<Value>>,Erro
         AND (coalesce(i.author_id,p.author_id)=v.viewer_id OR instr(coalesce(ic.body,pc.body,i.body,p.title),'@'||?)>0
             OR (e.comment=0 AND instr(coalesce(i.title,p.title),'@'||?)>0))
         ORDER BY e.id DESC LIMIT 100",&[user,Value::Text(name.to_string()),Value::Text(name.to_string())]).map_err(|_|Error::Internal)?;
+    rows.retain(|row| match row.as_slice(){
+        [_,_,_,_,_,_,_,Value::Text(subject),Value::Text(body),Value::Integer(author),_] =>
+            *author==viewer || [body,subject].iter().any(|text|text.split('@').skip(1).any(|rest|
+                rest.split(|c:char|!c.is_ascii_alphanumeric() && c!='-' && c!='_').next()==Some(name))),
+        _=>false,
+    });
     Ok(rows)
+}
+
+pub(crate) fn cursor(state:&crate::State,user:&forge_access::User)->Result<i64,Error>{
+    let mut db=forge_work::open(&state.db).map_err(|_|Error::ServiceUnavailable)?;
+    let rows=visible(&mut db,user.id,&user.name)?;
+    match rows.first().and_then(|row|row.first()){
+        Some(Value::Integer(id))=>Ok(*id),
+        _=>Ok(0),
+    }
 }
 
 pub fn messages(db:&mut Connection,viewer:i64,name:&str)->Result<String,Error>{
@@ -76,10 +88,7 @@ pub fn messages(db:&mut Connection,viewer:i64,name:&str)->Result<String,Error>{
     let mut text=String::new();
     for row in rows{
         if let [Value::Integer(id),Value::Text(owner),Value::Text(repo),Value::Text(kind),Value::Integer(n),Value::Text(actor),
-            Value::Text(stamp),Value::Text(subject),Value::Text(body),Value::Integer(author),Value::Integer(seen)]=row.as_slice(){
-            let mentioned=[body,subject].iter().any(|text|text.split('@').skip(1).any(|rest|
-                rest.split(|c:char|!c.is_ascii_alphanumeric() && c!='-' && c!='_').next()==Some(name)));
-            if !mentioned && *author!=viewer{continue;}
+            Value::Text(stamp),Value::Text(subject),_,_,Value::Integer(seen)]=row.as_slice(){
             text.push_str(&format!("{}{} {}/{}/{}/{} @{} · {} {}\n",id,if id>seen{"*"}else{""},owner,repo,kind,n,actor,stamp,subject));
         }
     }

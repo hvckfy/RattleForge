@@ -101,19 +101,13 @@ impl Actions {
             own_project(tx, user, repo)?;
             let rows = tx.query("SELECT id,name,plain FROM rf_action_inputs WHERE repo_id=? AND name NOT LIKE '@%' ORDER BY name",
                 &[Value::Integer(repo)])?;
-            let mut list = Vec::new();
-            for row in &rows {
-                match row.as_slice() {
-                    [Value::Integer(id),Value::Text(name),value] => {
-                        let plain = match value {
-                            Value::Text(value) => Some(value.clone()),
-                            Value::Null => None,
-                            _ => return Err(Error::Database),
-                        };
-                        list.push(Input { id: *id, name: name.clone(), value: plain });
-                    },
-                    _ => return Err(Error::Database),
-                }
+            let mut list = Vec::with_capacity(rows.len());
+            for cells in &rows {
+                let row = fang_sqlite::Row::new(cells, 3)?;
+                list.push(Input {
+                    id: row.integer(0)?, name: row.text(1)?.to_string(),
+                    value: row.nullable_text(2)?.map(|s| s.to_string()),
+                });
             }
             Ok(list)
         })

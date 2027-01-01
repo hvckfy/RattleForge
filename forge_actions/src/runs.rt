@@ -13,16 +13,13 @@ fn access(tx: &mut Transaction<'_>, viewer: i64, repo: i64, write: bool) -> Resu
     }
 }
 
-fn decode(row: &[Value]) -> Result<Run, Error> {
-    match row {
-        [Value::Integer(id), Value::Text(branch), Value::Text(oid), Value::Text(label),
-         Value::Text(author), Value::Text(status), Value::Integer(attempt), Value::Text(runner)] => Ok(Run {
-            id: *id, branch: branch.clone(), oid: oid.clone(), label: label.clone(),
-            author: author.clone(), status: status.clone(), attempt: *attempt,
-            runner: runner.clone(), log: String::new(),
-        }),
-        _ => Err(Error::Database),
-    }
+fn decode(cells: &[Value]) -> Result<Run, Error> {
+    let row = fang_sqlite::Row::new(cells, 8)?;
+    Ok(Run {
+        id: row.integer(0)?, branch: row.text(1)?.to_string(), oid: row.text(2)?.to_string(),
+        label: row.text(3)?.to_string(), author: row.text(4)?.to_string(), status: row.text(5)?.to_string(),
+        attempt: row.integer(6)?, runner: row.text(7)?.to_string(), log: String::new(),
+    })
 }
 
 // Enrollment in this table is deliberate. A scheduler may replace the
@@ -69,7 +66,8 @@ impl Actions {
             tx.execute("UPDATE rf_runs SET state='cancelled',lease_until=0 WHERE id IN
                 (SELECT id FROM rf_run_state WHERE repo_id=? AND id=? AND status IN ('queued','running'))",
                 &[Value::Integer(repo), Value::Integer(id)])?;
-            changed(tx, Error::Conflict)
+            changed(tx, Error::Conflict)?;
+            crate::queue::reclaim(tx)
         })
     }
 
@@ -113,6 +111,31 @@ impl Actions {
         })
     }
 
+    /// One complete runner write and its state from a single read snapshot.
+    /// No writer reservation, no fetch of the full preview on every tick.
+    pub fn log_event(&self, viewer:i64, repo:i64, id:i64, attempt:i64, offset:i64)
+        -> Result<(String,bool),Error> {
+        use fang_sqlite::Value::{Integer as I,Text as T};
+        if id<=0 || attempt<=0 || offset<0 || offset>crate::LOG_BYTES {return Err(Error::Invalid);}
+        let mut db=self.db.lock().map_err(|_|Error::Unavailable)?;
+        let rows=db.query("SELECT coalesce(c.data,CASE WHEN ?=0 AND NOT EXISTS
+                (SELECT 1 FROM rf_log_chunks WHERE run_id=a.run_id AND attempt=a.attempt)
+                THEN a.log ELSE '' END),
+            (q.attempt<>a.attempt OR (q.status NOT IN ('queued','running')
+                AND NOT EXISTS(SELECT 1 FROM rf_bench_pending b WHERE b.run=q.id))),
+            coalesce((SELECT offset+length(CAST(data AS BLOB)) FROM rf_log_chunks
+                WHERE run_id=a.run_id AND attempt=a.attempt ORDER BY offset DESC LIMIT 1),
+                length(CAST(a.log AS BLOB)))
+            FROM rf_run_state q JOIN rf_run_attempts a ON q.id=a.run_id
+            JOIN rf_visible v ON v.id=q.repo_id AND v.viewer_id=?
+            LEFT JOIN rf_log_chunks c ON c.run_id=a.run_id AND c.attempt=a.attempt AND c.offset=?
+            WHERE q.repo_id=? AND q.id=? AND a.attempt=?",
+            &[I(offset),I(viewer),I(offset),I(repo),I(id),I(attempt)])?;
+        let [T(data),I(done),I(end)]=first(&rows,Error::Missing)? else {return Err(Error::Database);};
+        if data.is_empty() && *end!=offset {return Err(Error::Invalid);}
+        Ok((data.clone(),*done!=0))
+    }
+
     /// Cursor is the first unread UTF-8 byte. Only complete chunks are returned.
     pub fn log_page(&self,viewer:i64,repo:i64,id:i64,attempt:i64,offset:i64)->Result<String,Error>{
         if id<=0 || attempt<=0 || offset<0 || offset>crate::LOG_BYTES {return Err(Error::Invalid);}
@@ -136,7 +159,16 @@ impl Actions {
         })
     }
 
+    /// Status and retry endpoints do not need to load attempt previews.
+    pub fn summary(&self, viewer: i64, repo: i64, id: i64) -> Result<Run, Error> {
+        self.lookup(viewer, repo, id, false)
+    }
+
     pub fn get(&self, viewer: i64, repo: i64, id: i64) -> Result<Run, Error> {
+        self.lookup(viewer, repo, id, true)
+    }
+
+    fn lookup(&self, viewer: i64, repo: i64, id: i64, with_logs: bool) -> Result<Run, Error> {
         if id <= 0 { return Err(Error::Invalid); }
         self.transaction(|tx| {
             access(tx, viewer, repo, false)?;
@@ -146,6 +178,7 @@ impl Actions {
                 FROM rf_run_state q JOIN rf_users u ON u.id=q.author_id LEFT JOIN rf_runners r ON r.id=q.runner_id
                 WHERE q.repo_id=? AND q.id=?", &[Value::Integer(repo), Value::Integer(id)])?;
             let mut run = decode(first(&rows, Error::Missing)?)?;
+            if !with_logs { return Ok(run); }
             let logs = tx.query("SELECT a.attempt,r.name,a.log FROM rf_run_attempts a
                 JOIN rf_runners r ON r.id=a.runner_id WHERE a.run_id=? ORDER BY a.attempt",
                 &[Value::Integer(id)])?;

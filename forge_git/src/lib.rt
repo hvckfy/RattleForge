@@ -7,7 +7,9 @@
 mod activity;
 mod edit;
 mod explore;
-pub use explore::{explore, protect, protected, protected_refs, create_ref, create_tag, delete_branch, delete_tag};
+pub use explore::{explore, protect, protected, protected_refs};
+mod refs;
+pub use refs::{create_ref, create_tag, delete_branch, delete_tag};
 mod history;
 pub use history::{visible_commit, revision_diff, revision_info, archive, create_at, comparison_base};
 mod parse;
@@ -15,7 +17,7 @@ mod process;
 mod pull;
 mod validate;
 
-pub use self::activity::{ACTIVITY_DAYS, MAX_ACTIVITY_COMMITS, activity, pushed};
+pub use self::activity::{ACTIVITY_DAYS, MAX_ACTIVITY_COMMITS, activity, enable_push_reflogs, pushed};
 pub use self::edit::{MAX_EDIT_BYTES, EditError, PreparedEdit, editable_file, editor_text, prepare_change, prepare_edit};
 pub use self::pull::{diff, is_ancestor, merge, merge_as};
 use self::process::{git, run};
@@ -24,11 +26,12 @@ use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-pub const MAX_BLOB_BYTES: usize = 1_048_576;
-pub const MAX_COMMITS: usize = 100;
-pub const MAX_BRANCHES: usize = 1024;
-pub const MAX_ENTRIES: usize = 4096;
-const MAX_LIST_BYTES: usize = 1_048_576;
+pub use rattle_git::{Commit, Entry, Reference as Branch, MAX_BLOB_BYTES, MAX_COMMITS,
+    MAX_ENTRIES, MAX_REFS as MAX_BRANCHES};
+use rattle_git::MAX_LIST_BYTES;
+mod reader;
+pub use reader::{Reader, blob, branches, default_branch, log, readme, resolve, resolve_tag,
+    tag_revision, tags, tree};
 
 /// No repository path, Git diagnostics or request data escape in errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,30 +39,6 @@ pub enum Error { InvalidInput, Limit, Spawn, Io, Timeout, Git, InvalidData }
 
 pub fn valid_branch(value: &str) -> bool { validate::branch(value.as_bytes()) }
 pub fn valid_oid(value: &str) -> bool { validate::oid(value.as_bytes()) }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Branch {
-    pub name: String,
-    pub oid: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Commit {
-    pub oid: String,
-    pub author: String,
-    pub subject: String,
-    /// Author time in seconds since the Unix epoch.
-    pub timestamp: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Entry {
-    pub name: String,
-    pub oid: String,
-    /// Git's object type, including "commit" for a submodule.
-    pub kind: String,
-    pub mode: String,
-}
 
 pub fn version() -> Result<String, Error> {
     let mut cmd = git();
@@ -131,141 +110,4 @@ fn repository(repo: &str) -> Result<Command, Error> {
     let mut cmd = git();
     cmd.arg(b"--git-dir").arg(repo.as_bytes());
     Ok(cmd)
-}
-
-/// Read even the unborn branch. This is the branch cloned by default.
-pub fn default_branch(repo: &str) -> Result<String, Error> {
-    let mut cmd = repository(repo)?;
-    cmd.arg(b"symbolic-ref").arg(b"HEAD");
-    let raw = run(&cmd, 2048)?;
-    let name = parse::line(&raw)?.strip_prefix("refs/heads/").ok_or(Error::InvalidData)?;
-    if !valid_branch(name) { return Err(Error::InvalidData); }
-    Ok(name.to_string())
-}
-
-pub fn branches(repo: &str) -> Result<Vec<Branch>, Error> {
-    list_refs(repo, b"refs/heads/")
-}
-
-/// Like branches, return the actual ref OID. For annotated tags this is the tag
-/// object. Use resolve_tag for a peeled commit ID.
-pub fn tags(repo: &str) -> Result<Vec<Branch>, Error> {
-    list_refs(repo, b"refs/tags/")
-}
-
-fn list_refs(repo: &str, prefix: &[u8]) -> Result<Vec<Branch>, Error> {
-    let mut cmd = repository(repo)?;
-    let mut count = String::from("--count=");
-    count.push_str(&(MAX_BRANCHES + 1).to_string());
-    cmd.arg(b"for-each-ref").arg(b"--sort=refname").arg(count.as_bytes())
-        .arg(b"--format=%(objectname)%00%(refname:strip=2)").arg(prefix);
-    parse::branches(&run(&cmd, MAX_LIST_BYTES)?)
-}
-
-pub fn resolve(repo: &str, branch: &str) -> Result<String, Error> {
-    literal_ref(repo, "refs/heads/", branch)
-}
-
-/// Read the tag ref once and peel that immutable object, even if a concurrent
-/// push later moves the ref. A tag on a tree or blob has no release commit.
-pub fn tag_revision(repo: &str, tag: &str) -> Result<(String, Option<String>), Error> {
-    let oid = literal_ref(repo, "refs/tags/", tag)?;
-    let mut cmd = repository(repo)?;
-    cmd.arg(b"rev-parse").arg(b"--verify").arg(format!("{}^{{commit}}",oid).as_bytes());
-    let commit = match run(&cmd, 65) {
-        Ok(raw) => {
-            let hash = parse::line(&raw)?;
-            if !valid_oid(hash) { return Err(Error::InvalidData); }
-            Some(hash.to_string())
-        }
-        Err(Error::Git) => None,
-        Err(e) => return Err(e),
-    };
-    Ok((oid, commit))
-}
-
-fn literal_ref(repo: &str, prefix: &str, value: &str) -> Result<String, Error> {
-    if !validate::branch(value.as_bytes()) { return Err(Error::InvalidInput); }
-    let mut name = String::from(prefix);
-    name.push_str(value);
-    let mut cmd = repository(repo)?;
-    cmd.arg(b"show-ref").arg(b"--verify").arg(b"--hash").arg(name.as_bytes());
-    let raw = run(&cmd, 65)?;
-    let id = parse::line(&raw)?;
-    if !validate::oid(id.as_bytes()) { return Err(Error::InvalidData); }
-    Ok(id.to_string())
-}
-
-pub fn log(repo: &str, oid: &str, limit: usize) -> Result<Vec<Commit>, Error> {
-    if !validate::oid(oid.as_bytes()) { return Err(Error::InvalidInput); }
-    if limit > MAX_COMMITS { return Err(Error::Limit); }
-    let mut cmd = repository(repo)?;
-    if limit == 0 { return Ok(Vec::new()); }
-    let mut count = String::from("--max-count=");
-    count.push_str(&limit.to_string());
-    cmd.arg(b"log").arg(b"--no-patch").arg(b"--no-notes")
-        .arg(b"--no-show-signature").arg(b"--encoding=UTF-8")
-        .arg(b"-z").arg(b"--format=tformat:%H%x00%at%x00%an%x00%s")
-        .arg(count.as_bytes()).arg(oid.as_bytes()).arg(b"--");
-    parse::commits(&run(&cmd, MAX_LIST_BYTES)?, limit)
-}
-
-// <oid>:<path> is a literal tree lookup. No pathspec, shell or host path
-// interpretation, including for a filename starting with ':' or '-'.
-fn object(oid: &str, path: &str) -> Result<String, Error> {
-    if !validate::oid(oid.as_bytes()) || !validate::relative(path.as_bytes()) {
-        return Err(Error::InvalidInput);
-    }
-    let mut spec = String::from(oid);
-    spec.push_str(":");
-    spec.push_str(path);
-    Ok(spec)
-}
-
-/// Immediate children only. An empty path denotes the root tree.
-pub fn tree(repo: &str, oid: &str, path: &str) -> Result<Vec<Entry>, Error> {
-    if !validate::oid(oid.as_bytes()) { return Err(Error::InvalidInput); }
-    let spec = if path.is_empty() { String::from(oid) } else { object(oid, path)? };
-    let mut cmd = repository(repo)?;
-    cmd.arg(b"ls-tree").arg(b"-z").arg(b"--full-tree").arg(spec.as_bytes());
-    parse::entries(&run(&cmd, MAX_LIST_BYTES)?)
-}
-
-/// Raw bytes. Reading a Git symlink returns its target text and never follows it.
-pub fn blob(repo: &str, oid: &str, path: &str) -> Result<Vec<u8>, Error> {
-    let spec = object(oid, path)?;
-    let mut size = repository(repo)?;
-    size.arg(b"cat-file").arg(b"-s").arg(spec.as_bytes());
-    let raw = run(&size, 32)?;
-    let len = parse::line(&raw)?.parse::<usize>().map_err(|_| Error::InvalidData)?;
-    if len > MAX_BLOB_BYTES { return Err(Error::Limit); }
-    let mut cmd = repository(repo)?;
-    cmd.arg(b"cat-file").arg(b"blob").arg(spec.as_bytes());
-    let data = run(&cmd, MAX_BLOB_BYTES)?;
-    if data.len() != len { return Err(Error::InvalidData); }
-    Ok(data)
-}
-
-/// Prefer Markdown in the root. Skip directories, submodules and symlinks.
-pub fn readme(repo: &str, oid: &str) -> Result<Option<Vec<u8>>, Error> {
-    let entries = tree(repo, oid, "")?;
-    for candidate in ["README.md", "README.markdown", "README.rst", "README.txt", "README"] {
-        for item in &entries {
-            if item.kind.as_str() == "blob" && item.mode.as_str() != "120000"
-                && item.name.as_bytes().eq_ignore_ascii_case(candidate.as_bytes()) {
-                return Ok(Some(blob(repo, oid, &item.name)?));
-            }
-        }
-    }
-    Ok(None)
-}
-
-/// Resolve a literal lightweight or annotated tag even if a branch has the same name.
-pub fn resolve_tag(repo:&str,tag:&str)->Result<String,Error>{
-    if !valid_branch(tag){return Err(Error::InvalidInput);}
-    let mut cmd=repository(repo)?;
-    cmd.arg(b"rev-parse").arg(b"--verify").arg(format!("refs/tags/{}^{{commit}}",tag).as_bytes());
-    let oid=parse::line(&run(&cmd,65)?)?.to_string();
-    if !valid_oid(&oid){return Err(Error::InvalidData);}
-    Ok(oid)
 }

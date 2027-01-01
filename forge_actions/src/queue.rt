@@ -1,0 +1,100 @@
+//! One short-lived Fang job per eligible run attempt. The scheduler and older
+//! binaries still see rf_runs, including the exact deadline returned by Fang.
+//! Both records change under the same BEGIN IMMEDIATE reservation.
+use crate::{Error, LEASE_SECONDS};
+use fang_jobs::{Attempt, Config, Outcome};
+use fang_jobs_sqlite as jobs;
+use fang_sqlite::{Connection, Transaction, Value::Integer as I};
+
+fn failure(error: jobs::Error) -> Error {
+    match error {
+        jobs::Error::Full => Error::Unavailable,
+        jobs::Error::Conflict => Error::Conflict,
+        jobs::Error::Storage(e) => Error::from(e),
+        _ => Error::Database,
+    }
+}
+
+pub fn install(db: &mut Connection) -> Result<(), Error> {
+    let mut tx = db.transaction()?;
+    // Retries depend on runner grants and the workflow. Only the scheduler
+    // can choose another attempt. The lease service cannot redeliver it.
+    jobs::install(&mut tx, Config {
+        capacity: fang_jobs::MAX_JOBS, lease_seconds: LEASE_SECONDS, max_attempts: 1,
+    }).map_err(failure)?;
+    // No cascade from rf_runs. We need the ID to reclaim a deleted run's slot.
+    tx.execute("CREATE TABLE IF NOT EXISTS rf_attempt_jobs(
+        run INTEGER PRIMARY KEY, attempt INTEGER NOT NULL,
+        job INTEGER NOT NULL UNIQUE, runner INTEGER NOT NULL) STRICT", &[])?;
+    reclaim(&mut tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+// Cancellation can originate in the independent scheduler or an SQL trigger.
+// The live view withdraws authority immediately. Release capacity before
+// issuing another grant, even after a crash, rollback or project deletion.
+pub(crate) fn reclaim(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    jobs::recover(tx).map_err(failure)?;
+    let stale = tx.query("SELECT a.job FROM rf_attempt_jobs a WHERE NOT EXISTS(
+        SELECT 1 FROM rf_live_leases l WHERE l.id=a.run AND l.runner_id=a.runner
+        AND l.attempt=a.attempt) OR NOT EXISTS(
+        SELECT 1 FROM fang_jobs j WHERE j.id=a.job AND j.state='leased'
+        AND j.worker=a.runner AND j.attempt=1)", &[])?;
+    for row in &stale {
+        let [I(id)] = row.as_slice() else { return Err(Error::Database); };
+        match jobs::cancel(tx, *id) {
+            Ok(()) | Err(jobs::Error::Conflict) => (),
+            Err(e) => return Err(failure(e)),
+        }
+        remove(tx, *id)?;
+    }
+    Ok(())
+}
+
+fn remove(tx: &mut Transaction<'_>, id: i64) -> Result<(), Error> {
+    jobs::forget(tx, id).map_err(failure)?;
+    tx.execute("DELETE FROM rf_attempt_jobs WHERE job=?", &[I(id)])?;
+    Ok(())
+}
+
+pub fn claim(tx: &mut Transaction<'_>, run: i64, number: i64, runner: i64) -> Result<i64, Error> {
+    reclaim(tx)?;
+    let id = jobs::enqueue(tx, &run.to_be_bytes()).map_err(failure)?;
+    let lease = jobs::claim_by_id(tx, runner, id, 0).map_err(failure)?.ok_or(Error::Conflict)?;
+    tx.execute("INSERT INTO rf_attempt_jobs(run,attempt,job,runner) VALUES(?,?,?,?)",
+        &[I(run), I(number), I(id), I(runner)])?;
+    Ok(lease.expires_at_seconds)
+}
+
+fn owned(tx: &mut Transaction<'_>, run: i64, number: i64, runner: i64) -> Result<Option<Attempt>, Error> {
+    let rows = tx.query("SELECT job FROM rf_attempt_jobs WHERE run=? AND attempt=? AND runner=?",
+        &[I(run), I(number), I(runner)])?;
+    if rows.is_empty() { return Ok(None); }
+    let [I(job)] = rows[0].as_slice() else { return Err(Error::Database); };
+    Ok(Some(Attempt { job_id: *job, number: 1, worker_id: runner }))
+}
+
+// Older servers have no mapping. Only adopt an attempt that currently
+// passes rf_live_leases. Never extend the deadline at startup.
+pub fn renew(tx: &mut Transaction<'_>, run: i64, number: i64, runner: i64) -> Result<i64, Error> {
+    match owned(tx, run, number, runner)? {
+        Some(key) => jobs::renew(tx, key).map_err(failure),
+        None => {
+            if tx.query("SELECT id FROM rf_live_leases WHERE id=? AND attempt=? AND runner_id=?",
+                &[I(run), I(number), I(runner)])?.is_empty() { return Err(Error::Conflict); }
+            claim(tx, run, number, runner)
+        }
+    }
+}
+
+pub fn finish(tx: &mut Transaction<'_>, run: i64, number: i64, runner: i64, ok: bool) -> Result<(), Error> {
+    if let Some(key) = owned(tx, run, number, runner)? {
+        let outcome = if ok { Outcome::Succeeded } else { Outcome::Failed };
+        jobs::complete(tx, key, outcome).map_err(failure)?;
+        remove(tx, key.job_id)?;
+    }
+    // A pre-upgrade attempt can finish before its first heartbeat. The
+    // caller must still check rf_live_leases in this same transaction.
+    Ok(())
+}

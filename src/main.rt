@@ -34,7 +34,14 @@ mod mcp_profile;
 mod mcp_reader;
 mod i18n;
 
-use fang::{App, ConcurrentConfig, ReferrerPolicy, Server, ServerConfig, Shutdown};
+mod routes;
+mod browsing;
+mod live;
+use routes::App;
+use fang::{ReferrerPolicy, RouterBuilder, ServerConfig, ReadyHttpConfig};
+use std::net::TcpListener;
+use std::sync::atomic::AtomicBool;
+const CONNECTIONS: usize = 48;
 use forge_access::Access;
 use std::env;
 use std::io;
@@ -79,6 +86,19 @@ fn origin() -> io::Result<String> {
 }
 
 fn main() -> io::Result<()> {
+    let result = run();
+    if result.is_err() {
+        use fang_log::{Event, Format, Label, Level, Logger};
+        use std::time::UNIX_EPOCH;
+        let now = UNIX_EPOCH.try_elapsed().map(|d| d.as_secs().saturating_mul(1000)).unwrap_or(0);
+        let mut log = Logger::new(io::stdout(), Some(Level::Error), Format::Json);
+        let event = Event::new(Level::Error, now, Label::new("forge.service.failed").unwrap());
+        let _ = log.log(&event);
+    }
+    result
+}
+
+fn run() -> io::Result<()> {
     let data = setting("RF_DATA")?;
     if !data.starts_with('/') || data.ends_with('/') { return Err(invalid("RF_DATA")); }
     let db = format!("{}/forge.db", data);
@@ -131,35 +151,50 @@ fn main() -> io::Result<()> {
         !s.starts_with('-') && !s.ends_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'-')) {
         return Err(invalid("RF_SSH_HOST"));
     }
+    let limits = transfer_limits::Limits::from_env()?;
     let state = Arc::new(State {
-        files: storage::Store::new(&data,&db)?, git_transfers: forge_git_http::Transfers::from_env()?,
+        files: storage::Store::new(&data, &db, &limits)?,
+        git_transfers: forge_git_http::Transfers::new(&limits)?,
         origin, ssh_host, db, root: format!("{}/repos", data), access, mcp, actions, creation: Mutex::new(()),
     });
 
-    let mut app = App::new();
-    let transfer = forge_git_http::transfer_timeout()?;
+    let mut app = App(RouterBuilder::new(&[]));
+    let transfer = Duration::from_secs(limits.git_timeout_seconds as u64);
     let config = ServerConfig {
         response_body_limit: forge_git_http::MAX_RESPONSE_BYTES,
         read_timeout: Duration::from_secs(60),
         write_timeout: if transfer > state.files.timeout { transfer } else { state.files.timeout },
         ..ServerConfig::default()
     };
-    app.enable_nosniff();
+    app.0.enable_nosniff();
     // Keep Origin on browser form POSTs without sending paths or invitation queries.
-    app.enable_referrer_policy(ReferrerPolicy::StrictOrigin);
-    state.git_transfers.mount(&mut app, state.access.clone(), &state.root)?;
+    app.0.enable_referrer_policy(ReferrerPolicy::StrictOrigin);
+    let git_workers = state.git_transfers.mount(&mut app.0, state.access.clone(), &state.root, web::session)?;
+    let file_workers = storage::mount(&mut app.0, state.clone())?;
+    let browse_workers = browsing::mount(&mut app.0, state.clone())?;
+    let events = live::mount(&mut app.0, state.clone())?;
     actions::mount(&mut app, state.clone())?;
     automation::mount(&mut app,state.clone())?;
     releases::mount(&mut app,state.clone())?;
-    storage::mount(&mut app,state.clone())?;
     mcp::mount(&mut app, state.clone())?;
     web::mount(&mut app, state)?;
-    let router = app.into_router()?;
-    if args[1] == "serve-tls" { return tls::serve(config, router); }
-    let shutdown = Shutdown::new()?;
-    let server = Server::bind("127.0.0.1:8080", config)?;
-    server.run_concurrent_with_shutdown(&router, &shutdown,
-        ConcurrentConfig { workers: 6, queue_capacity: 32, drain_timeout: Duration::from_secs(30) })
+    let router = app.0.build().map_err(invalid)?;
+    let stop = AtomicBool::new(false);
+    let result = if args[1] == "serve-tls" {
+        tls::serve(config, &router, &stop)
+    } else {
+        TcpListener::bind("127.0.0.1:8080").and_then(|listener| {
+            let limits = ReadyHttpConfig { connections: CONNECTIONS, max_requests: 16,
+                handshake_timeout: Duration::from_secs(5), completion: None };
+            fang::run_ready_http1(&listener, &router, &stop, &config, limits, |stream| Ok(stream))
+        })
+    };
+    drop(router);
+    events.shutdown();
+    browse_workers.shutdown();
+    file_workers.shutdown();
+    git_workers.shutdown();
+    result
 }
 
 mod pipeline_ui;

@@ -1,7 +1,8 @@
 //! Repository-scoped automation. The token selects both the project and its
 //! current owner. Never take either ID, a Git path or a privilege from the caller.
 use crate::{State, storage::{bearer, number}, web::{Reply, optional, value}};
-use fang::{App, ApplicationError as Error, JsonArray, JsonError, JsonLimits, JsonWriter, Request, Response, Status};
+use crate::App;
+use fang::{ApplicationError as Error, JsonBuffer, JsonError, JsonLimits, JsonWriter, Request, Response, Status};
 use fang_sqlite::{Connection, Value::{Integer as I, Null, Text as T}};
 use forge_actions as jobs;
 use forge_api_models::{Model_BranchTip, Model_RunCreated};
@@ -20,17 +21,40 @@ fn failure(error: jobs::Error) -> Error {
 fn database(_: fang_sqlite::Error) -> Error { Error::ServiceUnavailable }
 fn encoding(_: JsonError) -> Error { Error::Internal }
 
-fn run(row: &jobs::Run) -> Result<JsonWriter, JsonError> {
-    JsonWriter::new().integer("id", row.id)?.string("branch", row.branch.as_bytes())?
-        .string("sha", row.oid.as_bytes())?.string("label", row.label.as_bytes())?
-        .string("author", row.author.as_bytes())?.string("status", row.status.as_bytes())?
-        .integer("attempt", row.attempt)?.string("runner", row.runner.as_bytes())
+// The same field encoder writes an individual object or escapes each field
+// directly into the bounded page without a separate JSON object buffer.
+fn page<T, F: Fn(JsonBuffer, &T) -> Result<JsonBuffer, JsonError>>(rows: &[T], fields: F) -> Reply {
+    let budget = limits()?;
+    let data = JsonBuffer::write_array(budget, rows.len() * 128, rows.len(), |out, i| {
+        fields(out.object(None)?, &rows[i])?.end()
+    }).map_err(encoding)?;
+    Response::json_with_limits(Status::Ok, data, budget).map_err(encoding)
 }
 
-fn runner(row: &jobs::Runner) -> Result<JsonWriter, JsonError> {
-    JsonWriter::new().integer("id", row.id)?.string("name", row.name.as_bytes())?
-        .string("label", row.label.as_bytes())?.integer("slots", row.slots)?
-        .integer("active", row.active)?.boolean("paused", row.paused)?.boolean("pending", row.pending)
+fn single<T, F: Fn(JsonBuffer, &T) -> Result<JsonBuffer, JsonError>>(row: &T, fields: F) -> Reply {
+    let out = JsonBuffer::with_capacity(JsonLimits::standard(), 256).object(None).map_err(encoding)?;
+    let data = fields(out, row).map_err(encoding)?.end().map_err(encoding)?.finish().map_err(encoding)?;
+    Response::json(Status::Ok, data).map_err(encoding)
+}
+
+fn run(out: JsonBuffer, row: &jobs::Run) -> Result<JsonBuffer, JsonError> {
+    out.integer(Some("id"), row.id)?.string(Some("branch"), row.branch.as_bytes())?
+        .string(Some("sha"), row.oid.as_bytes())?.string(Some("label"), row.label.as_bytes())?
+        .string(Some("author"), row.author.as_bytes())?.string(Some("status"), row.status.as_bytes())?
+        .integer(Some("attempt"), row.attempt)?.string(Some("runner"), row.runner.as_bytes())
+}
+
+fn runner(out: JsonBuffer, row: &jobs::Runner) -> Result<JsonBuffer, JsonError> {
+    out.integer(Some("id"), row.id)?.string(Some("name"), row.name.as_bytes())?
+        .string(Some("label"), row.label.as_bytes())?.integer(Some("slots"), row.slots)?
+        .integer(Some("active"), row.active)?.boolean(Some("paused"), row.paused)?
+        .boolean(Some("pending"), row.pending)
+}
+
+fn variable(out: JsonBuffer, row: &jobs::Input) -> Result<JsonBuffer, JsonError> {
+    let plain = row.value.as_ref().ok_or(JsonError::Invalid)?;
+    out.integer(Some("id"), row.id)?.string(Some("name"), row.name.as_bytes())?
+        .string(Some("value"), plain.as_bytes())
 }
 
 fn object(row: JsonWriter) -> Reply {
@@ -56,22 +80,17 @@ pub fn window(req: &Request, max: i64) -> Result<(i64, i64), Error> {
     Ok((before, limit))
 }
 
-fn pipeline_list(db: &mut Connection, repo: i64, req: &Request) -> Result<JsonArray, Error> {
+fn pipeline_list(db: &mut Connection, repo: i64, req: &Request) -> Reply {
     let (before, limit) = window(req, 100)?;
     // The full plan, environment and queued request arguments are private.
     let rows = db.query("SELECT id,event,ref,oid,status FROM rf_ci_pipes
         WHERE repo=? AND (?=0 OR id<?) ORDER BY id DESC LIMIT ?", &[I(repo), I(before), I(before), I(limit)]).map_err(database)?;
-    let mut items = JsonArray::with_limits(limits()?);
-    for row in &rows {
-        let [I(id), T(event), T(name), T(sha), T(status)] = row.as_slice() else { return Err(Error::Internal); };
-        let item = JsonWriter::new().integer("id", *id).map_err(encoding)?
-            .string("event", event.as_bytes()).map_err(encoding)?
-            .string("ref", name.as_bytes()).map_err(encoding)?
-            .string("sha", sha.as_bytes()).map_err(encoding)?
-            .string("status", status.as_bytes()).map_err(encoding)?;
-        items = items.object(item).map_err(encoding)?;
-    }
-    Ok(items)
+    page(&rows, |out, row| {
+        let [I(id), T(event), T(name), T(sha), T(status)] = row.as_slice() else { return Err(JsonError::Invalid); };
+        out.integer(Some("id"), *id)?.string(Some("event"), event.as_bytes())?
+            .string(Some("ref"), name.as_bytes())?.string(Some("sha"), sha.as_bytes())?
+            .string(Some("status"), status.as_bytes())
+    })
 }
 
 fn pipeline_jobs(db: &mut Connection, repo: i64, id: i64) -> Reply {
@@ -79,19 +98,15 @@ fn pipeline_jobs(db: &mut Connection, repo: i64, id: i64) -> Reply {
         JOIN rf_ci_pipes p ON p.id=j.pipe LEFT JOIN rf_run_state r ON r.id=j.run AND r.repo_id=p.repo
         WHERE p.repo=? AND p.id=? ORDER BY j.name", &[I(repo), I(id)]).map_err(database)?;
     if rows.is_empty() { return Err(Error::NotFound); }
-    let mut jobs = JsonArray::with_limits(limits()?);
-    for row in &rows {
-        let [T(name), run_id, T(status)] = row.as_slice() else { return Err(Error::Internal); };
-        let item = JsonWriter::new().string("name", name.as_bytes()).map_err(encoding)?
-            .string("status", status.as_bytes()).map_err(encoding)?;
-        let item = match run_id {
-            I(id) => item.integer("run", *id),
-            Null => item.null("run"),
-            _ => return Err(Error::Internal),
-        }.map_err(encoding)?;
-        jobs = jobs.object(item).map_err(encoding)?;
-    }
-    Response::json_with_limits(Status::Ok, jobs.finish(), limits()?).map_err(encoding)
+    page(&rows, |out, row| {
+        let [T(name), run_id, T(status)] = row.as_slice() else { return Err(JsonError::Invalid); };
+        let row = out.string(Some("name"), name.as_bytes())?.string(Some("status"), status.as_bytes())?;
+        match run_id {
+            I(id) => row.integer(Some("run"), *id),
+            Null => row.null(Some("run")),
+            _ => Err(JsonError::Invalid),
+        }
+    })
 }
 
 // Branch names may be up to 1024 bytes each. Preserve the existing Git listing
@@ -102,7 +117,6 @@ fn limits() -> Result<JsonLimits, Error> {
 
 fn read(s: &State, repo: i64, owner: i64, route: &str, req: &Request) -> Reply {
     let api = &s.actions;
-    let mut list = JsonArray::with_limits(limits()?);
     match route {
         "/api/v1/repository" => {
             let rows = Connection::file(&s.db, 1500).map_err(database)?.query(
@@ -142,21 +156,20 @@ fn read(s: &State, repo: i64, owner: i64, route: &str, req: &Request) -> Reply {
             let offset = req.query_u64(b"offset").map_err(|_| Error::BadRequest)?.unwrap_or(0);
             let limit = req.query_u64(b"limit").map_err(|_| Error::BadRequest)?.unwrap_or(1024);
             if offset > 1024 || limit == 0 || limit > 1024 { return Err(Error::BadRequest); }
-            for item in refs.iter().skip(offset as usize).take(limit as usize) {
-                let row = JsonWriter::new().string("name", item.name.as_bytes()).map_err(encoding)?
-                    .string("sha", item.oid.as_bytes()).map_err(encoding)?;
-                list = list.object(row).map_err(encoding)?;
-            }
+            let start = (offset as usize).min(refs.len());
+            let end = (start + limit as usize).min(refs.len());
+            page(&refs[start..end], |out, item| {
+                out.string(Some("name"), item.name.as_bytes())?.string(Some("sha"), item.oid.as_bytes())
+            })
         }
         "/api/v1/runs" => {
             if req.query_u64(b"id").map_err(|_| Error::BadRequest)?.is_some() {
-                let row = api.get(owner, repo, number(req, b"id")?).map_err(failure)?;
-                return object(run(&row).map_err(encoding)?);
+                let row = api.summary(owner, repo, number(req, b"id")?).map_err(failure)?;
+                return single(&row, run);
             }
             let (before, limit) = window(req, 100)?;
-            for row in api.runs_page(owner, repo, before, limit).map_err(failure)? {
-                list = list.object(run(&row).map_err(encoding)?).map_err(encoding)?;
-            }
+            let rows = api.runs_page(owner, repo, before, limit).map_err(failure)?;
+            page(&rows, run)
         }
         "/api/v1/runs/log" => {
             let offset = req.query_u64(b"offset").map_err(|_| Error::BadRequest)?.unwrap_or(0);
@@ -173,38 +186,31 @@ fn read(s: &State, repo: i64, owner: i64, route: &str, req: &Request) -> Reply {
             if req.query_u64(b"id").map_err(|_| Error::BadRequest)?.is_some() {
                 return pipeline_jobs(&mut db, repo, number(req, b"id")?);
             }
-            list = pipeline_list(&mut db, repo, req)?;
+            pipeline_list(&mut db, repo, req)
         }
         "/api/v1/variables" => {
             let selected = if req.query_u64(b"id").map_err(|_| Error::BadRequest)?.is_some() {
                 number(req, b"id")?
             } else { 0 };
-            for input in api.inputs(owner, repo).map_err(failure)? {
-                let Some(plain) = input.value else { continue; };
-                let row = JsonWriter::new().integer("id", input.id).map_err(encoding)?
-                    .string("name", input.name.as_bytes()).map_err(encoding)?
-                    .string("value", plain.as_bytes()).map_err(encoding)?;
-                if selected == input.id { return object(row); }
-                list = list.object(row).map_err(encoding)?;
+            let mut rows = api.inputs(owner, repo).map_err(failure)?;
+            rows.retain(|input| input.value.is_some());
+            if selected != 0 {
+                let row = rows.iter().find(|r| r.id == selected).ok_or(Error::NotFound)?;
+                return single(row, variable);
             }
-            if selected != 0 { return Err(Error::NotFound); }
+            page(&rows, variable)
         }
         "/api/v1/runners" => {
             let (before, limit) = window(req, 100)?;
-            let mut rows = api.runners(owner, repo).map_err(failure)?;
             if req.query_u64(b"id").map_err(|_| Error::BadRequest)?.is_some() {
-                let id = number(req, b"id")?;
-                let row = rows.iter().find(|r| r.id == id).ok_or(Error::NotFound)?;
-                return object(runner(row).map_err(encoding)?);
+                let row = api.runner(owner, repo, number(req, b"id")?).map_err(failure)?;
+                return single(&row, runner);
             }
-            rows.reverse();
-            for row in rows.iter().filter(|r| before == 0 || r.id < before).take(limit as usize) {
-                list = list.object(runner(row).map_err(encoding)?).map_err(encoding)?;
-            }
+            let rows = api.runners_page(owner, repo, before, limit).map_err(failure)?;
+            page(&rows, runner)
         }
         _ => return Err(Error::NotFound),
     }
-    Response::json_with_limits(Status::Ok, list.finish(), limits()?).map_err(encoding)
 }
 
 fn queue(s: &State, repo: i64, owner: i64, route: &str, req: &Request) -> Reply {
@@ -285,7 +291,7 @@ fn update_ref(s: &State, repo: i64, owner: i64, route: &str, req: &Request) -> R
 fn set_slots(s: &State, repo: i64, owner: i64, req: &Request) -> Reply {
     let fields = req.form_values().map_err(|_| Error::BadRequest)?;
     let slots = value(&fields, "slots")?.parse::<i64>().map_err(|_| Error::BadRequest)?;
-    if slots < 1 || slots > 16 { return Err(Error::UnprocessableContent); }
+    if slots < 1 || slots > jobs::MAX_SLOTS { return Err(Error::UnprocessableContent); }
     let mut db = Connection::file(&s.db, 1500).map_err(database)?;
     let mut tx = db.transaction().map_err(database)?;
     let id = number(req,b"id")?;
@@ -322,7 +328,7 @@ fn write(s: &State, repo: i64, owner: i64, route: &str, req: &Request) -> Reply 
         }
         "/api/v1/runs/cancel" => api.cancel_active(owner, repo, number(req, b"id")?).map_err(failure)?,
         "/api/v1/runs/retry" => {
-            let previous = api.get(owner, repo, number(req, b"id")?).map_err(failure)?;
+            let previous = api.summary(owner, repo, number(req, b"id")?).map_err(failure)?;
             let path = forge_git::repo_path(&s.root, repo).map_err(|_| Error::Internal)?;
             let sha = forge_git::resolve(&path, &previous.branch).map_err(|_| Error::Conflict)?;
             let id = api.retry_standalone(owner, repo, previous.id, &sha).map_err(failure)?;

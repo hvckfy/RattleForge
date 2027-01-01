@@ -1,7 +1,32 @@
 #![dialect(Rust)]
 
 use crate::{Actions, Error, Runner, changed, enrollment, owner};
-use fang_sqlite::Value;
+use fang_sqlite::{Row, Transaction, Value};
+
+// The browser needs the whole list in ascending order. API callers need
+// at most one descending page or one exact row. Both use the same grants,
+// expiry rules and typed projection. A cursor is exclusive.
+fn batch(tx: &mut Transaction<'_>, scope: i64, before: i64, limit: i64, id: i64)
+    -> Result<Vec<Runner>, Error> {
+    use fang_sqlite::Value::Integer as I;
+    let first = if id > 0 { id } else { 1 };
+    let last = if id > 0 { id } else if before > 0 { before - 1 } else { i64::MAX };
+    let rows = tx.query("SELECT r.id,r.name,r.label,r.slots,r.paused,r.confirmation IS NOT NULL,
+            (SELECT count(*) FROM rf_live_leases l WHERE l.runner_id=r.id)
+        FROM rf_runners r WHERE r.repo_id=? AND r.id BETWEEN ? AND ? AND r.digest IS NOT NULL
+        AND (r.confirmation IS NULL OR r.confirm_until>unixepoch())
+        ORDER BY r.id DESC LIMIT ?", &[I(scope), I(first), I(last), I(limit)])?;
+    let mut list = Vec::with_capacity(rows.len());
+    for cells in &rows {
+        let row = Row::new(cells, 7)?;
+        list.push(Runner {
+            id: row.integer(0)?, name: row.text(1)?.to_string(), label: row.text(2)?.to_string(),
+            slots: row.integer(3)?, paused: row.integer(4)? == 1, pending: row.integer(5)? == 1,
+            active: row.integer(6)?,
+        });
+    }
+    Ok(list)
+}
 
 impl Actions {
     pub fn pause(&self, viewer: i64, repo: i64, id: i64, paused: bool) -> Result<(), Error> {
@@ -24,31 +49,41 @@ impl Actions {
         })
     }
 
+    pub fn runner(&self, viewer: i64, repo: i64, id: i64) -> Result<Runner, Error> {
+        if id <= 0 { return Err(Error::Invalid); }
+        self.transaction(|tx| {
+            owner(tx, viewer, repo)?;
+            enrollment::cleanup(tx)?;
+            batch(tx, repo, 0, 1, id)?.pop().ok_or(Error::Missing)
+        })
+    }
+
+    pub fn runners_page(&self, viewer: i64, repo: i64, before: i64, limit: i64) -> Result<Vec<Runner>, Error> {
+        if before < 0 || limit < 1 || limit > 100 { return Err(Error::Invalid); }
+        self.transaction(|tx| {
+            owner(tx, viewer, repo)?;
+            enrollment::cleanup(tx)?;
+            batch(tx, repo, before, limit, 0)
+        })
+    }
+
     pub fn runners(&self, viewer: i64, repo: i64) -> Result<Vec<Runner>, Error> {
         self.transaction(|tx| {
             owner(tx, viewer, repo)?;
             enrollment::cleanup(tx)?;
             let mut result = Vec::new();
-            let mut after = 0i64;
+            let mut before = 0;
             loop {
-                let rows = tx.query("SELECT r.id,r.name,r.label,r.slots,r.paused,r.confirmation IS NOT NULL,
-                        (SELECT count(*) FROM rf_live_leases l WHERE l.runner_id=r.id)
-                    FROM rf_runners r WHERE r.repo_id=? AND r.id>? AND r.digest IS NOT NULL
-                    AND (r.confirmation IS NULL OR r.confirm_until>unixepoch())
-                    ORDER BY r.id LIMIT 100", &[Value::Integer(repo), Value::Integer(after)])?;
-                for row in &rows {
-                    match row.as_slice() {
-                        [Value::Integer(id), Value::Text(name), Value::Text(label), Value::Integer(slots),
-                         Value::Integer(paused), Value::Integer(pending), Value::Integer(active)] => {
-                            after = *id;
-                            result.push(Runner { id: *id, name: name.clone(), label: label.clone(),
-                                slots: *slots, active: *active, paused: *paused == 1, pending: *pending == 1 });
-                        },
-                        _ => return Err(Error::Database),
-                    }
+                let rows = batch(tx, repo, before, 100, 0)?;
+                let last = rows.len() < 100;
+                for row in rows {
+                    before = row.id;
+                    result.push(row);
                 }
-                if rows.len() < 100 { return Ok(result); }
+                if last { break; }
             }
+            result.reverse();
+            Ok(result)
         })
     }
 }

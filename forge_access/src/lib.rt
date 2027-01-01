@@ -14,9 +14,10 @@ mod mcp_account;
 mod tests;
 
 pub use accounts::{ActivityProfile, ActivityWindow};
+pub use projects::{BrowserIdentity, GitIdentity};
 pub use mcp_account::{McpAccountAuth, McpReadGrant, McpRepo};
 pub use ssh::{push_marker, record_push, SshKey, ssh_key_id, ssh_repo, valid_ed25519};
-use fang_api_auth::{ApiToken, TokenKey};
+use fang_api_auth::{ApiToken, TokenDigest, TokenKey};
 use fang_password::{PasswordGate, PasswordHash, MEMORY_KIB};
 use fang_sqlite::{Connection, Transaction, Value};
 use std::sync::Mutex;
@@ -31,6 +32,10 @@ impl From<fang_sqlite::Error> for Error {
             _ => Error::Unavailable,
         }
     }
+}
+
+impl From<fang_sqlite::RowError> for Error {
+    fn from(_: fang_sqlite::RowError) -> Self { Error::Unavailable }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,28 +98,27 @@ fn one(rows: &[Vec<Value>]) -> Result<&[Value], Error> {
     }
 }
 
-fn user_row(row: &[Value]) -> Result<User, Error> {
-    match row {
-        [Value::Integer(id), Value::Text(name), Value::Integer(admin)] =>
-            Ok(User { id: *id, name: name.clone(), admin: flag(*admin)? }),
-        _ => Err(Error::Unavailable),
-    }
+fn user_row(cells: &[Value]) -> Result<User, Error> {
+    let row = fang_sqlite::Row::new(cells, 3)?;
+    Ok(User { id: row.integer(0)?, name: row.text(1)?.to_string(), admin: flag(row.integer(2)?)? })
 }
 
-fn token_digest(key: &TokenKey, token: &ApiToken) -> Result<Value, Error> {
-    let tag = key.digest(token).map_err(|_| Error::Unavailable)?;
-    Ok(Value::Blob(tag.as_bytes().to_vec()))
+// Browser, Git, invitations and MCP share the canonical Fang parser.
+// Each caller supplies its own key and checks the corresponding live rows.
+fn lookup(key: &TokenKey, wire: &[u8]) -> Result<TokenDigest, Error> {
+    let token = ApiToken::parse(wire).map_err(|_| Error::Denied)?;
+    key.digest(&token).map_err(|_| Error::Unavailable)
 }
 
 fn digest(key: &TokenKey, wire: &str) -> Result<Value, Error> {
-    let token = ApiToken::parse(wire.as_bytes()).map_err(|_| Error::Denied)?;
-    token_digest(key, &token)
+    Ok(Value::Blob(lookup(key, wire.as_bytes())?.as_bytes().to_vec()))
 }
 
 fn issue(key: &TokenKey) -> Result<(String, Value), Error> {
     let token = ApiToken::generate().map_err(|_| Error::Unavailable)?;
     let wire = std::str::from_utf8(token.as_bytes()).map_err(|_| Error::Unavailable)?;
-    Ok((String::from(wire), token_digest(key, &token)?))
+    let tag = key.digest(&token).map_err(|_| Error::Unavailable)?;
+    Ok((String::from(wire), Value::Blob(tag.as_bytes().to_vec())))
 }
 
 const SESSION_USER: &str = "SELECT u.id,u.name,u.admin FROM rf_sessions s

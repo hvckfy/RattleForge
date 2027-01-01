@@ -1,8 +1,22 @@
 #![dialect(Rust)]
 
-use crate::{Access, Error, Member, Repo, User, bit, digest, flag, issue, one, text};
+use crate::{Access, Error, Member, Repo, User, bit, digest, flag, issue, lookup, one, text};
 use crate::accounts::{store_invite, valid_name};
 use fang_sqlite::{Transaction, Value};
+
+/// Request-scoped lookup material. Constructing it performs no database I/O.
+/// A lookup itself does not grant access. The worker must check the current rows.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GitIdentity {
+    login: String,
+    digest: [u8; 32],
+}
+
+impl GitIdentity {
+    pub fn heap_bytes(&self) -> usize { self.login.capacity() }
+}
+
+pub struct BrowserIdentity(fang_api_auth::TokenDigest);
 
 pub(crate) fn valid_repo(name: &str) -> bool {
     if name.is_empty() || name.len() > 60 || !name.as_bytes()[0].is_ascii_alphanumeric() {
@@ -16,15 +30,12 @@ pub(crate) fn valid_repo(name: &str) -> bool {
     bytes.len() < 4 || !bytes[bytes.len()-4..].eq_ignore_ascii_case(b".git")
 }
 
-pub(crate) fn repo_row(row: &[Value]) -> Result<Repo, Error> {
-    match row {
-        [Value::Integer(id), Value::Text(owner), Value::Text(name),
-         Value::Integer(private), Value::Integer(write)] => Ok(Repo {
-            id: *id, owner: owner.clone(), name: name.clone(),
-            private: flag(*private)?, write: flag(*write)?,
-        }),
-        _ => Err(Error::Unavailable),
-    }
+pub(crate) fn repo_row(cells: &[Value]) -> Result<Repo, Error> {
+    let row = fang_sqlite::Row::new(cells, 5)?;
+    Ok(Repo {
+        id: row.integer(0)?, owner: row.text(1)?.to_string(), name: row.text(2)?.to_string(),
+        private: flag(row.integer(3)?)?, write: flag(row.integer(4)?)?,
+    })
 }
 
 fn owned(tx: &mut Transaction<'_>, actor: &User, owner: &str, name: &str) -> Result<i64, Error> {
@@ -139,26 +150,49 @@ impl Access {
     }
 
     pub fn repo(&self, session: &str, owner: &str, name: &str) -> Result<Repo, Error> {
+        self.browser_repo(&self.browser_identity(session)?, owner, name)
+    }
+
+    pub fn browser_identity(&self, session: &str) -> Result<BrowserIdentity, Error> {
+        Ok(BrowserIdentity(lookup(&self.sessions, session.as_bytes())?))
+    }
+
+    /// Revalidate the session without retaining a bearer cookie in a subscription.
+    pub fn browser_user(&self, identity: &BrowserIdentity) -> Result<User, Error> {
+        let rows = self.query(crate::SESSION_USER, &[Value::Blob(identity.0.as_bytes().to_vec())])?;
+        crate::user_row(one(&rows)?)
+    }
+
+    pub fn browser_repo(&self, identity: &BrowserIdentity, owner: &str, name: &str) -> Result<Repo, Error> {
         if !crate::valid_project_path(owner, name) { return Err(Error::Denied); }
-        self.as_user(session, |tx, user| {
-            let rows = tx.query("SELECT id,owner,name,private,can_write FROM rf_visible
-                WHERE viewer_id=? AND owner=? AND name=?", &[Value::Integer(user.id), text(owner), text(name)])?;
-            repo_row(one(&rows)?)
-        })
+        let rows = self.query("SELECT v.id,v.owner,v.name,v.private,v.can_write
+            FROM rf_visible v JOIN rf_sessions s ON s.user_id=v.viewer_id
+            WHERE s.digest=? AND s.expires>unixepoch() AND v.owner=? AND v.name=?",
+            &[Value::Blob(identity.0.as_bytes().to_vec()), text(owner), text(name)])?;
+        repo_row(one(&rows)?)
     }
 
     pub fn git_repo(&self, login: &str, token: &str, owner: &str, name: &str) -> Result<Repo, Error> {
         self.git_actor(login,token,owner,name).map(|(_,repo)|repo)
     }
 
-    /// The identity credited for a push comes from the same authorization query.
     pub fn git_actor(&self,login:&str,token:&str,owner:&str,name:&str)->Result<(i64,Repo),Error>{
-        if !valid_name(login) || !crate::valid_project_path(owner, name) { return Err(Error::Denied); }
+        self.git_actor_for(&self.git_identity(login, token.as_bytes())?, owner, name)
+    }
+
+    pub fn git_identity(&self, login: &str, token: &[u8]) -> Result<GitIdentity, Error> {
+        if !valid_name(login) { return Err(Error::Denied); }
+        Ok(GitIdentity { login: login.to_string(), digest: *lookup(&self.git, token)?.as_bytes() })
+    }
+
+    /// The identity credited for a push comes from the same authorization query.
+    pub fn git_actor_for(&self, key: &GitIdentity, owner: &str, name: &str) -> Result<(i64, Repo), Error> {
+        if !crate::valid_project_path(owner, name) { return Err(Error::Denied); }
         let rows = self.query("SELECT v.viewer_id,v.id,v.owner,v.name,v.private,v.can_write
             FROM rf_visible v JOIN rf_git_tokens t ON t.user_id=v.viewer_id
             JOIN rf_users u ON u.id=t.user_id
             WHERE u.name=? AND t.digest=? AND v.owner=? AND v.name=?",
-            &[text(login), digest(&self.git, token)?, text(owner), text(name)])?;
+            &[text(&key.login), Value::Blob(key.digest.to_vec()), text(owner), text(name)])?;
         let row=one(&rows)?;
         let [Value::Integer(actor),..]=row else{return Err(Error::Unavailable);};
         Ok((*actor,repo_row(&row[1..])?))

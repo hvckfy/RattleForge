@@ -3,9 +3,11 @@
 //! Disposable loopback fixture for test_http.py. The parent supplies a new
 //! private temporary directory and owns both ends of the control pipes.
 
-use fang::{App, ConcurrentConfig, ServerConfig};
+use fang::{ReadyHttpConfig, RouterBuilder, ServerConfig, run_ready_http1};
 use forge_access::Access;
 use std::io::{self, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::DirBuilderExt;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::thread;
 use std::time::Duration;
@@ -15,7 +17,7 @@ const PASSWORD: &str = "local-probe-only";
 fn main() -> io::Result<()> {
     let root = std::env::args().nth(1).unwrap();
     let repos = format!("{}/repos", root);
-    std::fs::create_dir(&repos)?;
+    std::fs::DirBuilder::new().mode(0o700).create(repos.as_str())?;
     let db = format!("{}/db", root);
     let access = Arc::new(Access::new(&db, &[1; 32], &[2; 32], &[3; 32]).unwrap());
     access.bootstrap("owner", PASSWORD).unwrap();
@@ -31,18 +33,20 @@ fn main() -> io::Result<()> {
     let reader_token = access.issue_git_token(&reader,"Reader").unwrap();
     let reader_id=access.git_tokens(&reader).unwrap()[0].id;
 
-    let mut app = App::new();
-    let transfers = forge_git_http::Transfers::from_env()?;
-    app.configure(ServerConfig {
-        write_timeout: forge_git_http::transfer_timeout()?,
+    let mut builder = RouterBuilder::new(&[]);
+    let limits = transfer_limits::Limits::from_env()?;
+    let transfers = forge_git_http::Transfers::new(&limits)?;
+    let config = ServerConfig {
+        write_timeout: Duration::from_secs(limits.git_timeout_seconds as u64),
         response_body_limit: forge_git_http::MAX_RESPONSE_BYTES,
         ..ServerConfig::default()
-    });
-    transfers.mount(&mut app, access.clone(), &repos)?;
-    let listener = app.bind("127.0.0.1:0")?;
+    };
+    let workers = transfers.mount(&mut builder, access.clone(), &repos, |_| Ok(""))?;
+    let router = builder.build().map_err(|_| io::ErrorKind::InvalidInput)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let stop = AtomicBool::new(false);
-    thread::scope(|scope| -> io::Result<()> {
+    let result = thread::scope(|scope| -> io::Result<()> {
         let control = scope.spawn(|| {
             // Only temporary test credentials travel on this private pipe.
             println!("{} {} {}", port, writer_token, reader_token);
@@ -56,10 +60,12 @@ fn main() -> io::Result<()> {
             }
             stop.store(true, Ordering::Release);
         });
-        let result = listener.run_concurrent(&stop, ConcurrentConfig {
-            workers: 4, queue_capacity: 8, drain_timeout: Duration::from_secs(2),
-        });
+        let ready = ReadyHttpConfig { connections: 16, max_requests: 20,
+            handshake_timeout: Duration::from_secs(5), completion: None };
+        let result = run_ready_http1(&listener, &router, &stop, &config, ready, |stream| Ok(stream));
         control.join().unwrap();
         result
-    })
+    });
+    workers.shutdown();
+    result
 }

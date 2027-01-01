@@ -1,18 +1,14 @@
-//! Optional direct listener for installations without a reverse proxy.
-use crate::{invalid, setting};
-use fang::{Router, ServerConfig, Shutdown};
-use fang_https_openssl::{HttpsServer, MAX_CERTIFICATE_BYTES, MAX_KEY_BYTES, Outcome};
-use std::fs::File;
+//! Optional direct HTTP/1.1 listener. TCP and TLS use the same readiness router.
+use crate::{invalid, setting, CONNECTIONS};
+use fang::{Router, ServerConfig};
+use fang_https_openssl::{HttpsServer, MAX_CERTIFICATE_BYTES, MAX_KEY_BYTES};
+use fang_secrets::{Length, Secret};
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::io::{self, Read};
 use std::net::SocketAddr;
-use std::thread;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
-
-struct Key(Vec<u8>);
-
-impl Drop for Key {
-    fn drop(&mut self) { fang_tls_openssl::cleanse(&mut self.0); }
-}
 
 fn listen(config: ServerConfig) -> io::Result<HttpsServer> {
     let address = setting("RF_TLS_LISTEN")?.parse::<SocketAddr>().map_err(|_| invalid("RF_TLS_LISTEN"))?;
@@ -21,42 +17,30 @@ fn listen(config: ServerConfig) -> io::Result<HttpsServer> {
     File::open(setting("RF_TLS_CERT")?.as_str())?.take((MAX_CERTIFICATE_BYTES + 1) as u64)
         .read_to_end(&mut chain)?;
     if chain.len() > MAX_CERTIFICATE_BYTES { return Err(invalid("RF_TLS_CERT")); }
-    let mut key = Key(Vec::with_capacity(MAX_KEY_BYTES + 1));
-    File::open(setting("RF_TLS_KEY")?.as_str())?.take((MAX_KEY_BYTES + 1) as u64)
-        .read_to_end(&mut key.0)?;
-    if key.0.len() > MAX_KEY_BYTES { return Err(invalid("RF_TLS_KEY")); }
-    HttpsServer::bind_with_keep_alive(address, config, 6, Duration::from_secs(5), 16, &chain, &key.0)
-}
-
-fn worker(server: &HttpsServer, router: &Router, stop: &Shutdown) -> io::Result<()> {
-    while !stop.is_stopped() {
-        match server.serve_one_with_shutdown(router, stop) {
-            Ok(Outcome::Cancelled) => break,
-            Ok(_) => (),
-            Err(e) => {
-                stop.stop()?;
-                return Err(e);
-            }
-        }
+    // Existing deployments use a root-owned 0640 key mounted read-only for
+    // the service group. Decode into a wiping buffer without changing that policy.
+    // Check the opened file, including the target of an operator-managed
+    // certificate symlink. Nonblocking open keeps a FIFO from hanging startup.
+    let mut input = OpenOptions::new().read(true).custom_flags(0o4000)
+        .open(setting("RF_TLS_KEY")?.as_str())?;
+    let meta = input.metadata()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_KEY_BYTES as u64 ||
+        !matches!(meta.permissions().mode() & 0o7777, 0o400 | 0o440 | 0o600 | 0o640) {
+        return Err(invalid("Check RF_TLS_KEY size, type and permissions"));
     }
-    Ok(())
+    let key = Secret::decode(Length::AtMost(MAX_KEY_BYTES), |output| {
+        let mut used = 0;
+        while used < output.len() {
+            let n = input.read(&mut output[used..]).map_err(|_| fang_secrets::Error::Read)?;
+            if n == 0 { break; }
+            used += n;
+        }
+        if used as u64 != meta.len() { return Err(fang_secrets::Error::Read); }
+        Ok(used)
+    }).map_err(|_| invalid("RF_TLS_KEY"))?;
+    HttpsServer::bind_with_keep_alive(address, config, CONNECTIONS, Duration::from_secs(5), 16, &chain, key.bytes())
 }
 
-pub fn serve(config: ServerConfig, router: Router) -> io::Result<()> {
-    let server = listen(config)?;
-    let stop = Shutdown::new()?;
-    thread::scope(|scope| {
-        let a = scope.spawn(|| worker(&server, &router, &stop));
-        let b = scope.spawn(|| worker(&server, &router, &stop));
-        let c = scope.spawn(|| worker(&server, &router, &stop));
-        let d = scope.spawn(|| worker(&server, &router, &stop));
-        let e = scope.spawn(|| worker(&server, &router, &stop));
-        let f = scope.spawn(|| worker(&server, &router, &stop));
-        a.join().unwrap()?;
-        b.join().unwrap()?;
-        c.join().unwrap()?;
-        d.join().unwrap()?;
-        e.join().unwrap()?;
-        f.join().unwrap()
-    })
+pub fn serve(config: ServerConfig, router: &Router, stop: &AtomicBool) -> io::Result<()> {
+    listen(config)?.run_ready(router, stop, None)
 }

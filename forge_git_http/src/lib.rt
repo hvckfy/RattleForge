@@ -1,198 +1,125 @@
 #![dialect(Rust)]
 
-//! Authenticated Git Smart HTTP for HTTP/1.1 behind TLS or direct HTTPS.
+//! Authenticated Smart HTTP and immutable browser archives. The HTTP owner
+//! handles only bounded request metadata. Both routes use the same Git pool.
 
-mod backend;
+mod archive;
 mod basic;
-mod cgi;
-mod download;
-mod input;
 mod limits;
-pub use limits::{Transfers, transfer_timeout};
+pub use limits::Transfers;
 
-use fang::{App, ApplicationError, BodyLimits, BodyReader, Request, Response, Routes, Status};
+use fang::{ApplicationError, Request, RequestError, RouterBuilder};
+use fang_git_http::{Access as Permission, Denial, Limits};
+use fang_git_http::ready::{Push, Repositories, Task, mount_with_lookup};
+use fang_resilience::OwnedPermit;
+use fang_workers::{Executor, ExecutorConfig, JobContext};
 use forge_access::Access;
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
-// Control messages only. The pack and archive limits are independent.
-pub const MAX_REQUEST_BYTES: usize = 8_388_608;
-pub const MAX_RESPONSE_BYTES: usize = 8_388_608;
-
-#[derive(Clone, Copy)]
-enum Endpoint { UploadRefs, ReceiveRefs, Upload, Receive }
-
-impl Endpoint {
-    fn writes(self) -> bool {
-        matches!(self, Self::ReceiveRefs | Self::Receive)
-    }
-
-    fn discovery(self) -> bool {
-        matches!(self, Self::UploadRefs | Self::ReceiveRefs)
-    }
-
-    fn suffix(self) -> &'static str {
-        match self {
-            Self::UploadRefs | Self::ReceiveRefs => "/info/refs",
-            Self::Upload => "/git-upload-pack",
-            Self::Receive => "/git-receive-pack",
-        }
-    }
-
-    fn query(self) -> &'static [u8] {
-        match self {
-            Self::UploadRefs => b"service=git-upload-pack",
-            Self::ReceiveRefs => b"service=git-receive-pack",
-            _ => b"",
-        }
-    }
-
-    fn request_type(self) -> &'static [u8] {
-        match self {
-            Self::Upload => b"application/x-git-upload-pack-request",
-            Self::Receive => b"application/x-git-receive-pack-request",
-            _ => b"",
-        }
-    }
-
-    fn response_type(self) -> &'static [u8] {
-        match self {
-            Self::UploadRefs => b"application/x-git-upload-pack-advertisement",
-            Self::ReceiveRefs => b"application/x-git-receive-pack-advertisement",
-            Self::Upload => b"application/x-git-upload-pack-result",
-            Self::Receive => b"application/x-git-receive-pack-result",
-        }
-    }
-}
-
-struct Grant { id: i64, actor: i64, user: String }
+pub const MAX_RESPONSE_BYTES: usize = fang_git_http::CONTROL_BYTES;
 
 struct Server {
     access: Arc<Access>,
     root: String,
-    limits: Transfers,
 }
 
-type Reply = Result<Response, ApplicationError>;
-
-fn reply(status: Status, content_type: &[u8], body: Vec<u8>) -> Reply {
-    let challenge = matches!(&status, Status::Unauthorized);
-    let mut res = Response::binary(status, content_type, body)?;
-    res.add_header(b"Cache-Control", b"private, no-store").map_err(|_| ApplicationError::Internal)?;
-    if challenge {
-        res.add_header(b"WWW-Authenticate", b"Basic realm=\"RattleForge\"")
-            .map_err(|_| ApplicationError::Internal)?;
-    }
-    Ok(res)
+struct Receipt {
+    id: i64,
+    actor: i64,
+    path: String,
+    marker: String,
+    before: Option<Vec<forge_git::Branch>>,
 }
 
-fn reject(status: Status) -> Reply {
-    reply(status, b"text/plain; charset=utf-8", b"Git request failed\n".to_vec())
-}
-
-fn protocol(req: &Request) -> Result<Option<&[u8]>, Status> {
-    let values = req.header_values(b"Git-Protocol");
-    if values.is_empty() { return Ok(None); }
-    if values.len() == 1 && matches!(values[0], b"version=0" | b"version=1" | b"version=2") {
-        return Ok(Some(values[0]));
-    }
-    Err(Status::BadRequest)
-}
-
-impl Server {
-    fn exchange(&self, req: &Request, endpoint: Endpoint, reader: Option<&mut BodyReader>)
-        -> Result<Response, Status> {
-        let grant = basic::authorize(req, &self.access, endpoint)?;
-        let protocol = protocol(req)?;
-        let coding = req.header_values(b"Content-Encoding");
-        if !coding.is_empty() && (coding.len() != 1 || !coding[0].eq_ignore_ascii_case(b"identity")) {
-            return Err(Status::UnsupportedMediaType);
-        }
-        let slot = self.limits.enter()?;
-        let body = match reader {
-            None => {
-                if req.method() != b"GET" || !req.body().is_empty() { return Err(Status::BadRequest); }
-                input::Input::empty()
-            }
-            Some(body) => {
-                if req.raw_query().is_some() { return Err(Status::BadRequest); }
-                let types = req.header_values(b"Content-Type");
-                if types.len() != 1 || !types[0].eq_ignore_ascii_case(endpoint.request_type()) {
-                    return Err(Status::UnsupportedMediaType);
-                }
-                let max = if endpoint.writes() { self.limits.max_push } else { MAX_REQUEST_BYTES };
-                let data = input::read(req, body, &self.root, &self.access, max)?;
-                // A slow upload must not retain a revoked token or membership.
-                let current = basic::authorize(req, &self.access, endpoint)?;
-                if current.id != grant.id || current.actor != grant.actor { return Err(Status::Forbidden); }
-                data
-            }
-        };
-        // Avoid revision walks on discovery, reads and the empty RPC probe.
-        // Match the SSH path: only reflog entries with our private per-RPC
-        // marker prove an accepted update. An HTTP 200 alone proves nothing.
-        if matches!(endpoint, Endpoint::Receive) && !body.probe {
-            if let (Ok(marker),Ok(path))=(self.access.https_push_marker(),forge_git::repo_path(&self.root,grant.id)){
-                let before=forge_git::branches(&path);
-                let reply = backend::execute(req, &self.root, &grant, endpoint, protocol, &body, &marker, slot, &self.limits)?;
-                // Reporting is best effort. Never ask a client to retry a successful push.
-                if let Ok(refs)=before {
-                    if let Ok(oids)=forge_git::pushed(&path,&marker,&refs){
-                        let _=self.access.record_https_push(grant.actor,grant.id,&oids);
-                    }
-                }
-                return Ok(reply);
-            }
-        }
-        backend::execute(req, &self.root, &grant, endpoint, protocol, &body, "", slot, &self.limits)
+impl Repositories<Receipt, basic::Identity> for Server {
+    fn authorize(&self, key: basic::Identity, owner: &str, project: &str, permission: Permission)
+        -> Result<(String, String), Denial> {
+        if !forge_access::valid_project_path(owner, project) { return Err(Denial::NotFound); }
+        let (actor, repo) = self.access.git_actor_for(&key.0, owner, project).map_err(basic::denial)?;
+        if matches!(permission, Permission::Write) && !repo.write { return Err(Denial::Forbidden); }
+        // Both values are stable database IDs. Fang compares the initial and
+        // final grant before invoking Git, including when names are reused.
+        Ok((format!("{}.git", repo.id), actor.to_string()))
     }
 
-    fn serve(&self, req: &Request, endpoint: Endpoint, reader: Option<&mut BodyReader>) -> Reply {
-        match self.exchange(req, endpoint, reader) {
-            Ok(mut response) => {
-                response.add_header(b"Cache-Control", b"private, no-store").map_err(|_| ApplicationError::Internal)?;
-                Ok(response)
-            }
-            Err(status) => reject(status),
-        }
-    }
-}
-
-impl Transfers {
-    /// For the authorized browser route. The web middleware adds Cache-Control.
-    pub fn archive(&self, req: &Request, repo: &str, oid: &str, format: &str) -> Reply {
-        let slot = self.enter().map_err(|_| ApplicationError::ServiceUnavailable)?;
-        backend::archive(req, repo, oid, format, slot, self).map_err(|status| match status {
-            Status::NotFound => ApplicationError::NotFound,
-            Status::UnprocessableContent => ApplicationError::UnprocessableContent,
-            _ => ApplicationError::ServiceUnavailable,
+    fn begin_push(&self, repository: &str, actor: &str) -> Result<Push<Receipt>, Denial> {
+        let id = repository.strip_suffix(".git").ok_or(Denial::Unavailable)?
+            .parse::<i64>().map_err(|_| Denial::Unavailable)?;
+        let actor = actor.parse::<i64>().map_err(|_| Denial::Unavailable)?;
+        let path = forge_git::repo_path(&self.root, id).map_err(|_| Denial::Unavailable)?;
+        let marker = self.access.https_push_marker().map_err(|_| Denial::Unavailable)?;
+        // A missing history snapshot must never turn a legitimate Git push
+        // into a retry or attribute existing history to this request.
+        let _ = forge_git::enable_push_reflogs(&path);
+        let before = forge_git::branches(&path).ok();
+        Ok(Push {
+            committer_name: "RattleForge".to_string(),
+            committer_email: marker.clone(),
+            context: Receipt { id, actor, path, marker, before },
+            check_objects: true,
+            auto_gc: false,
         })
     }
 
-    /// The listener must allow the bounded discovery and push status messages.
-    pub fn mount(&self, app: &mut App, access: Arc<Access>, root: &str) -> io::Result<()> {
-        forge_git::check_repo_path(root).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput,
-            "Expected a private absolute Git storage directory"))?;
-        let server = Arc::new(Server { access, root: root.to_string(), limits: self.clone() });
-        let mut routes = Routes::new();
-        let discovery = server.clone();
-        routes.get(b"/:owner/:project/info/refs", move |req, _| {
-            let endpoint = match req.raw_query() {
-                Some(b"service=git-upload-pack") => Endpoint::UploadRefs,
-                Some(b"service=git-receive-pack") => Endpoint::ReceiveRefs,
-                _ => return reject(Status::NotFound),
-            };
-            discovery.serve(req, endpoint, None)
-        })?;
-        let limits = BodyLimits { bytes: MAX_REQUEST_BYTES, time: self.timeout };
-        let upload = server.clone();
-        routes.route_with_reader(b"POST", b"/:owner/:project/git-upload-pack", limits, move |req, _, body| {
-            upload.serve(req, Endpoint::Upload, Some(body))
-        })?;
-        let limits = BodyLimits { bytes: self.max_push, time: self.timeout };
-        routes.route_with_reader(b"POST", b"/:owner/:project/git-receive-pack", limits, move |req, _, body| {
-            server.serve(req, Endpoint::Receive, Some(body))
-        })?;
-        app.mount(b"", &[], routes)
+    fn report(&self, receipt: Receipt, _: &[u8]) -> Result<(), RequestError> {
+        let Some(before) = receipt.before else { return Err("unavailable snapshot"); };
+        let oids = forge_git::pushed(&receipt.path, &receipt.marker, &before)
+            .map_err(|_| "unavailable reflog")?;
+        self.access.record_https_push(receipt.actor, receipt.id, &oids)
+            .map_err(|_| "unavailable activity")
+    }
+}
+
+enum Job {
+    Rpc(Task<basic::Identity>),
+    Archive(archive::Download),
+}
+
+type Work = (Job, OwnedPermit);
+
+/// Keep this handle alive until the HTTP owner has retired all binary routes.
+pub struct Workers(Executor<Work>);
+
+impl Workers {
+    pub fn shutdown(self) { self.0.shutdown(); }
+}
+
+type Session = fn(&Request) -> Result<&str, ApplicationError>;
+
+fn invalid(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason.to_string())
+}
+
+impl Transfers {
+    pub fn mount(&self, builder: &mut RouterBuilder, access: Arc<Access>, root: &str, session: Session)
+        -> io::Result<Workers> {
+        forge_git::check_repo_path(root).map_err(|_| invalid("Expected an absolute Git storage directory"))?;
+        let server = Server { access: access.clone(), root: root.to_string() };
+        let n = self.permits.capacity();
+        let config = ExecutorConfig { workers: n, max_queued: n, max_cost: n as u64 };
+        let executor = Executor::new(config, move |job: Work, _: &JobContext<'_>| {
+            let (work, permit) = job;
+            match work {
+                Job::Rpc(task) => task.run(&server),
+                Job::Archive(download) => download.run(&server),
+            }
+            // Includes final reporting, cancellation and reaping the Git child.
+            drop(permit);
+        }).map_err(|_| io::ErrorKind::Other)?;
+        let jobs = executor.submitter();
+        let slots = self.permits.clone();
+        let limits = Limits { max_active: n, max_push_bytes: self.max_push,
+            max_download_bytes: self.max_download, timeout: self.timeout };
+        let budget = Duration::from_secs(3 * self.timeout.as_secs());
+        let keys = access.clone();
+        mount_with_lookup(builder, root, limits, "RattleForge",
+            move |req| basic::identify(req, &keys), false, move |task| {
+                let Some(slot) = slots.try_acquire() else { return false; };
+                jobs.try_submit((Job::Rpc(task), slot), 1, budget).is_ok()
+            }).map_err(invalid)?;
+        archive::mount(builder, self.clone(), access, session, executor.submitter()).map_err(invalid)?;
+        Ok(Workers(executor))
     }
 }

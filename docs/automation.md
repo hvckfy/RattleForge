@@ -1,6 +1,6 @@
 # Repository automation API
 
-A repository owner can issue an `automation` key under **Actions → Settings**.
+A repository owner can issue an `automation` key under **Settings → Actions**.
 Copy the value once and send it as an HTTP `Authorization: Bearer …` header
 over HTTPS. Issuing another automation key replaces the previous one.
 Revocation and repository transfer invalidate the key. It is scoped to one
@@ -56,6 +56,8 @@ Lists are JSON arrays. Use `?limit=25` for the first page of runs, pipelines,
 runners or releases. Append `&before=N` using the last ID returned to fetch
 the next page. Results are ordered by descending ID. The default and
 maximum page sizes are 100, or 50 for releases. Stop on an empty page.
+Runner lookups and pages select only the requested rows within the repository.
+Reading a run's status skips its log preview. Fetch output with `GET /runs/log`.
 
 Branches and tags are ordered by ref name. Use `?offset=0&limit=25`, then
 increase the offset by the page length. Concurrent changes may shift these
@@ -67,7 +69,8 @@ For logs, start with offset zero. Use the response's `X-Next-Offset` as
 the next request's offset. A page contains up to eight complete chunks.
 An empty page means there is no more output **yet**. If the run is still
 active, wait before polling again. On a new attempt reset the cursor to
-zero. Offsets count encoded bytes, including newlines, not characters.
+zero. Offsets count UTF-8 bytes, including newlines. The browser has a
+separate session-authenticated [live feed](web-interface.md#live-updates).
 
 ## Mutations
 
@@ -157,11 +160,12 @@ The [OpenAPI 3.2 schema](../api/automation.json) defines two response models.
 `BranchTip` covers an exact branch lookup (HTTP 200). `RunCreated` covers
 standalone run creation and retry (HTTP 201). The server still handles
 routing, permissions and form parsing. The schema deliberately leaves
-`paths` empty. Lists, errors and tags with nullable commits retain their
-existing encoders.
+`paths` empty. List responses use Fang's `JsonBuffer::write_array` to encode
+each row directly into a single buffer capped at 4 MiB. Tags that point to
+objects other than commits still have a nullable commit field.
 
-The [checked-in codecs](../api/automation.rt) come from
-[Fang 126308d](https://github.com/hvckfy/Rattle-Fang/tree/126308d7c322d8dafa9ca126c0931a82934cb4f5/tools/fang-openapi-codegen).
+The [checked-in codecs](../api/automation.rt) use the generator pinned with
+[Fang 0.3.0 (eb3c0179)](https://github.com/hvckfy/Rattle-Fang/tree/eb3c017963684453df0273cc1ec884357ebb72ba/tools/fang-openapi-codegen).
 After editing the schema or changing `FANG_REV`, regenerate from the repository
 root on the Linux build host. Review the diff before committing both files.
 

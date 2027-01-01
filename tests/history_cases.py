@@ -36,16 +36,34 @@ def check_history(owner, root):
     owner.request(commits + "?sha=" + first[:8], status=404)
     owner.request(pinned + "&ref=main", status=400)
     owner.request(explore + "?mode=archive&sha=" + first + "&format=invalid", status=422)
-    for fmt in ("zip", "tar.gz"):
+    for oid, cookie, fmt, expected in ((first, "", "zip", 404), (first[:8], owner.cookie, "zip", 404),
+                                      (first, owner.cookie, "invalid", 422)):
         client = HTTPConnection(*ADDRESS, timeout=15)
         try:
-            client.request("GET", explore + "?mode=archive&sha=" + first + "&format=" + fmt,
+            headers = {"Host": "forge.example", "Connection": "close"}
+            if cookie:
+                headers["Cookie"] = cookie
+            client.request("GET", PRIVATE + "/archive?sha=" + oid + "&format=" + fmt, headers=headers)
+            response = client.getresponse()
+            check(response.status == expected and not response.getheader("Content-Disposition"),
+                  "Bad session, revision or format reached archive output")
+            response.read()
+        finally:
+            client.close()
+    for fmt in ("zip", "tar.gz"):
+        target = PRIVATE + "/archive?sha=" + first + "&format=" + fmt
+        owner.request(explore + "?mode=archive&sha=" + first + "&format=" + fmt, redirect=target)
+        check(f"/archive?format={fmt}&amp;sha={first}" in detail, "Missing direct snapshot link")
+        client = HTTPConnection(*ADDRESS, timeout=15)
+        try:
+            client.request("GET", target,
                            headers={"Host": "forge.example", "Cookie": owner.cookie, "Connection": "close"})
             response = client.getresponse()
             check(response.status == 200 and "attachment" in response.getheader("Content-Disposition", ""),
                   "Archive was not delivered as a download")
             check(response.chunked and response.getheader("Content-Length") is None,
                   "Archive was buffered instead of streamed")
+            check("no-store" in response.getheader("Cache-Control", ""), "Missing private cache policy")
             data = BytesIO(response.read())
         finally:
             client.close()
