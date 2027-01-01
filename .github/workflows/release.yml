@@ -81,6 +81,11 @@ jobs:
           /usr/bin/python3 tests/smoke.py bin/rattleforge
           python3 tests/https.py bin/rattleforge
           python3 forge_ssh/tests/transport.py bin/rattleforge bin/rattleforge_ssh
+      - name: Exercise simultaneous Git, MCP and heartbeat traffic
+        if: github.event_name == 'workflow_dispatch' && inputs.package == false
+        run: |
+          python3 bench/workers/run.py bin/rattleforge --seconds 3 --rounds 1
+          python3 bench/workers/run.py bin/rattleforge --seconds 3 --rounds 1 --tls
       - name: Package Linux services and container images
         if: github.event_name == 'push' || inputs.package
         env:
