@@ -6,7 +6,9 @@ import json
 
 def open_stream(stack, connection, cookie, path, last=None, status=200):
     stack.callback(connection.close)
-    headers = {"Accept": "text/event-stream", "Cookie": cookie}
+    headers = {"Accept": "text/event-stream"}
+    if cookie:
+        headers["Cookie"] = cookie
     if last:
         headers["Last-Event-ID"] = last
     connection.request("GET", path, headers=headers)

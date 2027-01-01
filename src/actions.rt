@@ -771,7 +771,7 @@ const LOG_SCRIPT:&str=r#"
   const links=[...document.querySelectorAll('[data-log-attempt]')], log=document.querySelector('#rf-log');
   if(!log||!links.length)return;
   let generation=0, timer, source;
-  addEventListener('pagehide',()=>{clearTimeout(timer);source?.close();});
+  addEventListener('pagehide',()=>{generation++;clearTimeout(timer);source?.close();});
   addEventListener('pageshow',e=>{if(e.persisted)show(links.find(a=>a.getAttribute('aria-current')==='true')||links.at(-1));});
   function show(link) {
     clearTimeout(timer);source?.close();
@@ -791,7 +791,7 @@ const LOG_SCRIPT:&str=r#"
       const events=source=new EventSource(feed);
       function fallback(){
         events.close();stream=false;
-        if(id===generation)timer=setTimeout(read,250);
+        if(id===generation){clearTimeout(timer);timer=setTimeout(read,250);}
       }
       events.onmessage=e=>{
         if(id!==generation||!log.isConnected){events.close();return;}
@@ -799,9 +799,10 @@ const LOG_SCRIPT:&str=r#"
         if(e.data==='done'){events.close();location.reload();return;}
         if(e.data==='fallback'){fallback();return;}
         try{
-          const text=JSON.parse(e.data), next=Number(e.lastEventId.split('.').at(-1));
+          const text=JSON.parse(e.data);
+          const prefix=url.pathname.split('/').at(-1)+'.'+url.searchParams.get('log')+'.';
           const size=new TextEncoder().encode(text).length;
-          if(typeof text!=='string'||next!==offset+size){fallback();return;}
+          if(typeof text!=='string'||e.lastEventId!==prefix+(offset+size)){fallback();return;}
           append(text,size);
         }catch{fallback();}
       };
@@ -814,7 +815,10 @@ const LOG_SCRIPT:&str=r#"
       url.searchParams.set('offset',String(offset));
       try {
         const res=await fetch(url,{cache:'no-store',redirect:'error'});
-        if(!res.ok)return;
+        if(!res.ok){
+          if(id===generation&&(res.status===429||res.status>=500))timer=setTimeout(read,4000);
+          return;
+        }
         const bytes=await res.arrayBuffer();
         if(id!==generation||!log.isConnected)return;
         const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);

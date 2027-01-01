@@ -104,6 +104,10 @@ most four events of up to 16 KiB each, with a 35-second idle limit and
 a 30-minute lifetime. Disable response buffering at the
 [reverse proxy](../deploy/server/README.md#limits-and-reverse-proxy).
 
+With Playwright Core and Chromium installed, run
+`node --test tests/live_ui.test.cjs` to check byte offsets, reconnects,
+attempt switches and inbox refreshes offline.
+
 ## Browse and edit code
 
 - Open **Code**. The download arrow beside the repository name opens **Clone**
