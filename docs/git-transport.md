@@ -53,5 +53,19 @@ the new path directly.
 - On a disposable repository, test the intended large pack size through the
   production proxy. Check disk and process memory under concurrent load,
   then verify the fetched commit and extracted files. The loopback fixture
-  exercises bounded transfers above 8 MiB and does not certify multi-GiB
-  capacity or throughput on a deployment.
+  exercises bounded transfers above 8 MiB by default.
+
+### Large repository check
+
+With at least 16 GiB free in the temporary directory, run the extended
+TLS fixture from the repository root.
+
+```sh
+RF_SMOKE_LARGE_GIT=1 python3 tests/https.py bazel-bin/rattleforge
+```
+
+This pushes a 2,080 MiB random blob, creates a fresh bare clone and
+fetches the same commit into an existing clone. Both clients verify the
+tip, the size of the blob and object integrity with `git fsck --full`.
+The test uses loopback TLS. Proxy limits and production throughput need
+a separate check on the target deployment.

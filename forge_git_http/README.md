@@ -73,7 +73,9 @@ database, disposable accounts and system Git. It checks access, token
 revocation during upload, an interrupted delete-only push, admission,
 the first wire response to `Expect: 100-continue`, binary push and fetch
 beyond 8 MiB, v0, v1 and v2 clone, the CGI fallback and independent size limits. The
-server's `tests/https.py` checks TLS. The production proxy and multi-GiB disk
+server's `tests/https.py` checks TLS. Set `RF_SMOKE_LARGE_GIT=1` for the
+[large repository check](../docs/git-transport.md#large-repository-check).
+The production proxy and multi-GiB disk
 and memory behavior require separate deployment tests.
 
 ```sh

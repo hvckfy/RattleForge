@@ -5,8 +5,10 @@ import base64
 from contextlib import closing
 from http.client import HTTPSConnection, parse_headers
 from http.cookies import SimpleCookie
+import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import sqlite3
 import ssl
@@ -59,12 +61,12 @@ def transfer(root, url, owner_token, writer_token, db, repo, protect):
         "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader",
     }
 
-    def git(*args, writer=False, rejected=False):
+    def git(*args, writer=False, rejected=False, timeout=45):
         user, token = ("bob", writer_token) if writer else ("alice", owner_token)
         auth = base64.b64encode(f"{user}:{token}".encode("ascii")).decode("ascii")
         command = ["git", "-c", "http.sslVerify=true", "-c", "http.followRedirects=false", *args]
         result = subprocess.run(command, cwd=root, env=dict(env, GIT_CONFIG_VALUE_0="Authorization: Basic " + auth),
-                                capture_output=True, check=not rejected, timeout=45)
+                                capture_output=True, check=not rejected, timeout=timeout)
         if rejected:
             check(result.returncode != 0 and b"remote rejected" in result.stderr,
                   "Expected receive-pack to reject the protected update")
@@ -105,6 +107,29 @@ def transfer(root, url, owner_token, writer_token, db, repo, protect):
         check(git("-C", client, "rev-parse", "origin/main") == git("-C", "work", "rev-parse", "HEAD"),
               "Incremental fetch did not transfer the new commit")
     activity(expected, "incremental fetch by owner")
+    if os.getenv("RF_SMOKE_LARGE_GIT") == "1":
+        # Make both the individual blob and its incompressible pack cross
+        # 2^31. Keep the fixture generator bounded independently of Git.
+        check(shutil.disk_usage(root).free > 16 * 1024**3, "Large Git smoke needs 16 GiB free")
+        payload = root / "work" / "large.bin"
+        with payload.open("wb") as target:
+            for _ in range(2080):
+                target.write(secrets.token_bytes(1024**2))
+        git("-C", "work", "-c", "core.compression=0", "add", "large.bin", timeout=600)
+        git("-C", "work", "-c", "user.name=Alice", "-c", "user.email=alice@example.invalid",
+            "commit", "-m", "TLS transfer above two GiB", timeout=600)
+        second = git("-C", "work", "rev-parse", "HEAD").decode("ascii")
+        git("-C", "work", "-c", "pack.compression=0", "push", url, "main", timeout=1800)
+        expected.append(("alice", second))
+        activity(expected, "large push")
+        git("clone", "--bare", "--template=", url, "large.git", timeout=1800)
+        git("-C", "clone-2", "fetch", "origin", timeout=1800)
+        for directory, ref in [("large.git", "HEAD"), ("clone-2", "origin/main")]:
+            check(git("-C", directory, "rev-parse", ref).decode() == second, "Large transfer lost its tip")
+            check(int(git("-C", directory, "cat-file", "-s", ref + ":large.bin")) == payload.stat().st_size,
+                  "Wrong large blob size")
+            git("-C", directory, "fsck", "--full", timeout=1800)
+        print(f"Git HTTPS push, clone and fetch verified for {payload.stat().st_size} bytes", flush=True)
     protect()
     git("-C", "work", "-c", "user.name=Alice", "-c", "user.email=alice@example.invalid",
         "commit", "--allow-empty", "-m", "Protected update")
