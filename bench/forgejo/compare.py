@@ -163,7 +163,8 @@ def block(root, which, idx, cert, facts, identity_hash, rc, profile_limits, kanb
     cfg=local/"app.ini"
     args=[]
     if which=="rattleforge":
-        (state/"repos").mkdir()
+        # Match the private Git staging directory required by Fang at startup.
+        (state/"repos").mkdir(mode=0o700)
         vals={k:secrets.token_hex(32) for k in ("RF_SESSION_KEY","RF_INVITE_KEY","RF_GIT_KEY","RF_RUNNER_KEY","RF_SECRETS_KEY")}
         vals.update(RF_DATA="/state",RF_ORIGIN=URL,RF_TLS_LISTEN="127.0.0.1:8443",RF_TLS_CERT="/tls/cert.pem",RF_TLS_KEY="/tls/key.pem")
         safe_env(local/"env",vals);args=["--env-file",local/"env"]
