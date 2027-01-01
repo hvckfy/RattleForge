@@ -38,6 +38,10 @@ impl From<fang_sqlite::Error> for Error {
     }
 }
 
+impl From<fang_sqlite::RowError> for Error {
+    fn from(_: fang_sqlite::RowError) -> Self { Error::Database }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Run {
     pub id: i64,
@@ -63,7 +67,6 @@ pub struct Runner {
     pub pending: bool,
 }
 
-#[derive(PartialEq, Eq)]
 pub struct Job {
     pub id: i64,
     pub attempt: i64,
@@ -74,22 +77,14 @@ pub struct Job {
     pub label: String,
     pub spec: String,
     pub env: Vec<(String, String)>,
-    pub secret: Option<(String, Vec<u8>)>,
-    pub additional_secrets: Vec<(String, Vec<u8>)>,
+    /// Move the provider's wiping allocation through claim and JSON encoding.
+    pub secret: Option<(String, fang_aes_gcm::Plaintext)>,
+    pub additional_secrets: Vec<(String, fang_aes_gcm::Plaintext)>,
 }
 
 impl std::fmt::Debug for Job {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Job { inputs redacted }")
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        for (_, value) in &mut self.additional_secrets { fang_tls_openssl::cleanse(value); }
-        if let Some((_, plain)) = &mut self.secret {
-            fang_tls_openssl::cleanse(plain);
-        }
     }
 }
 

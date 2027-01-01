@@ -10,7 +10,6 @@ rattle_library(
         "@fang_jobs_sqlite//:fang_jobs_sqlite",
         "@fang_api_auth//:fang_api_auth",
         "@fang_sqlite//:fang_sqlite",
-        "@fang_tls_openssl//:fang_tls_openssl",
         "@rattle//library/std",
     ],
     visibility = ["//visibility:public"],

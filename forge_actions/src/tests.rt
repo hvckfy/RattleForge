@@ -67,7 +67,7 @@ fn owner_controls_registration_and_each_code_is_consumed_once() {
     assert!(matches!(a.invite(1, 11, "linux", MAX_SLOTS+1), Err(Error::Invalid)));
     assert!(matches!(a.invite(1, 11, "linux/windows", 1), Err(Error::Invalid)));
     let code = a.invite(1, 11, "linux", 2).unwrap();
-    assert_eq!(a.claim(&code), Err(Error::Denied));
+    assert!(matches!(a.claim(&code), Err(Error::Denied)));
     assert!(matches!(a.register(&code, "bad name"), Err(Error::Invalid)));
     let (token, confirmation) = a.register(&code, "build-1").unwrap();
     let id = a.runners(1, 11).unwrap()[0].id;
@@ -85,7 +85,7 @@ fn owner_controls_registration_and_each_code_is_consumed_once() {
     let transferred = a.invite(1, 11, "linux", 1).unwrap();
     a.db.lock().unwrap().execute("UPDATE rf_repos SET owner_id=2 WHERE id=11", &[]).unwrap();
     assert!(matches!(a.register(&transferred, "late"), Err(Error::Denied)));
-    assert_eq!(a.claim(&token), Err(Error::Denied));
+    assert!(matches!(a.claim(&token), Err(Error::Denied)));
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn pending_runner_needs_its_own_confirmation_and_cannot_resume() {
     assert_eq!(a.approve(1, 12, id, &proof), Err(Error::Denied));
     assert_eq!(a.approve(1, 11, id, &token), Err(Error::Denied));
     assert_eq!(a.approve(1, 11, id, &code), Err(Error::Denied));
-    assert_eq!(a.claim(&token), Err(Error::Denied));
+    assert!(matches!(a.claim(&token), Err(Error::Denied)));
     assert_eq!(a.heartbeat(&token, job, 1), Err(Error::Denied));
     assert_eq!(a.append_log(&token, job, 1, 0, "test"), Err(Error::Denied));
     assert_eq!(a.finish(&token, job, 1, true), Err(Error::Denied));
@@ -121,7 +121,7 @@ fn pending_runner_needs_its_own_confirmation_and_cannot_resume() {
     assert_eq!(a.approve(1, 11, id, &proof), Err(Error::Denied));
     let list = a.runners(1, 11).unwrap();
     assert!(!list[0].pending && !list[0].paused);
-    assert_eq!(a.claim(&proof), Err(Error::Denied));
+    assert!(matches!(a.claim(&proof), Err(Error::Denied)));
     assert_eq!(a.claim(&token).unwrap().unwrap().id, job);
 }
 
@@ -136,7 +136,7 @@ fn name_reuse_after_expiration_or_revocation_requires_fresh_credentials() {
     a.db.lock().unwrap().execute("UPDATE rf_runners SET confirm_until=unixepoch() WHERE id=?",
         &[Value::Integer(id)]).unwrap();
     assert_eq!(a.approve(1, 11, id, &proof), Err(Error::Denied));
-    assert_eq!(a.claim(&old), Err(Error::Denied));
+    assert!(matches!(a.claim(&old), Err(Error::Denied)));
     let (pending, replacement) = a.register(&next, "bin").unwrap();
     let list = a.runners(1, 11).unwrap();
     assert_eq!(list.len(), 1);
@@ -145,12 +145,12 @@ fn name_reuse_after_expiration_or_revocation_requires_fresh_credentials() {
     assert_eq!(a.approve(1, 11, second, &proof), Err(Error::Denied));
     a.revoke(1, 11, second).unwrap();
     assert_eq!(a.approve(1, 11, second, &replacement), Err(Error::Denied));
-    assert_eq!(a.claim(&pending), Err(Error::Denied));
+    assert!(matches!(a.claim(&pending), Err(Error::Denied)));
     assert!(a.runners(1, 11).unwrap().is_empty());
     let approved = register(&a, "bin", 1);
-    assert_eq!(a.claim(&approved), Ok(None));
-    assert_eq!(a.claim(&old), Err(Error::Denied));
-    assert_eq!(a.claim(&pending), Err(Error::Denied));
+    assert!(matches!(a.claim(&approved), Ok(None)));
+    assert!(matches!(a.claim(&old), Err(Error::Denied)));
+    assert!(matches!(a.claim(&pending), Err(Error::Denied)));
 }
 
 #[test]
@@ -207,7 +207,7 @@ fn claims_are_atomic_and_scope_is_fixed_by_the_owner() {
     let runner = a.runners(1, 11).unwrap()[0].id;
     a.enqueue(1, 12, "main", OID, "linux").unwrap();
     a.enqueue(1, 11, "main", OID, "other").unwrap();
-    assert_eq!(a.claim(&token).unwrap(), None);
+    assert!(a.claim(&token).unwrap().is_none());
     let first = enqueue(&a);
     let second = enqueue(&a);
     let job = thread::scope(|scope| {
@@ -229,7 +229,7 @@ fn claims_are_atomic_and_scope_is_fixed_by_the_owner() {
     a.pause(1, 11, runner, true).unwrap();
     a.heartbeat(&token, first, 1).unwrap();
     a.finish(&token, first, 1, true).unwrap();
-    assert_eq!(a.claim(&token).unwrap(), None);
+    assert!(a.claim(&token).unwrap().is_none());
     a.pause(1, 11, runner, false).unwrap();
     assert_eq!(a.claim(&token).unwrap().unwrap().id, second);
     assert_eq!(a.cancel(1, 11, second), Err(Error::Conflict));
@@ -241,7 +241,7 @@ fn claims_are_atomic_and_scope_is_fixed_by_the_owner() {
     assert_eq!(a.cancel(3, 11, third), Err(Error::Denied));
     a.cancel(2, 11, third).unwrap();
     assert_eq!(a.runs(1, 11).unwrap()[0].status, "cancelled");
-    assert_eq!(a.claim(&token).unwrap(), None);
+    assert!(a.claim(&token).unwrap().is_none());
 }
 
 #[test]
@@ -292,7 +292,7 @@ fn stale_attempts_are_rejected_even_for_the_same_runner() {
     assert_eq!(a.finish(&token, id, 2, false), Err(Error::Denied));
     assert_eq!(a.claim(&other).unwrap().unwrap().attempt, MAX_ATTEMPTS);
     expire(&a, id);
-    assert_eq!(a.claim(&other).unwrap(), None);
+    assert!(a.claim(&other).unwrap().is_none());
     assert_eq!(a.get(1, 11, id).unwrap().status, "failed");
     assert_eq!(a.finish(&other, id, MAX_ATTEMPTS, true), Err(Error::Conflict));
 }
@@ -310,6 +310,10 @@ fn log_offsets_count_bytes_and_both_limits_are_enforced() {
     assert_eq!(a.append_log(&token, id, 1, 1, "x"), Err(Error::Conflict));
     a.append_log(&token, id, 1, 2, "x").unwrap();
     assert_eq!(a.get(2, 11, id).unwrap().log, "яx");
+    let summary = a.summary(2, 11, id).unwrap();
+    assert_eq!(summary.status, "running");
+    assert!(summary.log.is_empty());
+    assert_eq!(a.summary(1, 12, id), Err(Error::Missing));
     assert_eq!(a.append_log(&token, id, 1, 3, "a\0b"), Err(Error::Invalid));
     assert_eq!(a.append_log(&token, id, 1, 3, &"a".repeat(CHUNK_BYTES+1)), Err(Error::Invalid));
     let chunk = "b".repeat(CHUNK_BYTES);
@@ -385,4 +389,57 @@ fn cancelling_live_attempt_withdraws_both_grants() {
     let mut db = a.db.lock().unwrap();
     assert!(db.query("SELECT id FROM fang_jobs",&[]).unwrap().is_empty());
     assert!(db.query("SELECT job FROM rf_attempt_jobs",&[]).unwrap().is_empty());
+}
+
+#[test]
+fn runner_pages_keep_order_and_scope_and_exclude_revoked_rows() {
+    let a = fixture();
+    register(&a, "one", 1);
+    register(&a, "two", 2);
+    register(&a, "three", 3);
+    let all = a.runners(1, 11).unwrap();
+    assert_eq!(all.len(), 3);
+    let page = a.runners_page(1, 11, 0, 2).unwrap();
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0], all[2]);
+    assert_eq!(page[1], all[1]);
+    let next = a.runners_page(1, 11, page[1].id, 2).unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0], all[0]);
+    assert!(a.runners_page(1, 11, next[0].id, 2).unwrap().is_empty());
+    assert_eq!(a.runner(1, 11, all[0].id).unwrap(), all[0]);
+    assert_eq!(a.runner(2, 11, all[0].id), Err(Error::Denied));
+    assert_eq!(a.runner(1, 12, all[0].id), Err(Error::Missing));
+    assert_eq!(a.runners_page(1, 11, 0, 101), Err(Error::Invalid));
+    assert_eq!(a.runners_page(1, 11, -1, 1), Err(Error::Invalid));
+    a.revoke(1, 11, all[1].id).unwrap();
+    assert_eq!(a.runner(1, 11, all[1].id), Err(Error::Missing));
+    let after = a.runners_page(1, 11, 0, 2).unwrap();
+    assert_eq!(after[0], all[2]);
+    assert_eq!(after[1], all[0]);
+}
+
+#[test]
+fn provider_owned_secret_fields_require_the_selected_worker_and_multiple_input_capability() {
+    let a = fixture();
+    let token = register(&a, "trusted", 1);
+    let runner = a.runners(1, 11).unwrap()[0].id;
+    let other = register(&a, "other", 1);
+    a.set_input(1, 11, "ALPHA", "first-value", true).unwrap();
+    a.set_input(1, 11, "BETA", "second-value", true).unwrap();
+    a.set_input(1, 11, "COLOR", "blue", false).unwrap();
+    let inputs = a.inputs(1, 11).unwrap();
+    assert!(inputs[0].value.is_none() && inputs[1].value.is_none());
+    assert_eq!(inputs[2].value.as_deref(), Some("blue"));
+    let id = a.protected_inputs(1, 11, "main", OID, runner, &[inputs[1].id, inputs[0].id]).unwrap();
+    assert!(a.claim_features(&other, true, true, true).unwrap().is_none());
+    assert!(a.claim_features(&token, true, true, false).unwrap().is_none());
+    assert!(a.claim_features(&token, false, true, true).unwrap().is_none());
+    let job = a.claim_features(&token, true, true, true).unwrap().unwrap();
+    assert_eq!(job.id, id);
+    assert_eq!(job.env.len(), 1);
+    assert_eq!(job.secret.as_ref().unwrap().1.bytes(), b"second-value");
+    assert_eq!(job.additional_secrets.len(), 1);
+    assert_eq!(job.additional_secrets[0].1.bytes(), b"first-value");
+    assert_eq!(format!("{:?}", job), "Job { inputs redacted }");
 }

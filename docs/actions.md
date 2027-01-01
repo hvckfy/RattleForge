@@ -80,6 +80,12 @@ Fang never retries an attempt independently. See the [upgrade and rollback
 notes](../deploy/server/README.md#secrets-job-leases-and-rollback) before
 switching executables on a populated database.
 
+The server keeps each selected secret in Fang's AES-GCM `Plaintext` buffer
+until it encodes the claim response. Fang clears these buffers on drop,
+including on errors. The response and the selected worker still receive the
+values. This change preserves the stored ciphertext format and requires no
+key rotation.
+
 Workers append up to 8 KiB per chunk and 64 MiB per attempt. A short
 preview can omit earlier output. Open the run for [live logs](web-interface.md#live-updates)
 or read [log pages](automation.md#calling-the-api) by byte offset.

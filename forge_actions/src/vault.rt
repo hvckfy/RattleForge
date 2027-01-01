@@ -51,17 +51,15 @@ impl Key {
         Ok(bytes)
     }
 
-    pub(crate) fn open(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, Error> {
+    pub(crate) fn open(&self, aad: &[u8], sealed: &[u8]) -> Result<fang_aes_gcm::Plaintext, Error> {
         if aad.is_empty() || aad.len() > MAX_AAD { return Err(Error::Invalid); }
         if sealed.len() <= OVERHEAD || sealed.len() > MAX_PLAIN + OVERHEAD {
             return Err(Error::Unavailable);
         }
         let start = fang_aes_gcm::NONCE_BYTES;
         let end = sealed.len() - fang_aes_gcm::TAG_BYTES;
-        let plain = self.0.open(aad, &sealed[..start], &sealed[start..end], &sealed[end..])
-            .map_err(|_| Error::Unavailable)?;
-        // Job owns and cleanses its outgoing copy. The provider wipes its buffer on drop.
-        Ok(plain.bytes().to_vec())
+        self.0.open(aad, &sealed[..start], &sealed[start..end], &sealed[end..])
+            .map_err(|_| Error::Unavailable)
     }
 }
 
@@ -90,7 +88,7 @@ mod tests {
         sealed.extend_from_slice(&bytes("522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"));
         sealed.extend_from_slice(&bytes("76fc6ece0f4e1768cddf8853bb2d551b"));
         let expected = bytes("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
-        assert_eq!(key.open(&aad, &sealed).unwrap(), expected);
+        assert_eq!(key.open(&aad, &sealed).unwrap().bytes(), expected.as_slice());
     }
 
     #[test]
@@ -105,12 +103,12 @@ mod tests {
         let other_case = Key::parse(&"Af".repeat(32)).unwrap();
         let one = key.seal(b"a", b"x").unwrap();
         assert_eq!(one.len(), 29);
-        assert_eq!(other_case.open(b"a", &one).unwrap().as_slice(), b"x");
+        assert_eq!(other_case.open(b"a", &one).unwrap().bytes(), b"x");
         let max_aad = vec![0u8; MAX_AAD];
         let max_plain = vec![255u8; MAX_PLAIN];
         let full = key.seal(&max_aad, &max_plain).unwrap();
         assert_eq!(full.len(), 1052);
-        assert_eq!(key.open(&max_aad, &full).unwrap(), max_plain);
+        assert_eq!(key.open(&max_aad, &full).unwrap().bytes(), max_plain.as_slice());
         assert!(key.seal(AAD, b"").is_err());
         assert!(key.seal(AAD, &vec![0u8; MAX_PLAIN + 1]).is_err());
         assert!(key.seal(b"", b"x").is_err());
@@ -130,17 +128,17 @@ mod tests {
         let sealed = key.seal(AAD, plain).unwrap();
         let second = key.seal(AAD, plain).unwrap();
         assert_ne!(&sealed[..12], &second[..12]);
-        assert_eq!(key.open(AAD, &sealed).unwrap().as_slice(), plain);
-        assert_eq!(key.open(AAD, &second).unwrap().as_slice(), plain);
+        assert_eq!(key.open(AAD, &sealed).unwrap().bytes(), plain);
+        assert_eq!(key.open(AAD, &second).unwrap().bytes(), plain);
         let wrong_key = Key::parse(&"01".repeat(KEY_BYTES)).unwrap();
-        assert_eq!(wrong_key.open(AAD, &sealed), Err(Error::Unavailable));
+        assert!(matches!(wrong_key.open(AAD, &sealed), Err(Error::Unavailable)));
         for context in ["12:alice:DEPLOY_KEY", "11:bob:DEPLOY_KEY", "11:alice:API_KEY"] {
-            assert_eq!(key.open(context.as_bytes(), &sealed), Err(Error::Unavailable));
+            assert!(matches!(key.open(context.as_bytes(), &sealed), Err(Error::Unavailable)));
         }
         for i in [0, 12, sealed.len() - 1] {
             let mut changed = sealed.clone();
             changed[i] ^= 1;
-            assert_eq!(key.open(AAD, &changed), Err(Error::Unavailable));
+            assert!(matches!(key.open(AAD, &changed), Err(Error::Unavailable)));
         }
         assert!(key.open(AAD, &sealed[..sealed.len() - 1]).is_err());
         let mut longer = sealed.clone();

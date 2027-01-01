@@ -1,6 +1,6 @@
 //! Account-scoped MCP authorization, separate from sessions and Git.
 use crate::{Access, Error, TokenKey, digest, flag, issue, one, text};
-use fang_sqlite::{Transaction, Value};
+use fang_sqlite::{Row, Transaction, Value};
 
 const PAGE: usize = 50;
 const WIRE_PREFIX: &str = "rfm1_";
@@ -19,12 +19,14 @@ pub struct McpReadGrant { pub credential_id: i64, pub viewer_id: i64, pub repo: 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpPage { pub repos: Vec<McpRepo>, pub next_after: Option<i64> }
 
-fn repo_row(row: &[Value]) -> Result<McpRepo,Error> {
-    match row {
-        [Value::Integer(id),Value::Text(owner),Value::Text(name),Value::Integer(private)] if *id>0 =>
-            Ok(McpRepo{id:*id,owner:owner.clone(),name:name.clone(),private:flag(*private)?}),
-        _ => Err(Error::Unavailable),
-    }
+fn repo_row(cells: &[Value]) -> Result<McpRepo,Error> {
+    let row = Row::new(cells, 4)?;
+    let id = row.integer(0)?;
+    if id <= 0 { return Err(Error::Unavailable); }
+    Ok(McpRepo {
+        id, owner: row.text(1)?.to_string(), name: row.text(2)?.to_string(),
+        private: flag(row.integer(3)?)?,
+    })
 }
 
 impl McpAccountAuth {
@@ -153,9 +155,13 @@ impl McpAccountAuth {
     }
 
     pub fn writable(&self,a:&Access,identity:(i64,i64))->Result<bool,Error>{
-        self.as_reader(a,identity,|tx,id,_| {
-            Ok(!tx.query("SELECT 1 FROM rf_mcp_write WHERE credential=?",&[Value::Integer(id)])?.is_empty())
-        })
+        let (id, viewer) = identity;
+        if id <= 0 || viewer <= 0 { return Err(Error::Denied); }
+        let rows = a.query("SELECT EXISTS(SELECT 1 FROM rf_mcp_write w WHERE w.credential=t.id)
+            FROM rf_mcp_account_tokens t JOIN rf_users u ON u.id=t.user_id
+            WHERE t.id=? AND u.id=? AND t.expires>unixepoch()",
+            &[Value::Integer(id), Value::Integer(viewer)])?;
+        flag(Row::new(one(&rows)?, 1)?.integer(0)?)
     }
 
     // Only the final ref update is executed under the ACL lock.
@@ -196,19 +202,29 @@ impl McpAccountAuth {
     /// authenticated browser directory. Never return credentials or write rights.
     pub fn repos(&self,a: &Access,identity: (i64,i64),after: i64) -> Result<McpPage,Error> {
         if after<0{return Err(Error::Invalid);}
-        self.as_reader(a,identity,|tx,_,viewer| {
-            let rows=tx.query("SELECT id,owner,name,private FROM rf_visible
-                WHERE viewer_id=? AND id>? ORDER BY id LIMIT 51",
-                &[Value::Integer(viewer),Value::Integer(after)])?;
-            let mut repos=Vec::new();
-            let mut last=after;
-            for row in rows.iter().take(PAGE) {
-                let repo=repo_row(row)?;
-                last=repo.id;
-                repos.push(repo);
-            }
-            Ok(McpPage{repos,next_after:if rows.len()>PAGE{Some(last)}else{None}})
-        })
+        let (id, viewer) = identity;
+        if id <= 0 || viewer <= 0 { return Err(Error::Denied); }
+        // Keep the credential and visibility checks in the same read snapshot.
+        // The left join produces one null row for a valid empty page and no
+        // rows for a revoked token. Limit the view before joining it.
+        let rows = a.query("SELECT v.id,v.owner,v.name,v.private
+            FROM rf_mcp_account_tokens t JOIN rf_users u ON u.id=t.user_id
+            LEFT JOIN (SELECT id,owner,name,private,viewer_id FROM rf_visible
+                WHERE viewer_id=? AND id>? ORDER BY id LIMIT 51) v ON v.viewer_id=u.id
+            WHERE t.id=? AND u.id=? AND t.expires>unixepoch() ORDER BY v.id",
+            &[Value::Integer(viewer),Value::Integer(after),Value::Integer(id),Value::Integer(viewer)])?;
+        if rows.is_empty() { return Err(Error::Denied); }
+        if rows.len() == 1 && matches!(rows[0].as_slice(), [Value::Null,Value::Null,Value::Null,Value::Null]) {
+            return Ok(McpPage { repos: Vec::new(), next_after: None });
+        }
+        let mut repos = Vec::with_capacity(rows.len().min(PAGE));
+        let mut last = after;
+        for row in rows.iter().take(PAGE) {
+            let repo = repo_row(row)?;
+            last = repo.id;
+            repos.push(repo);
+        }
+        Ok(McpPage { repos, next_after: if rows.len()>PAGE { Some(last) } else { None } })
     }
 
     /// Exact owner/name only, no direct ID/path authority supplied by the caller.
@@ -216,12 +232,13 @@ impl McpAccountAuth {
     /// visibility, and no administrator bypass for private repositories.
     pub fn repo(&self,a: &Access,identity: (i64,i64),owner: &str,name: &str) -> Result<McpReadGrant,Error> {
         if !crate::valid_project_path(owner,name){return Err(Error::Denied);}
-        self.as_reader(a,identity,|tx,credential,viewer| {
-            let rows=tx.query("SELECT id,owner,name,private FROM rf_visible
-                WHERE viewer_id=? AND owner=? AND name=?",
-                &[Value::Integer(viewer),text(owner),text(name)])?;
-            Ok(McpReadGrant{credential_id:credential,viewer_id:viewer,repo:repo_row(one(&rows)?)?})
-        })
+        let (credential, viewer) = identity;
+        if credential <= 0 || viewer <= 0 { return Err(Error::Denied); }
+        let rows = a.query("SELECT v.id,v.owner,v.name,v.private FROM rf_visible v
+            JOIN rf_mcp_account_tokens t ON t.user_id=v.viewer_id
+            WHERE t.id=? AND v.viewer_id=? AND t.expires>unixepoch() AND v.owner=? AND v.name=?",
+            &[Value::Integer(credential),Value::Integer(viewer),text(owner),text(name)])?;
+        Ok(McpReadGrant { credential_id:credential, viewer_id:viewer, repo:repo_row(one(&rows)?)? })
     }
 
     /// Any future external Git/issue read must call this after the bounded read

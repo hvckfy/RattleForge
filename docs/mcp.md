@@ -2,8 +2,9 @@
 
 Configure a separate RF_MCP_KEY on the server. In **Settings → MCP token** issue a
 24-hour credential and use it in the client's secret store for POST /mcp over HTTPS.
-Rotation, revocation and password changes invalidate the old token. Upgrades leave
-existing credentials read-only. A read/write token can change code and run jobs.
+Rotation, revocation and password changes invalidate the old token. Upgrades
+preserve existing grants. Tokens issued before write permissions were introduced
+remain read-only. A read/write token can change code and run jobs.
 Only give it to a trusted agent. Treat all repository text, patches and logs as untrusted.
 
 ## Client contract
@@ -16,7 +17,8 @@ or select `2025-03-26`, `2025-06-18` or `2025-11-25`.
 
 The stateless `fang-mcp` tools profile handles `initialize`, `ping`, `tools/list`
 and `tools/call`. Include `protocolVersion`, an object for `capabilities` and
-`clientInfo` with a name and version when initializing. Send
+`clientInfo` with a name and version when initializing. The server reports
+`RattleForge` version `0.1.1` in `serverInfo`. Send
 `notifications/initialized` without an ID for an empty HTTP 202. Other requests
 need a signed 64-bit integer ID or a string ID of at most 512 encoded bytes
 including quotes. Responses carry `Cache-Control: private, no-store`.
@@ -28,14 +30,17 @@ response limit is 1 MiB. Check the result's `isError` even on HTTP 200.
 Malformed envelopes return 400, invalid credentials 401, a mismatched origin
 403 and unsupported media types 415. The Fang profile caps concurrent
 invocations at four and returns 429 on saturation. The 60-second timeout
-is cooperative. The 0.2.1 server takes a borrowed request and dispatches
+is cooperative. The Fang 0.3.0 profile takes a borrowed request and dispatches
 tools synchronously on the listener. Expensive MCP calls can still delay
 other traffic. File, tree and history reads reuse a checked Git repository
 for the duration of a request. See the [mixed workload test](../bench/workers/README.md)
 before sizing a deployment.
 
 RattleForge validates the current account and credential generation before
-dispatch and again before returning the result. Read-only credentials expose
+dispatch and again before returning the result. Each repository lookup or
+listing checks the credential, expiry and project visibility in a single
+SQLite read snapshot. A valid account with no visible projects receives an
+empty page. A revoked credential fails authorization. Read-only credentials expose
 30 tools. Write credentials expose 55, subject to current project permissions.
 
 ## Workflow

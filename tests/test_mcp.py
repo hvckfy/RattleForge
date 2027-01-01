@@ -42,6 +42,48 @@ class McpGrants(unittest.TestCase):
             self.assertEqual(db.execute(check, ids).fetchall(), [])
 
 
+    def test_read_only_snapshot_preserves_scope_and_page_boundary(self):
+        src = (ROOT / "forge_access/src/mcp_account.rt").read_text()
+
+        def statement(method):
+            return re.search(r'a\.query\("([^"]+)"', src.split("pub fn " + method + "(", 1)[1])[1]
+
+        page, item, writable = map(statement, ("repos", "repo", "writable"))
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE rf_users(id INTEGER PRIMARY KEY);
+            CREATE TABLE rf_visible(viewer_id INTEGER, id INTEGER, owner, name, private);
+            CREATE TABLE rf_mcp_account_tokens(id INTEGER PRIMARY KEY, user_id, expires);
+            CREATE TABLE rf_mcp_write(credential INTEGER PRIMARY KEY);
+            INSERT INTO rf_users VALUES(11),(12);
+            INSERT INTO rf_mcp_account_tokens VALUES
+              (1,11,unixepoch()+60),(2,12,unixepoch()+60);
+            INSERT INTO rf_mcp_write VALUES(1);
+            INSERT INTO rf_visible VALUES(12,1,'bob','private',1);
+        """)
+        db.executemany("INSERT INTO rf_visible VALUES(?,?,'alice',?,1)",
+                       [(11, n, f"repo{n}") for n in range(2, 54)])
+        db.execute("PRAGMA query_only=ON")
+        self.assertEqual(db.execute(item, (1, 11, "bob", "private")).fetchall(), [])
+        self.assertEqual(db.execute(item, (1, 12, "bob", "private")).fetchall(), [])
+        self.assertEqual(db.execute(item, (2, 12, "bob", "private")).fetchall(),
+                         [(1, "bob", "private", 1)])
+        self.assertEqual(db.execute(writable, (2, 12)).fetchall(), [(0,)])
+        self.assertEqual(db.execute(writable, (1, 12)).fetchall(), [])
+        first = db.execute(page, (11, 0, 1, 11)).fetchall()
+        self.assertEqual([r[0] for r in first], list(range(2, 53)))
+        follow = db.execute(page, (11, first[49][0], 1, 11)).fetchall()
+        self.assertEqual([r[0] for r in follow], [52, 53])
+        self.assertEqual(db.execute(page, (11, 53, 1, 11)).fetchall(), [(None,) * 4])
+        self.assertEqual(db.execute(page, (12, 0, 1, 12)).fetchall(), [])
+        db.execute("PRAGMA query_only=OFF")
+        db.execute("UPDATE rf_mcp_account_tokens SET expires=unixepoch() WHERE id=2")
+        self.assertEqual(db.execute(item, (2, 12, "bob", "private")).fetchall(), [])
+        self.assertEqual(db.execute(page, (12, 0, 2, 12)).fetchall(), [])
+        self.assertEqual(db.execute(writable, (2, 12)).fetchall(), [])
+
+
 @unittest.skipUnless(sys.platform == "linux" and BINARY.is_file(), "needs the Linux server")
 class McpWire(unittest.TestCase):
     def test_negotiation_and_arguments(self):
@@ -75,7 +117,9 @@ class McpWire(unittest.TestCase):
                 init = dict(message, method="initialize", params={
                     "clientInfo": {"name": "probe", "version": "1"}, "capabilities": {},
                     "protocolVersion": version})
-                self.assertEqual(post(init)["result"]["protocolVersion"], version)
+                hello = post(init)["result"]
+                self.assertEqual(hello["protocolVersion"], version)
+                self.assertEqual(hello["serverInfo"], {"name": "RattleForge", "version": "0.1.1"})
                 post({"jsonrpc": "2.0", "method": "notifications/initialized"}, 202)
                 self.assertEqual(post(message, **{"MCP-Protocol-Version": version})["id"], -17)
             for ident in ('тест"\\', "x" * 510, -(2**63), 2**63 - 1):

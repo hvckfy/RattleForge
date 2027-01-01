@@ -30,8 +30,8 @@ fn encode(job: &jobs::Job) -> Result<Vec<u8>, JsonError> {
         .string(Some("label"), job.label.as_bytes())?.object(Some("env"))?;
     for (name, value) in &job.env { writer = writer.string(Some(name.as_str()), value.as_bytes())?; }
     writer = writer.end()?.object(Some("secrets"))?;
-    if let Some((name, value)) = &job.secret { writer = writer.string(Some(name.as_str()), value)?; }
-    for (name, value) in &job.additional_secrets { writer = writer.string(Some(name.as_str()), value)?; }
+    if let Some((name, value)) = &job.secret { writer = writer.string(Some(name.as_str()), value.bytes())?; }
+    for (name, value) in &job.additional_secrets { writer = writer.string(Some(name.as_str()), value.bytes())?; }
     writer.end()?.end()?.finish()
 }
 
@@ -52,10 +52,7 @@ fn agent(state: &State, req: &Request, route: &str) -> Reply {
             .string("confirmation", confirmation.as_bytes()).map_err(|_| Error::Internal)?.finish();
         return Response::json(Status::Ok, out).map_err(|_| Error::Internal);
     }
-    let headers = req.header_values(b"Authorization");
-    if headers.len() != 1 { return Err(Error::Forbidden); }
-    let auth = std::str::from_utf8(headers[0]).map_err(|_| Error::Forbidden)?;
-    let token = auth.strip_prefix("Bearer ").ok_or(Error::Forbidden)?;
+    let token = crate::web::bearer(req)?;
     if route == "/_runner/claim" {
         let allow = match req.query_u64(b"protected").map_err(|_| Error::BadRequest)? {
             None => false, Some(1) => true, _ => return Err(Error::BadRequest),
@@ -104,10 +101,7 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
     for (route,event) in [("/_actions/api","api"),("/_actions/webhook","webhook")]{
         let shared=state.clone();
         app.post(route.as_bytes(),move |req,_|{
-            let auth=req.header_values(b"Authorization");
-            if auth.len()!=1{return Err(Error::Forbidden);}
-            let token=std::str::from_utf8(auth[0]).map_err(|_|Error::Forbidden)?
-                .strip_prefix("Bearer ").ok_or(Error::Forbidden)?;
+            let token = crate::web::bearer(req)?;
             let form=req.form_values().map_err(|_|Error::BadRequest)?;
             let mut obj=JsonWriter::new();
             for key in ["ref","inputs","sha"]{
@@ -394,10 +388,10 @@ fn hex_digit(byte: u8) -> Result<u8, Error> {
 // Fang rejects control bytes in every form field. Allow line breaks and tabs
 // only in the rules editor's YAML, with exactly its two fields in either order.
 fn multiline_rules(req: &Request) -> Result<String, Error> {
-    let types = req.header_values(b"Content-Type");
-    if types.len() != 1 { return Err(Error::BadRequest); }
+    let field = req.unique_header(b"Content-Type").map_err(|_| Error::BadRequest)?
+        .ok_or(Error::BadRequest)?;
     let suffix = b"; charset=utf-8";
-    let media = if types[0].ends_with(suffix) { &types[0][..types[0].len()-suffix.len()] } else { types[0] };
+    let media = if field.ends_with(suffix) { &field[..field.len()-suffix.len()] } else { field };
     if !media.eq_ignore_ascii_case(b"application/x-www-form-urlencoded") {
         return Err(Error::BadRequest);
     }
