@@ -251,6 +251,18 @@ def main():
             port = listener.getsockname()[1]
         env["RF_TLS_LISTEN"] = f"{HOST}:{port}"
         env["RF_ORIGIN"] = "https://" + env["RF_TLS_LISTEN"]
+        key = root / "server.key"
+        trial = root / "trial.key"
+        for data, mode in ((b"", 0o600), (b"not a PEM key", 0o600),
+                           (b"x" * 65537, 0o600), (key.read_bytes(), 0o644)):
+            trial.write_bytes(data)
+            trial.chmod(mode)
+            result = subprocess.run([binary, "serve-tls"], cwd=root, env=dict(env, RF_TLS_KEY=str(trial)),
+                                    timeout=10, capture_output=True)
+            check(result.returncode > 0 and b"PRIVATE KEY" not in result.stdout + result.stderr,
+                  "Unacceptable TLS key or unsafe diagnostic")
+        trial.unlink()
+        key.chmod(0o640)
         server = subprocess.Popen([binary, "serve-tls"], cwd=root, env=env)
         try:
             exercise(root, server, env["RF_ORIGIN"], port, password)

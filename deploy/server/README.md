@@ -35,7 +35,10 @@ For direct HTTPS, prepare a leaf-first PEM certificate chain matching the
 hostname (up to 1 MiB) and an unencrypted PKCS#8 PEM private key (up to 64 KiB). The commands below
 assume local source files `/root/chain.pem` and `/root/key.pem`. Replace
 those paths as needed. Keep the key and its directory readable only by
-root and the service group.
+root and the service group. The server checks the opened key file and
+accepts modes `0400`, `0440`, `0600` and `0640`. Use a dedicated group
+when granting group read access. Set the mode on the source before mounting it
+read-only.
 
 Create the first administrator only once with the server stopped. Replace
 `alice` with a lowercase login. The hidden password prompt accepts a

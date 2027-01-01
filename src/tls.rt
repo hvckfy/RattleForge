@@ -3,7 +3,8 @@ use crate::{invalid, setting, CONNECTIONS};
 use fang::{Router, ServerConfig};
 use fang_https_openssl::{HttpsServer, MAX_CERTIFICATE_BYTES, MAX_KEY_BYTES};
 use fang_secrets::{Length, Secret};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
@@ -18,7 +19,15 @@ fn listen(config: ServerConfig) -> io::Result<HttpsServer> {
     if chain.len() > MAX_CERTIFICATE_BYTES { return Err(invalid("RF_TLS_CERT")); }
     // Existing deployments use a root-owned 0640 key mounted read-only for
     // the service group. Decode into a wiping buffer without changing that policy.
-    let mut input = File::open(setting("RF_TLS_KEY")?.as_str())?;
+    // Check the opened file, including the target of an operator-managed
+    // certificate symlink. Nonblocking open keeps a FIFO from hanging startup.
+    let mut input = OpenOptions::new().read(true).custom_flags(0o4000)
+        .open(setting("RF_TLS_KEY")?.as_str())?;
+    let meta = input.metadata()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_KEY_BYTES as u64 ||
+        !matches!(meta.permissions().mode() & 0o7777, 0o400 | 0o440 | 0o600 | 0o640) {
+        return Err(invalid("Check RF_TLS_KEY size, type and permissions"));
+    }
     let key = Secret::decode(Length::AtMost(MAX_KEY_BYTES), |output| {
         let mut used = 0;
         while used < output.len() {
@@ -26,6 +35,7 @@ fn listen(config: ServerConfig) -> io::Result<HttpsServer> {
             if n == 0 { break; }
             used += n;
         }
+        if used as u64 != meta.len() { return Err(fang_secrets::Error::Read); }
         Ok(used)
     }).map_err(|_| invalid("RF_TLS_KEY"))?;
     HttpsServer::bind_with_keep_alive(address, config, CONNECTIONS, Duration::from_secs(5), 16, &chain, key.bytes())

@@ -18,7 +18,7 @@ install -m0644 ci/{planner.py,scheduler.py,board.py,housekeeping.py,vm_controlle
 (cd "$stage/$server/ci" && /usr/bin/python3 -EsB -c "import board, planner, scheduler, housekeeping")
 # Keep documentation links usable from the extracted archive, including
 # protocol references, benchmark data and runner installation instructions.
-cp --parents README.md MODULE.bazel forge_{git,git_http,pull,ssh}/README.md \
+cp --parents README.md MODULE.bazel api/automation.{json,rt} forge_{git,git_http,pull,ssh}/README.md \
   docs/forgejo-comparison.{md,csv} docs/design/*.html bench/forgejo/{README,KANBAN}.md bench/workers/README.md \
   deploy/runner/README.md runner/{README,LINUX,NATIVE}.md "$stage/$server/"
 mkdir -p "$stage/$server/docs/licenses"
