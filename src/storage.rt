@@ -9,11 +9,13 @@ use fang_secrets::{Length,Secret};
 use fang_sha256::Sha256;
 use std::cell::Cell;
 mod routes;
+mod resume;
+pub use self::resume::progress;
 pub use self::routes::{mount,FileWorkers};
 use fang_sqlite::{Connection,Value,Value::{Integer as I,Text as T}};
 use std::{env,fs,io};
 use std::io::{Read,Seek,SeekFrom,Write};
-use std::os::unix::fs::{DirBuilderExt,OpenOptionsExt,PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,PermissionsExt};
 use std::time::Duration;
 
 pub struct Store {
@@ -25,6 +27,7 @@ pub struct Store {
     caches:i64,
     pub timeout:Duration,
     capacity:usize,
+    paused:std::sync::Mutex<Vec<resume::Slot>>,
 }
 
 fn read_setting(key:&str,default:usize,max:usize)->io::Result<usize>{
@@ -56,6 +59,7 @@ impl Store {
             artifacts:read_setting("RF_ARTIFACT_DAYS",30,3650)? as i64 * 86400,
             caches:read_setting("RF_CACHE_DAYS",7,3650)? as i64 * 86400,
             timeout:Duration::from_secs(read_setting("RF_FILE_TIMEOUT_SECONDS",3600,86400)? as u64),
+            paused:std::sync::Mutex::new(Vec::new()),
             capacity:read_setting("RF_FILE_TRANSFERS",2,64)?,
         })
     }
@@ -151,7 +155,7 @@ enum Subject {
     Artifact(i64),
     Browser { owner:String, project:String, release:i64, name:String, run:i64 },
 }
-struct Incoming { size:usize, expected:Option<String>, form:bool }
+struct Incoming { size:usize, expected:Option<String>, form:bool, part:Option<resume::Range> }
 struct Ticket { auth:Secret, subject:Subject, incoming:Option<Incoming> }
 
 fn file_name(req:&Request)->Result<String,Error>{
@@ -206,13 +210,17 @@ fn ticket(req:&Request,route:Route,origin:&str,limit:usize)->Result<Ticket,Error
                 .is_some_and(|x|x.starts_with(b"multipart/form-data"));
         let size_header:&[u8]=if form { b"X-RF-File-Bytes" } else { b"Content-Length" };
         let size=header(req,size_header)?.parse::<usize>().map_err(|_|Error::BadRequest)?;
-        if size>limit || req.has_header(b"Content-Range"){return Err(Error::BadRequest);}
+        if size>limit{return Err(Error::BadRequest);}
+        let part=if req.has_header(b"Content-Range"){
+            if !matches!(route,Route::Release) || form || browser_upload{return Err(Error::BadRequest);}
+            Some(resume::range(req,size,limit)?)
+        }else{None};
         let expected=if !req.has_header(CHECKSUM){None}else{
             let hex=header(req,CHECKSUM)?;
             if hex.len()!=64 || !hex.bytes().all(|b|b.is_ascii_hexdigit()){return Err(Error::BadRequest);}
             Some(hex.to_string())
         };
-        Some(Incoming{size,expected,form})
+        Some(Incoming{size,expected,form,part})
     }else{None};
     Ok(Ticket{auth,subject,incoming})
 }
@@ -264,6 +272,8 @@ fn reserve(s:&State,g:&Grant,size:i64)->Result<(i64,fs::File),Error>{
     if g.release>0 && tx.query("SELECT 1 FROM rf_releases r WHERE r.id=? AND r.repo_id=?
         AND (SELECT count(*) FROM rf_release_files WHERE release=r.id)<64",
         &[I(g.release),I(g.repo)]).map_err(database)?.is_empty(){return Err(Error::NotFound);}
+    if g.release>0 && !tx.query("SELECT 1 FROM rf_release_files WHERE release=? AND name=?",
+        &[I(g.release),T(g.key.clone())]).map_err(database)?.is_empty(){return Err(Error::Conflict);}
     tx.execute("INSERT INTO rf_files(repo,owner,kind,run,attempt,platform,key,size,expires)
         VALUES(?,?,?,?,?,?,?,?,unixepoch()+?)",&[I(g.repo),I(g.owner),T(g.kind.clone()),I(g.run),I(g.attempt),
         T(g.platform.clone()),T(g.key.clone()),I(size),I(s.files.timeout.as_secs() as i64+3600)]).map_err(|_|Error::Conflict)?;
@@ -316,13 +326,19 @@ fn publish(s:&State,g:&Grant,id:i64,digest:String)->Result<(),Error>{
     tx.commit().map_err(database)
 }
 
-struct Hash(Sha256);
-impl Digest for Hash {
+struct Hash<'a> { context:&'a mut Option<Sha256>, last:bool }
+impl Digest for Hash<'_> {
     fn update(&mut self,chunk:&[u8])->Result<(),FileError>{
-        self.0.update(chunk).map_err(|_|FileError::Storage)
+        if self.context.as_mut().ok_or(FileError::Storage)?.update(chunk).is_err(){
+            *self.context=None;
+            return Err(FileError::Storage);
+        }
+        Ok(())
     }
-    fn finish(mut self)->Result<Option<[u8;32]>,FileError>{
-        self.0.finish().map(Some).map_err(|_|FileError::Storage)
+    fn finish(self)->Result<Option<[u8;32]>,FileError>{
+        if !self.last{return Ok(None);}
+        let mut hash=self.context.take().ok_or(FileError::Storage)?;
+        hash.finish().map(Some).map_err(|_|FileError::Storage)
     }
 }
 
@@ -341,12 +357,12 @@ fn hex(bytes:&[u8;32])->String{
 struct Reservation<'a> {
     state:&'a State,
     id:i64,
-    published:bool,
+    retained:bool,
 }
 
 impl Drop for Reservation<'_>{
     fn drop(&mut self){
-        if !self.published {
+        if !self.retained {
             if let Ok(mut conn)=db(self.state){
                 let _=conn.execute("DELETE FROM rf_files WHERE id=? AND digest IS NULL",&[I(self.id)]);
             }
@@ -354,25 +370,33 @@ impl Drop for Reservation<'_>{
     }
 }
 
-struct Draft<'a> {
+struct Draft<'a,'s> {
     file:fs::File,
-    reservation:Reservation<'a>,
+    reservation:&'a mut Reservation<'s>,
+    last:bool,
     grant:&'a Grant,
     digest:&'a Cell<Option<[u8;32]>>,
     failure:&'a mut Option<Error>,
 }
 
-impl Pending for Draft<'_> {
+impl Pending for Draft<'_,'_> {
     fn write(&mut self,chunk:&[u8])->Result<usize,FileError>{
         self.file.write(chunk).map_err(|_|FileError::Busy)
     }
     fn seal(&mut self)->Result<(),FileError>{
-        self.file.flush().map_err(|_|FileError::Busy)
+        // File::flush is a no-op on an unbuffered descriptor. Surface delayed
+        // write errors before the reservation or continuation becomes visible.
+        if self.file.sync_data().is_err(){
+            *self.failure=Some(Error::ServiceUnavailable);
+            return Err(FileError::Busy);
+        }
+        Ok(())
     }
     fn publish(&mut self)->Result<(),FileError>{
+        if !self.last{return Ok(());}
         let digest=self.digest.get().ok_or(FileError::Incomplete)?;
         match publish(self.reservation.state,self.grant,self.reservation.id,hex(&digest)) {
-            Ok(())=>{self.reservation.published=true;Ok(())},
+            Ok(())=>{self.reservation.retained=true;Ok(())},
             Err(problem)=>{*self.failure=Some(problem);Err(FileError::Storage)},
         }
     }
@@ -383,28 +407,59 @@ impl Pending for Draft<'_> {
 
 fn upload(s:&State,t:&Ticket,input:&Incoming,uploads:&Uploads,work:Work<'_>)->Result<Outcome,Error>{
     let grant=t.upload_grant(s)?;
+    if let Some((_,tag,oid))=&grant.job{
+        let path=forge_git::repo_path(&s.root,grant.repo).map_err(|_|Error::Internal)?;
+        if forge_git::resolve_tag(&path,tag).map_err(|_|Error::Conflict)?!=*oid{return Err(Error::Conflict);}
+    }
     if grant.release==0 && input.expected.is_none(){return Err(Error::BadRequest);}
     if work.is_cancelled(){return Err(Error::ServiceUnavailable);}
-    let hash=Hash(Sha256::new(input.size as u64).map_err(|_|Error::ServiceUnavailable)?);
-    let (id,file)=reserve(s,&grant,input.size as i64)?;
+    let mut claim=if let Some(part)=&input.part {
+        Some(resume::claim(s,t,&grant,part,input.expected.as_deref().ok_or(Error::BadRequest)?)?)
+    }else{None};
+    let (start,total)=input.part.as_ref().map_or((0,input.size),|r|(r.start,r.total));
+    let last=start+input.size==total;
+    let (id,file,hash)=if start==0 {
+        let hash=Sha256::new(total as u64).map_err(|_|Error::ServiceUnavailable)?;
+        let (id,file)=reserve(s,&grant,total as i64)?;
+        (id,file,hash)
+    }else{claim.as_mut().ok_or(Error::Conflict)?.reopen(s)?};
+    let mut reservation=Reservation{state:s,id,retained:false};
+    let identity=if claim.is_some(){
+        let meta=file.metadata().map_err(|_|Error::ServiceUnavailable)?;
+        Some((meta.dev(),meta.ino()))
+    }else{None};
+    let mut hash=Some(hash);
     let digest=Cell::new(None);
     let mut failure=None;
-    let draft=Draft{file,reservation:Reservation{state:s,id,published:false},grant:&grant,
-        digest:&digest,failure:&mut failure};
-    let item=uploads.begin(Some(input.size as u64),hash,||Ok(draft)).map_err(|_|Error::ServiceUnavailable)?;
+    let draft=Draft{file,reservation:&mut reservation,grant:&grant,last,digest:&digest,failure:&mut failure};
+    let item=uploads.begin(Some(input.size as u64),Hash{context:&mut hash,last},||Ok(draft))
+        .map_err(|_|Error::ServiceUnavailable)?;
+    let mut denied=false;
     let received=work.receive(item,None,|info|{
-        let measured=info.digest.ok_or(Error::Internal)?;
-        if let Some(expected)=&input.expected {
-            if !expected.eq_ignore_ascii_case(&hex(&measured)){return Err(Error::UnprocessableContent);}
+        denied=true;
+        if last{
+            let measured=info.digest.ok_or(Error::Internal)?;
+            if let Some(expected)=&input.expected {
+                if !expected.eq_ignore_ascii_case(&hex(&measured)){return Err(Error::UnprocessableContent);}
+            }
+            digest.set(Some(measured));
         }
         let current=t.upload_grant(s)?;
         if current.repo!=grant.repo || current.owner!=grant.owner || current.job!=grant.job {
             return Err(Error::Forbidden);
         }
-        digest.set(Some(measured));
+        denied=false;
         Ok(Decision::Commit)
     });
     if let Some(error)=failure{return Err(error);}
+    // Keep only a hashed, contiguous prefix. A truncated request has no
+    // publication authority. The next request must present a fresh grant.
+    if let (Some(cursor),Some(hash),Some(expected),Some(identity))=(claim.as_mut(),hash,&input.expected,identity){
+        if !denied && hash.bytes()>0 && hash.bytes()<total as u64 {
+            cursor.pause(id,&grant,total,expected,hash,identity);
+            reservation.retained=true;
+        }
+    }
     received
 }
 
@@ -438,7 +493,8 @@ fn open_object(s:&State,rows:&[Vec<Value>],name:&str)->Result<Object,Error>{
     let file=fs::OpenOptions::new().read(true).custom_flags(0o400000|0o4000)
         .open(path.as_str()).map_err(|_|Error::NotFound)?;
     let meta=file.metadata().map_err(|_|Error::ServiceUnavailable)?;
-    if !meta.is_file() || meta.len()!=*size as u64{return Err(Error::NotFound);}
+    if !meta.is_file() || meta.len()!=*size as u64 || meta.nlink()!=1 ||
+        before.dev()!=meta.dev() || before.ino()!=meta.ino(){return Err(Error::NotFound);}
     let tag=format!("\"{}\"",digest);
     let fields=Representation::new(tag.as_bytes(),b"application/octet-stream",Some(name.as_bytes()),
         Some(digest.as_bytes()))?;

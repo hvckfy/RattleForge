@@ -4,6 +4,7 @@ from hashlib import sha256
 from http.client import HTTPConnection
 from io import BytesIO
 import json
+import os
 import socket
 import time
 from urllib.parse import urlencode
@@ -39,7 +40,7 @@ def request(path, token=None, body=None, *, status=200, browser=None, digest=Non
         check(location.startswith("/") and not location.startswith("//"), "Nonlocal file redirect")
         return request(location, browser=browser, status=status, follow=False)
     check(response.status == status, f"Transfer {path} returned {response.status}, expected {status}")
-    if status == 200 and path.partition("?")[0] == "/api/v1/releases":
+    if status == 200 and path.partition("?")[0] in ("/api/v1/releases", "/api/v1/releases/uploads"):
         check(response.getheader("Cache-Control") == "no-store", "Missing release API cache policy")
     elif status == 200 and body is None:
         check(response.getheader("Content-Length") == str(len(data)) and
@@ -109,6 +110,29 @@ def transfer_checks(files, rid, release, automation, db):
     request(empty, release, b"", digest=sha256(b"").hexdigest(), status=204)
     ranges(empty, release, b"")
 
+    partial = f"{files}?release={rid}&name=split.bin"
+    status_url = partial.replace("/files?", "/uploads?")
+    split = 16385
+    prefix = {"Content-Range": f"bytes 0-{split-1}/{len(payload)}"}
+    suffix = {"Content-Range": f"bytes {split}-{len(payload)-1}/{len(payload)}"}
+    request(partial, release, payload[:split], fields=prefix, status=400)
+    request(partial, release, payload[split:], fields=suffix, digest=checksum, status=409)
+    request(partial, release, payload[:split], fields=prefix, digest=checksum, status=204)
+    request(partial, release, status=404)
+    request(status_url, automation, status=403)
+    check(json.loads(request(status_url, release)) == {
+        "offset": split, "size": len(payload), "sha256": checksum
+    }, "Wrong resumable state")
+    request(partial, release, payload[:split], fields=prefix, digest=checksum, status=409)
+    request(partial, release, payload[split:], fields=suffix, digest="f" * 64, status=409)
+    request(partial, release, payload[split:], fields=suffix, digest=checksum, status=204)
+    request(status_url, release, status=404)
+    check(request(partial, release) == payload, "Resumed upload differs")
+    broken = partial.replace("split.bin", "corrupt.bin")
+    request(broken, release, payload[:split], fields=prefix, digest=checksum, status=204)
+    request(broken, release, payload[split:-1] + b"\xff", fields=suffix, digest=checksum, status=422)
+    request(broken, release, status=404)
+
     def start_upload(stack, name, key, status, size=6):
         sock = stack.enter_context(socket.create_connection(ADDRESS, timeout=10))
         reader = stack.enter_context(sock.makefile("rb"))
@@ -143,7 +167,65 @@ def transfer_checks(files, rid, release, automation, db):
     check(request(f"{files}?release={rid}&name=expect.bin", release) == b"abcdef", "Upload slot not returned")
 
 
-def check_files(owner, member, post_runs, db, root, worker):
+def large_files(files, rid, release, root, server_pid):
+    """Opt-in disposable Linux smoke. Needs sha256sum and over 11 GiB of free space."""
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    check(shutil.disk_usage(root).free > 11 * 1024**3, "Large file smoke needs 11 GiB free")
+    source = root / "sparse-source.bin"
+
+    def rss_kib():
+        status = Path(f"/proc/{server_pid}/status").read_text()
+        return int(next(line.split()[1] for line in status.splitlines() if line.startswith("VmRSS:")))
+
+    def transfer(index, upload):
+        url = f"{files}?release={rid}&name=sample-{mib}-{index}.bin"
+        headers = {"Host": "forge.example", "Connection": "close", "Authorization": "Bearer " + release}
+        client = HTTPConnection(*ADDRESS, timeout=60, blocksize=256 * 1024)
+        try:
+            if upload:
+                headers.update({"Content-Length": str(size), "X-RF-SHA256": digest})
+                with source.open("rb") as stream:
+                    client.request("POST", url, body=stream, headers=headers)
+                reply = client.getresponse()
+                check(reply.status == 204 and not reply.read(), f"Large upload returned {reply.status}")
+            else:
+                client.request("GET", url, headers=headers)
+                reply = client.getresponse()
+                check(reply.status == 200 and reply.getheader("Content-Length") == str(size),
+                      "Wrong large object length")
+                measured = sha256()
+                while block := reply.read(256 * 1024):
+                    measured.update(block)
+                check(measured.hexdigest() == reply.getheader("X-RF-SHA256") == digest, "Large file differs")
+        finally:
+            client.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for mib in (100, 5120):
+            size = mib * 1024**2
+            with source.open("wb") as stream:
+                stream.seek(size - 5)
+                stream.write(b"\x00tail")
+            digest = subprocess.check_output(["sha256sum", source], text=True, timeout=300).split()[0]
+            for upload in (True, False):
+                baseline = peak = rss_kib()
+                start = time.monotonic()
+                pair = [pool.submit(transfer, index, upload) for index in range(2)]
+                while not all(job.done() for job in pair):
+                    peak = max(peak, rss_kib())
+                    time.sleep(0.02)
+                for job in pair:
+                    job.result()
+                print(json.dumps({"transfer": "upload" if upload else "download",
+                                  "clients": 2, "bytes_each": size, "server_idle_kib": baseline,
+                                  "server_peak_kib": peak, "seconds": time.monotonic() - start}), flush=True)
+
+
+def check_files(owner, member, post_runs, db, root, worker, server_pid):
     from scheduler import tick
     from housekeeping import collect
 
@@ -194,6 +276,8 @@ def check_files(owner, member, post_runs, db, root, worker):
     check(all(label in published for label in ("Edited draft", "linux.bin", "windows.exe", digest)),
           "Incomplete published release")
     transfer_checks(files, rid, release, automation, db)
+    if os.getenv("RF_SMOKE_LARGE_FILES") == "1":
+        large_files(files, rid, release, root, server_pid)
     latest = json.loads(request(api, release, {"op": "create", "branch": "main", "tag": "fixture-latest",
                                               "sha": tip, "state": "latest"}))["id"]
     check(git(root, "ls-remote", "origin", "refs/tags/fixture-latest").split()[0].decode() == tip,

@@ -29,15 +29,18 @@ result=$(call "$base/releases" --data op=create --data state=draft \
     --data-urlencode "tag=$TAG" --data-urlencode "sha=$COMMIT")
 id=$(printf '%s' "$result" | jq -er '.id')
 sum=$(sha256sum dist/app.zip | cut -d' ' -f1)
-call "$base/releases/files?release=$id&name=app.zip" -H 'Expect:' \
+call "$base/releases/files?release=$id&name=app.zip" \
     -H "X-RF-SHA256: $sum" -H 'Content-Type: application/octet-stream' \
     -X POST --upload-file dist/app.zip
 call "$base/releases?release=$id"
 call "$base/releases" --data op=publish --data "release=$id" --data state=latest
 ```
 
-Use a regular file with a known size so curl can stream it from disk. Disable `Expect: 100-continue` for direct TLS
-while [#8](https://github.com/hvckfy/RattleForge/issues/8) is open.
+Use a regular file with a known size so curl can stream it from disk.
+A direct HTTP/1.1 client can send `Expect: 100-continue`. The server checks
+the credential, transfer slot, size and quota before accepting the body.
+A reverse proxy may send its own interim response. Disable request and
+response buffering on the proxy for end-to-end streaming.
 
 | Method and path under `/api/v1` | Fields and result |
 |---|---|
@@ -48,7 +51,7 @@ while [#8](https://github.com/hvckfy/RattleForge/issues/8) is open.
 | `POST /releases`, `op=publish` | release, state from prerelease, published, latest. Draft is a creation state. Checks the tag again |
 | `POST /releases`, `op=attach` | release, run, name. Pins an unexpired ZIP from a successful job at the release SHA and in the same project |
 | `POST /releases/files?release=N&name=app.zip` | Raw bytes, required Content-Length, optional X-RF-SHA256. Success returns 204 |
-| `GET /releases/files?release=N&name=app.zip` | Byte stream with X-RF-SHA256 |
+| `GET` or `HEAD /releases/files?release=N&name=app.zip` | Byte stream with X-RF-SHA256 |
 
 Metadata writes use URL-encoded fields and return a JSON object with `id`.
 Each release supports up to 64 distinct disk files. Use 1–128 ASCII letters,
@@ -59,6 +62,49 @@ An approved tag pipeline can request a [short-lived release credential](automati
 with `api_scope: release`. Its target is the reviewed tag and exact commit.
 A new attempt requires a fresh credential. Only explicitly granted upstream
 artifacts can be attached. Uploading rechecks the grant and tag at completion.
+
+## Stream and resume
+
+The release file, artifact and runner blob URLs accept GET and HEAD. The
+server selects a pinned file version after checking access. It returns
+`Content-Length`, `Accept-Ranges: bytes`, a quoted strong `ETag` and
+`X-RF-SHA256` for the **whole file**. HEAD returns full metadata without
+reading the payload. Matching `If-None-Match` returns 304.
+
+For a partial download, send one `Range: bytes=OFFSET-` and the original
+quoted ETag in `If-Range`. Append only on 206 with a matching
+`Content-Range`. A stale validator returns 200 with a fresh full body.
+Replace the partial copy in that case. An unsatisfiable range returns 416
+with `Content-Range: bytes */SIZE`. Verify the assembled SHA-256.
+
+For release uploads, prefer raw bytes. The same URL accepts a strict
+`multipart/form-data` body with a simple unquoted boundary, one binary
+part named `file` and a final CRLF. Include `X-RF-File-Bytes` with the
+exact payload size. The query parameter `name` sets the release filename.
+The server ignores the part filename. The wire limit allows up to 2 KiB
+for framing within the 1 TiB hard ceiling.
+
+To resume a release upload with a release key or a scoped job token:
+
+1. POST a contiguous part to `/api/v1/releases/files?release=N&name=app.zip`.
+   Use the raw part length for `Content-Length`, `Content-Range: bytes 0-1048575/2097152`
+   for the first MiB of a 2 MiB file and `X-RF-SHA256` for the entire object.
+   Every accepted part returns 204. Only the last part can publish the file.
+2. After an interruption use `GET /api/v1/releases/uploads?release=N&name=app.zip`
+   with the same credential. Check `size` and `sha256`, then use `offset` as
+   the next byte. A request still writing returns 409. If no continuation
+   exists (404), check the release metadata for a completed upload first.
+3. Continue at the exact offset with the same digest, name, release and
+   total length. Concurrent or overlapping writes return 409. A full digest
+   mismatch returns 422 and discards the reservation. A revoked credential
+   cannot continue or finalize a transfer.
+
+Each continuation reserves the full size once. The service keeps at most
+32 active or paused continuations. The digest context is held in memory
+for `RF_FILE_TIMEOUT_SECONDS` from the first request. Start again from zero
+after expiry or a server restart. The scheduler removes abandoned disk
+reservations after their cleanup deadline. Ordinary uploads and multipart
+uploads discard their reservations on interruption.
 
 ## CI transport
 
@@ -88,6 +134,7 @@ byte offsets, up to 64 MiB per attempt. Old 64 KiB previews remain readable.
 
 | Server variable | Default | Maximum |
 |---|---:|---:|
+| RF_FILE_TRANSFERS | 2 | 64 |
 | RF_FILE_BYTES | 8589934592 (8 GiB per upload) | 1 TiB |
 | RF_REPO_FILE_QUOTA | 34359738368 (32 GiB per project) | 1 PiB |
 | RF_CACHE_QUOTA | 8589934592 (8 GiB per project) | 1 PiB |
@@ -96,9 +143,22 @@ byte offsets, up to 64 MiB per attempt. Old 64 KiB previews remain readable.
 | RF_FILE_TIMEOUT_SECONDS | 3600 | 86400 |
 
 Set positive integers. The quota counts completed files and reservations.
-Two concurrent file streams share the service. Busy transfers return 503.
-The server writes into private `RF_DATA/blobs` and verifies SHA-256 by
-rereading the staged file. Network transfers hold no SQLite write lock.
+File uploads and downloads share one pool of dedicated workers. Its
+capacity is independent of the Git budget. Busy transfers return 503.
+The slot stays charged while either the transport or its worker is active.
+The configured lifetime bounds the whole transfer. Admission and final
+publication each have up to 30 seconds. A download can stall for at most
+60 seconds between writes. Shorter configured lifetimes take precedence.
+Each worker hashes accepted bytes once as it writes to a staging object.
+Only the final grant check and successful metadata transaction make that
+object visible. Network transfers hold no SQLite write lock.
+
+Keep `RF_DATA/blobs` and its parents under exclusive operator control.
+Files use private numeric names and exclusive creation. The service still
+relies on a trusted directory tree pending the
+[rooted file contract](https://github.com/hvckfy/Rattle-Fang/issues/807).
+Never mount a writable runner workspace into this tree.
+
 The [scheduler](../ci/README.md) removes abandoned uploads, expired caches
 and unpinned artifacts in batches. Allow disk headroom for staging, Git,
 the database and cleanup. An upstream proxy must permit the chosen body
@@ -118,3 +178,19 @@ Back up the entire data directory, including `blobs/`, `repos/` and
 `forge.db`, in one consistent snapshot. Restore them together. Keep the
 same server keys. Start the server to migrate the schema before starting the
 matching scheduler. Use an isolated copy for upgrade tests.
+
+
+## Verify large transfers
+
+On a disposable Linux host with `sha256sum` and at least 11 GiB free in
+the temporary directory, run the extended smoke test:
+
+```sh
+RF_SMOKE_LARGE_FILES=1 python3 tests/smoke.py bazel-bin/rattleforge
+```
+
+It uploads and downloads two files concurrently at each size (100 MiB
+and 5 GiB per client), compares whole-object digests with `sha256sum`
+and reports sampled idle and peak server RSS in KiB. The ordinary smoke
+test covers binary and empty uploads, multipart framing, resumption,
+range validators, slot exhaustion, disconnect cleanup and access denial.
