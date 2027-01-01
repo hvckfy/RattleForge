@@ -204,6 +204,9 @@ def exercise(root, server, origin, port, password):
                     tls.sendall(b"0000")
                     check(source.readline(1024).startswith(b"HTTP/1.1 200 "), "Missing final TLS response")
 
+    from live_cases import notifications
+    notifications(lambda: HTTPSConnection(HOST, port, timeout=8, context=context),
+                  headers["Cookie"], lambda: request(PRIVATE + "/commits"))
     invitation = urlsplit(readonly_value(request("/users", {})))
     check(invitation.path == "/register", "Missing registration link")
     owner_cookie = headers.pop("Cookie")

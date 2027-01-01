@@ -199,19 +199,34 @@ pub const BROWSE:&str=r###"
 
 pub const REFRESH:&str=r#"
 (()=>{
-  const timer=setInterval(async ()=>{
-    if(document.hidden || document.activeElement!==document.body || !getSelection().isCollapsed)return;
+  const cursor=document.currentScript.dataset.inbox;
+  let timer,source,dirty=false,loading=false;
+  function stop(){clearInterval(timer);source?.close();}
+  async function refresh(){
+    if(loading||document.hidden||document.activeElement!==document.body||!getSelection().isCollapsed)return;
+    loading=true;dirty=false;
     try{
       const response=await fetch(location.href,{redirect:'error',cache:'no-store'});
-      if(!response.ok){clearInterval(timer);return;}
+      if(!response.ok){stop();return;}
       const next=new DOMParser().parseFromString(await response.text(),'text/html');
       const main=next.querySelector('main');
       if(main && document.activeElement===document.body){
-        if(!main.querySelector('script[src="/refresh.js"]'))clearInterval(timer);
+        if(!main.querySelector('script[src="/refresh.js"]'))stop();
         main.querySelectorAll('script').forEach(el=>el.remove());
         document.querySelector('main').replaceChildren(...Array.from(main.childNodes));
-      }
-    }catch{clearInterval(timer);}
-  },15000);
+      }else dirty=true;
+    }catch{dirty=true;}finally{loading=false;}
+  }
+  function polling(){stop();timer=setInterval(refresh,15000);}
+  function start(){
+    if(cursor===undefined||!window.EventSource){polling();return;}
+    source=new EventSource('/notifications/events?offset='+encodeURIComponent(cursor));
+    source.onmessage=e=>{if(e.data==='refresh'){dirty=true;refresh();}};
+    source.onerror=()=>{if(source.readyState===EventSource.CLOSED)polling();};
+    timer=setInterval(()=>{if(dirty)refresh();},2000);
+  }
+  addEventListener('pagehide',stop);
+  addEventListener('pageshow',e=>{if(e.persisted){start();refresh();}});
+  start();
 })();
 "#;

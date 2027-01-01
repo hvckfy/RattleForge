@@ -1,0 +1,205 @@
+//! HTTP/1.1 server-sent events. One sleeping coordinator for both listeners.
+//! Fang owns the sockets, bounded queues and write deadlines. We keep only
+//! lookup digests and durable cursors. A stalled client never holds a DB lock.
+use crate::{State, inbox, invalid, web};
+use fang::{ApplicationError as Error, BinaryHeaders, BinaryProgress, BinaryReply,
+    BinaryStream, BodyLimits, EventError, EventId, EventLimits, EventSender,
+    ReadyEvents, Request, RouterBuilder};
+use fang_resilience::{OwnedPermit, PermitPool};
+use forge_access::BrowserIdentity;
+use std::io;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const BUSY: Error = Error::ServiceUnavailable;
+const CAPACITY: usize = 12;
+
+enum Feed {
+    Inbox,
+    Log { owner: String, project: String, repo: i64, run: i64, attempt: i64 },
+}
+
+struct Subscription {
+    sender: EventSender,
+    identity: BrowserIdentity,
+    feed: Feed,
+    cursor: i64,
+    quiet: usize,
+    _permit: OwnedPermit,
+}
+
+fn number(text: &str) -> Result<i64, Error> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) { return Err(Error::BadRequest); }
+    text.parse().map_err(|_| Error::BadRequest)
+}
+
+fn cursor(req: &Request, prefix: &str) -> Result<i64, Error> {
+    if let Some(value) = req.unique_header(b"Last-Event-ID").map_err(|_| Error::BadRequest)? {
+        let text = std::str::from_utf8(value).map_err(|_| Error::BadRequest)?;
+        return number(text.strip_prefix(prefix).ok_or(Error::BadRequest)?);
+    }
+    let at = req.query_u64(b"offset").map_err(|_| Error::BadRequest)?.unwrap_or(0);
+    if at > i64::MAX as u64 { return Err(Error::BadRequest); }
+    Ok(at as i64)
+}
+
+fn subscribe(state: &State, req: &Request, log: bool)
+    -> Result<(BrowserIdentity, Feed, i64), Error> {
+    let identity = state.access.browser_identity(web::session(req)?).map_err(|_| Error::Forbidden)?;
+    let user = state.access.browser_user(&identity).map_err(|_| Error::Forbidden)?;
+    if !log { return Ok((identity, Feed::Inbox, cursor(req,"inbox.")?)); }
+    let owner = web::param(req,b"owner")?.to_string();
+    let project = web::param(req,b"project")?.to_string();
+    let repo = state.access.browser_repo(&identity,&owner,&project).map_err(|_|Error::NotFound)?.id;
+    let run = number(web::param(req,b"number")?)?;
+    let attempt = req.query_u64(b"attempt").map_err(|_|Error::BadRequest)?.ok_or(Error::BadRequest)?;
+    if run == 0 || attempt == 0 || attempt > forge_actions::MAX_ATTEMPTS as u64 { return Err(Error::BadRequest); }
+    let attempt = attempt as i64;
+    let at = cursor(req,&format!("{}.{}.",run,attempt))?;
+    state.actions.log_event(user.id, repo, run, attempt, at).map_err(|e| match e {
+        forge_actions::Error::Invalid => Error::BadRequest,
+        forge_actions::Error::Database | forge_actions::Error::Unavailable => BUSY,
+        _ => Error::NotFound,
+    })?;
+    Ok((identity, Feed::Log { owner, project, repo, run, attempt }, at))
+}
+
+impl Subscription {
+    // False means no more data this tick. Retry the same cursor on backpressure.
+    fn send(&mut self, id: &str, data: &str, next: i64) -> Result<bool, ()> {
+        match self.sender.send_event(EventId::new(id).ok_or(())?, data) {
+            Ok(()) => { self.cursor = next; self.quiet = 0; Ok(true) }
+            Err(EventError::Busy | EventError::Full) => Ok(false),
+            Err(EventError::TooLarge) => self.fallback(),
+            Err(EventError::Closed) => Err(()),
+        }
+    }
+
+    fn fallback(&mut self) -> Result<bool, ()> {
+        match self.sender.send_data("fallback") {
+            Err(EventError::Busy | EventError::Full) => Ok(false),
+            _ => Err(()),
+        }
+    }
+
+    fn poll(&mut self, state: &State) -> Result<bool, ()> {
+        if self.sender.is_closed() { return Err(()); }
+        let user = state.access.browser_user(&self.identity).map_err(|_| ())?;
+        match &self.feed {
+            Feed::Inbox => {
+                let latest = inbox::cursor(state,&user).map_err(|_|())?;
+                if latest != self.cursor {
+                    self.send(&format!("inbox.{}",latest),"refresh",latest)?;
+                }
+                Ok(false)
+            }
+            Feed::Log { owner, project, repo, run, attempt } => {
+                let current = state.access.browser_repo(&self.identity, owner, project).map_err(|_| ())?;
+                if current.id != *repo { return Err(()); }
+                let (chunk, done) = state.actions.log_event(user.id,*repo,*run,*attempt,self.cursor).map_err(|_|())?;
+                if !chunk.is_empty() {
+                    let end = self.cursor + chunk.len() as i64;
+                    let id = format!("{}.{}.{}",run,attempt,end);
+                    // JSON preserves literal CR, LF and all Unicode byte offsets.
+                    // Oversized legacy chunks resume on the regular paging route.
+                    if chunk.len() > forge_actions::CHUNK_BYTES { return self.fallback(); }
+                    let data = fang::quote_json_string(chunk.as_bytes()).map_err(|_|())?;
+                    return self.send(&id, std::str::from_utf8(&data).map_err(|_|())?, end);
+                }
+                if done {
+                    match self.sender.send_data("done") {
+                        Err(EventError::Full | EventError::Busy) => (),
+                        _ => return Err(()),
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    fn tick(&mut self, state: &State) -> bool {
+        if self.sender.is_closed() { return false; }
+        self.quiet += 1;
+        if self.quiet >= 24 {
+            if self.sender.send_data("ping").is_ok() { self.quiet = 0; }
+        }
+        if matches!(&self.feed, Feed::Inbox) && self.quiet % 6 != 1 { return true; }
+        for _ in 0..4 {
+            match self.poll(state) { Ok(true) => (), Ok(false) => break, Err(()) => return false }
+        }
+        true
+    }
+}
+
+struct Queue { pending: Vec<Subscription>, stop: bool }
+struct Hub { queue: Mutex<Queue>, wake: Condvar }
+pub(crate) struct Events { hub: Arc<Hub>, worker: JoinHandle<()> }
+
+impl Events {
+    pub fn shutdown(self) {
+        self.hub.queue.lock().unwrap().stop = true;
+        self.hub.wake.notify_all();
+        let _ = self.worker.join();
+    }
+}
+
+fn coordinate(state: Arc<State>, hub: Arc<Hub>) {
+    let mut active = Vec::new();
+    loop {
+        {
+            let mut queue = hub.queue.lock().unwrap();
+            while !queue.stop && active.is_empty() && queue.pending.is_empty() {
+                queue = hub.wake.wait(queue).unwrap();
+            }
+            if queue.stop { return; }
+            active.append(&mut queue.pending);
+        }
+        let mut i=0;
+        while i<active.len() {
+            if active[i].tick(&state) { i+=1; } else { active.swap_remove(i); }
+        }
+        if !active.is_empty() { thread::sleep(Duration::from_millis(500)); }
+    }
+}
+
+struct Private<S>(S);
+impl<S: BinaryStream> BinaryStream for Private<S> {
+    fn headers(&mut self, h: &mut BinaryHeaders) -> Result<(),Error> {
+        self.0.headers(h)?;
+        h.add_header(b"Cache-Control",b"private, no-store").map_err(|_|Error::Internal)?;
+        h.add_header(b"X-Accel-Buffering",b"no").map_err(|_|Error::Internal)
+    }
+    fn reply(&mut self) -> Result<BinaryReply,Error> { self.0.reply() }
+    fn consume(&mut self, input:&[u8]) -> Result<BinaryProgress,Error> { self.0.consume(input) }
+    fn produce(&mut self, out:&mut [u8]) -> Result<BinaryProgress,Error> { self.0.produce(out) }
+}
+
+pub fn mount(router: &mut RouterBuilder, state: Arc<State>) -> io::Result<Events> {
+    let hub = Arc::new(Hub { queue: Mutex::new(Queue { pending: Vec::new(), stop:false }), wake: Condvar::new() });
+    let slots = PermitPool::new(CAPACITY).unwrap();
+    for (path,log) in [("/notifications/events",false),("/:owner/:project/actions/:number/events",true)] {
+        let shared=state.clone();
+        let inbox=hub.clone();
+        let capacity=slots.clone();
+        let limits=BodyLimits { bytes:1, time:Duration::from_secs(10) };
+        router.add_pattern_with_binary(b"GET",path.as_bytes(),limits,move |req,_,signal| {
+            let permit=capacity.try_acquire().ok_or(BUSY)?;
+            let (identity,feed,cursor)=subscribe(&shared,req,log)?;
+            let open=inbox.clone();
+            let limits=EventLimits { pending:4, event_bytes:16384, idle:Duration::from_secs(35),
+                lifetime:Duration::from_secs(1800) };
+            ReadyEvents::new(req,signal,limits,move |sender| {
+                let mut queue=open.queue.try_lock().map_err(|_|BUSY)?;
+                if queue.stop { return Err(BUSY); }
+                queue.pending.push(Subscription { sender,identity,feed,cursor,quiet:0,_permit:permit });
+                drop(queue);
+                open.wake.notify_one();
+                Ok(())
+            }).map(Private)
+        },&[]).map_err(invalid)?;
+    }
+    let shared=hub.clone();
+    let worker=thread::Builder::new().spawn(move || coordinate(state,shared))?;
+    Ok(Events { hub, worker })
+}

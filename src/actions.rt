@@ -770,12 +770,45 @@ const LOG_SCRIPT:&str=r#"
   const live=document.currentScript.dataset.live==='true';
   const links=[...document.querySelectorAll('[data-log-attempt]')], log=document.querySelector('#rf-log');
   if(!log||!links.length)return;
-  let generation=0, timer;
+  let generation=0, timer, source;
+  addEventListener('pagehide',()=>{clearTimeout(timer);source?.close();});
+  addEventListener('pageshow',e=>{if(e.persisted)show(links.find(a=>a.getAttribute('aria-current')==='true')||links.at(-1));});
   function show(link) {
-    clearTimeout(timer);
+    clearTimeout(timer);source?.close();
     const id=++generation, url=new URL(link.href);
     for(const a of links)a.setAttribute('aria-current',String(a===link));
-    let offset=0;
+    let offset=0, stream=live && link===links.at(-1) && !!window.EventSource;
+    function append(text,bytes){
+      if(!offset)log.textContent='';
+      offset+=bytes;
+      if(log.textContent.length+text.length>524288)log.textContent=log.textContent.slice(-262144);
+      log.append(document.createTextNode(text));
+    }
+    function follow(){
+      const feed=new URL(url.pathname+'/events',url);
+      feed.searchParams.set('attempt',url.searchParams.get('log'));
+      feed.searchParams.set('offset',String(offset));
+      const events=source=new EventSource(feed);
+      function fallback(){
+        events.close();stream=false;
+        if(id===generation)timer=setTimeout(read,250);
+      }
+      events.onmessage=e=>{
+        if(id!==generation||!log.isConnected){events.close();return;}
+        if(e.data==='ping')return;
+        if(e.data==='done'){events.close();location.reload();return;}
+        if(e.data==='fallback'){fallback();return;}
+        try{
+          const text=JSON.parse(e.data), next=Number(e.lastEventId.split('.').at(-1));
+          const size=new TextEncoder().encode(text).length;
+          if(typeof text!=='string'||next!==offset+size){fallback();return;}
+          append(text,size);
+        }catch{fallback();}
+      };
+      // EventSource handles transient errors and Last-Event-ID. A permanent
+      // refusal (capacity, old server, proxy) falls back to bounded pages.
+      events.onerror=()=>{if(events.readyState===EventSource.CLOSED)fallback();};
+    }
     async function read(){
       if(id!==generation||!log.isConnected)return;
       url.searchParams.set('offset',String(offset));
@@ -785,12 +818,11 @@ const LOG_SCRIPT:&str=r#"
         const bytes=await res.arrayBuffer();
         if(id!==generation||!log.isConnected)return;
         const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
-        if(!offset)log.textContent='';
+        append(text,bytes.byteLength);
         if(bytes.byteLength){
-          offset+=bytes.byteLength;
-          if(log.textContent.length+text.length>524288)log.textContent=log.textContent.slice(-262144);
-          log.append(document.createTextNode(text));
           timer=setTimeout(read,0);
+        } else if(stream){
+          follow();
         } else if(live&&link===links.at(-1)){
           const page=await fetch(location.href,{cache:'no-store',redirect:'error'});
           if(!page.ok)return;

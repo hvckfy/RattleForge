@@ -166,6 +166,12 @@ impl Access {
         Ok(BrowserIdentity(lookup(&self.sessions, session.as_bytes())?))
     }
 
+    /// Revalidate the session without retaining a bearer cookie in a subscription.
+    pub fn browser_user(&self, identity: &BrowserIdentity) -> Result<User, Error> {
+        let rows = self.query(crate::SESSION_USER, &[Value::Blob(identity.0.to_vec())])?;
+        crate::user_row(one(&rows)?)
+    }
+
     pub fn browser_repo(&self, identity: &BrowserIdentity, owner: &str, name: &str) -> Result<Repo, Error> {
         if !crate::valid_project_path(owner, name) { return Err(Error::Denied); }
         let rows = self.query("SELECT v.id,v.owner,v.name,v.private,v.can_write

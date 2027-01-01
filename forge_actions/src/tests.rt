@@ -339,3 +339,50 @@ fn pipeline_keys_are_scoped_to_event_and_owner() {
     a.trigger_key(1,11,"api",true).unwrap();
     assert_eq!(a.trigger(&key,"api","{}"),Err(Error::Denied));
 }
+
+#[test]
+fn upgrade_and_rollback_preserve_the_live_attempt_and_log_cursor() {
+    let a = fixture();
+    let token = register(&a, "reopen", 1);
+    let id = enqueue(&a);
+    let job = a.claim(&token).unwrap().unwrap();
+    let runner = a.runners(1,11).unwrap()[0].id;
+    let chunk = "build\r\nПривет";
+    a.append_log(&token,id,1,0,chunk).unwrap();
+    {
+        let mut db = a.db.lock().unwrap();
+        {
+            // Simulate an application transaction that fails after completing
+            // the Fang job but before updating the run record.
+            let mut tx = db.transaction().unwrap();
+            crate::queue::finish(&mut tx,id,job.attempt,runner,true).unwrap();
+        }
+        assert_eq!(db.query("SELECT run FROM rf_attempt_jobs",&[]).unwrap().len(),1);
+        // An older binary has kept rf_runs alive across the internal expiry.
+        db.execute("UPDATE fang_jobs SET deadline=unixepoch()-1",&[]).unwrap();
+        crate::queue::install(&mut db).unwrap();
+        assert!(db.query("SELECT run FROM rf_attempt_jobs",&[]).unwrap().is_empty());
+    }
+    assert!(a.claim(&token).unwrap().is_none());
+    a.heartbeat(&token,id,1).unwrap();
+    assert_eq!(a.log_event(1,11,id,1,0).unwrap(),(chunk.to_string(),false));
+    assert!(a.log_event(1,11,id,1,1).is_err());
+    assert!(a.log_event(1,12,id,1,0).is_err());
+    a.finish(&token,id,1,true).unwrap();
+    assert_eq!(a.log_event(1,11,id,1,chunk.len() as i64).unwrap(),(String::new(),true));
+    assert!(a.db.lock().unwrap().query("SELECT id FROM fang_jobs",&[]).unwrap().is_empty());
+}
+
+#[test]
+fn cancelling_live_attempt_withdraws_both_grants() {
+    let a = fixture();
+    let token = register(&a,"withdraw",1);
+    let id = enqueue(&a);
+    a.claim(&token).unwrap().unwrap();
+    a.cancel_active(1,11,id).unwrap();
+    assert!(a.heartbeat(&token,id,1).is_err());
+    assert!(a.finish(&token,id,1,true).is_err());
+    let mut db = a.db.lock().unwrap();
+    assert!(db.query("SELECT id FROM fang_jobs",&[]).unwrap().is_empty());
+    assert!(db.query("SELECT job FROM rf_attempt_jobs",&[]).unwrap().is_empty());
+}

@@ -34,11 +34,13 @@ pub fn install(db: &mut Connection) -> Result<(), Error> {
 // Cancellation can originate in the independent scheduler or an SQL trigger.
 // The live view withdraws authority immediately. Release capacity before
 // issuing another grant, even after a crash, rollback or project deletion.
-fn reclaim(tx: &mut Transaction<'_>) -> Result<(), Error> {
+pub(crate) fn reclaim(tx: &mut Transaction<'_>) -> Result<(), Error> {
     jobs::recover(tx).map_err(failure)?;
     let stale = tx.query("SELECT a.job FROM rf_attempt_jobs a WHERE NOT EXISTS(
         SELECT 1 FROM rf_live_leases l WHERE l.id=a.run AND l.runner_id=a.runner
-        AND l.attempt=a.attempt)", &[])?;
+        AND l.attempt=a.attempt) OR NOT EXISTS(
+        SELECT 1 FROM fang_jobs j WHERE j.id=a.job AND j.state='leased'
+        AND j.worker=a.runner AND j.attempt=1)", &[])?;
     for row in &stale {
         let [I(id)] = row.as_slice() else { return Err(Error::Database); };
         match jobs::cancel(tx, *id) {

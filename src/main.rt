@@ -36,6 +36,7 @@ mod i18n;
 
 mod routes;
 mod browsing;
+mod live;
 use routes::App;
 use fang::{ReferrerPolicy, RouterBuilder, ServerConfig, ReadyHttpConfig};
 use std::net::TcpListener;
@@ -169,6 +170,7 @@ fn run() -> io::Result<()> {
     let git_workers = state.git_transfers.mount(&mut app.0, state.access.clone(), &state.root, web::session)?;
     let file_workers = storage::mount(&mut app.0, state.clone())?;
     let browse_workers = browsing::mount(&mut app.0, state.clone())?;
+    let events = live::mount(&mut app.0, state.clone())?;
     actions::mount(&mut app, state.clone())?;
     automation::mount(&mut app,state.clone())?;
     releases::mount(&mut app,state.clone())?;
@@ -186,6 +188,7 @@ fn run() -> io::Result<()> {
         })
     };
     drop(router);
+    events.shutdown();
     browse_workers.shutdown();
     file_workers.shutdown();
     git_workers.shutdown();

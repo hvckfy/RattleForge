@@ -174,7 +174,7 @@ def running(binary, root, password):
             except ConnectionRefusedError:
                 check(time.monotonic() < deadline, "Server did not start")
                 time.sleep(0.05)
-        yield
+        yield process.pid
         check(process.poll() is None, "Server exited during the fixture")
     finally:
         if process.poll() is None:
@@ -546,7 +546,7 @@ def review(owner, member, root):
     owner.request(project_target(pulls, generation), {"title": "No changes", "head": "feature/empty", "base": "main"}, status=409)
 
 
-def actions(owner, member, root):
+def actions(owner, member, root, server_pid):
     runners = PRIVATE + "/runners"
     runs = PRIVATE + "/actions"
     generation = project_generation(owner)
@@ -602,11 +602,9 @@ def actions(owner, member, root):
     owner.request(project_target(runs + "/2", generation), {}, redirect=runs + "/2")
     check("Отменён" in member.request(runs + "/2"), "Second queued run did not stay cancelled")
     lease = "?id=1&attempt=1"
-    runner_post("heartbeat" + lease, 204, token)
-    chunk = "Сборка <demo>\n".encode()
-    runner_post("log" + lease + "&offset=0", 204, token, chunk)
-    runner_post("log" + lease + f"&offset={len(chunk)}", 204, token, b"Done")
-    runner_post("finish" + lease + "&success=1", 204, token)
+    from live_cases import run_logs, notifications
+    notifications(lambda: HTTPConnection(*ADDRESS, timeout=8), owner.cookie, lambda: owner.request(runs))
+    run_logs(ADDRESS, owner.cookie, runs, runner_post, token, lease, "Сборка <demo>\n".encode())
     check(next(cycle, "done") == "done", "Controller cycle did not finish")
     runner_post("claim", 204, token)
     page = member.request(runs + "/1")
@@ -691,7 +689,7 @@ def actions(owner, member, root):
                 from automation_cases import check_automation
                 check_automation(owner, post_runs, db, root, pair["token"])
                 from files_cases import check_files
-                check_files(owner, member, post_runs, db, root, pair["token"])
+                check_files(owner, member, post_runs, db, root, pair["token"], server_pid)
                 owner.request(post_runs,{"op":"disable"},redirect=runs)
                 tick(db,root)
             finally:
@@ -914,7 +912,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rattleforge-smoke-") as directory:
         root = Path(directory).resolve()
         password = secrets.token_hex(18)
-        with running(binary, root, password):
+        with running(binary, root, password) as server_pid:
             owner, member = accounts(password)
             git_settings(owner, member)
             projects(owner, member, root)
@@ -929,7 +927,7 @@ def main():
             activity(member, 0)
             discussion(owner, member)
             review(owner, member, root)
-            actions(owner, member, root)
+            actions(owner, member, root, server_pid)
             mcp(owner, member)
             workspace(owner, root)
             from history_cases import check_history
