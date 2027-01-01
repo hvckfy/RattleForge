@@ -1,5 +1,10 @@
 # RattleForge vs Forgejo 17.0.5
 
+These historical numbers apply to the listed alpha builds. For the Fang
+0.2.1 development branch, [measure worker contention](../bench/workers/README.md)
+separately and repeat the [Forgejo procedure](../bench/forgejo/README.md)
+before drawing performance conclusions.
+
 In [alpha.11](https://github.com/hvckfy/RattleForge/actions/runs/52407195635/job/162120817412),
 32 clients read a private repository and posted eight comments per 1,024 operations.
 RattleForge delivered **442.20 operations/s** and Forgejo **56.18**. The median

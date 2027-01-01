@@ -59,10 +59,36 @@ Three sections of **Repository settings** control Actions.
   Disabling explanations removes stored decisions. Events before the first
   policy snapshot and updates missed between polls have no explanation.
 
-For installation, [upgrading from alpha.11](../ci/README.md#upgrade-from-alpha11),
+For installation, [upgrading from earlier alphas](../ci/README.md#upgrade-from-earlier-alphas),
 trigger matching and runner limits, see the [scheduler reference](../ci/README.md).
 The same scheduler drives [issue transitions](boards.md) for linked branches
 and PRs. Board configuration stays separate from `.rattleforge/ci.yml`.
+
+## Runner leases and logs
+
+Each claim reserves one runner slot for a **90-second lease**. Matching
+still checks the label, repository access, runner scope, capacity and job
+requirements. A worker must renew the lease during a long build. The
+runner ID and attempt number bind heartbeats, log writes and completion
+to that attempt. A cancelled or expired grant cannot finish a run.
+
+The server uses Fang Jobs with SQLite for up to 1,024 leased jobs. One Fang
+job represents one eligible attempt. Claims and renewals store the same
+deadline in `rf_runs` within the transaction. RattleForge controls retries
+(up to three attempts per run) and checks grants again before assignment.
+Fang never retries an attempt independently. See the [upgrade and rollback
+notes](../deploy/server/README.md#secrets-job-leases-and-rollback) before
+switching executables on a populated database.
+
+Workers append up to 8 KiB per chunk and 64 MiB per attempt. A short
+preview can omit earlier output. Open the run for [live logs](web-interface.md#live-updates)
+or read [log pages](automation.md#calling-the-api) by byte offset.
+
+Protected jobs normally send no output. Enabling masked output requires
+`RF_ALLOW_MASKED_LOGS=1` on the server and an approved Shell profile with
+`masked_logs` enabled on a trusted runner started with `--allow-secrets`.
+[Masking limits](../runner/NATIVE.md) still apply. Jobs with a release
+credential suppress output.
 
 ## Compare performance
 

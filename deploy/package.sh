@@ -19,7 +19,7 @@ install -m0644 ci/{planner.py,scheduler.py,board.py,housekeeping.py,vm_controlle
 # Keep documentation links usable from the extracted archive, including
 # protocol references, benchmark data and runner installation instructions.
 cp --parents README.md MODULE.bazel forge_{git,git_http,pull,ssh}/README.md \
-  docs/forgejo-comparison.{md,csv} docs/design/*.html bench/forgejo/{README,KANBAN}.md \
+  docs/forgejo-comparison.{md,csv} docs/design/*.html bench/forgejo/{README,KANBAN}.md bench/workers/README.md \
   deploy/runner/README.md runner/{README,LINUX,NATIVE}.md "$stage/$server/"
 mkdir -p "$stage/$server/docs/licenses"
 cp docs/{actions,runner-power,automation,boards,ci-files,git-transport,history,mcp,web-interface}.md "$stage/$server/docs/"

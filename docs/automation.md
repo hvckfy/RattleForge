@@ -1,6 +1,6 @@
 # Repository automation API
 
-A repository owner can issue an `automation` key under **Actions → Settings**.
+A repository owner can issue an `automation` key under **Settings → Actions**.
 Copy the value once and send it as an HTTP `Authorization: Bearer …` header
 over HTTPS. Issuing another automation key replaces the previous one.
 Revocation and repository transfer invalidate the key. It is scoped to one
@@ -67,7 +67,8 @@ For logs, start with offset zero. Use the response's `X-Next-Offset` as
 the next request's offset. A page contains up to eight complete chunks.
 An empty page means there is no more output **yet**. If the run is still
 active, wait before polling again. On a new attempt reset the cursor to
-zero. Offsets count encoded bytes, including newlines, not characters.
+zero. Offsets count UTF-8 bytes, including newlines. The browser has a
+separate session-authenticated [live feed](web-interface.md#live-updates).
 
 ## Mutations
 

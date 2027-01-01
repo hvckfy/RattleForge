@@ -35,6 +35,9 @@ The plus signs create the selected ref without overwriting an existing name.
 
 Choose **ZIP** or **tar.gz** beside the snapshot tabs to download the
 selected revision under `source-<short SHA>/`. Git archive attributes apply.
+[Snapshot downloads](git-transport.md) stream from the selected commit and
+share the Git HTTP transfer pool. If a browser reports an interrupted
+download, retry the same commit once capacity is available.
 
 For a working copy with Git history, open **Clone** using the download arrow
 beside the repository name. It shows the repository remotes even while

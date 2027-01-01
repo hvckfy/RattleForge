@@ -75,15 +75,41 @@ The separate `/activity` report lets you query by author email without
 changing your calendar.
 
 **Notifications** shows up to 100 recent mentions and replies to your issues
-and pull requests, subject to current project permissions. The inbox and
-active job pages refresh every 15 seconds when visible and idle.
+and pull requests, subject to current project permissions. The inbox
+refreshes when the newest visible notification changes.
+
+## Live updates
+
+The inbox and active job logs use server-sent events (SSE) in browsers with
+`EventSource`. The server rechecks the signed-in user and applicable project
+permissions while streaming. The inbox waits for a visible page with no
+focused control or selected text before refreshing. A job page loads the
+existing output first, then follows the latest active attempt. It keeps a
+bounded tail on screen. Use [log paging](automation.md#calling-the-api) for
+the full stored output.
+
+| Browser GET | Cursor and data |
+| --- | --- |
+| `/notifications/events?offset=N` | `inbox.N` identifies the latest visible notification. A change sends `refresh`. |
+| `/<owner>/<project>/actions/<number>/events?attempt=A&offset=B` | `<number>.A.B` tracks the next UTF-8 byte offset in that attempt. Data is a JSON string containing the new output. |
+
+Reconnects use `Last-Event-ID` in preference to the initial query offset.
+A quiet stream sends `ping` roughly every 12 seconds. The log sends `done`
+at completion or `fallback` if a chunk cannot fit an event. Browsers without
+SSE or with a permanent stream failure check the inbox every 15 seconds
+and active logs about every 2.5 seconds after catching up.
+
+The two feeds share 12 subscription slots. Each subscription queues at
+most four events of up to 16 KiB each, with a 35-second idle limit and
+a 30-minute lifetime. Disable response buffering at the
+[reverse proxy](../deploy/server/README.md#limits-and-reverse-proxy).
 
 ## Browse and edit code
 
 - Open **Code**. The download arrow beside the repository name opens **Clone**
   with both SSH and HTTPS addresses. Add an Ed25519 public key in account
   **Settings → SSH keys**, or use your username and the Git token from
-  **Settings → HTTPS token** for HTTPS.
+  **Settings → HTTPS tokens** for HTTPS.
 - Pick a branch beside **Files** and **History**. Switching branches keeps the
   current path. If it is missing, choose **Files** to return to the root.
   Select any directory in the breadcrumb to move up.
