@@ -40,7 +40,17 @@ fn input_checks() {
 }
 
 fn snapshot(repo: &str, first: &str, tip: &str) {
-    let heads = branches(repo).unwrap();
+    let reader = forge_git::Reader::open(repo).unwrap();
+    assert_eq!(reader.default_branch().unwrap().as_str(), "main");
+    let heads = reader.branches().unwrap();
+    let tags = forge_git::tags(repo).unwrap();
+    let (annotated, commit) = forge_git::tag_revision(repo, "main").unwrap();
+    assert_ne!(annotated.as_str(), first);
+    assert_eq!(commit.unwrap().as_str(), first);
+    assert!(tags.iter().any(|tag| tag.name == "main" && tag.oid == annotated));
+    assert_eq!(forge_git::resolve_tag(repo, "tag-only").unwrap().as_str(), first);
+    assert_eq!(forge_git::tag_revision(repo, "blob-tag").unwrap().1, None);
+    assert_eq!(forge_git::resolve_tag(repo, "blob-tag"), Err(Error::Git));
     assert_eq!(heads.len(), 2);
     assert_eq!(heads[0].name.as_str(), "feature/one");
     assert_eq!(heads[0].oid.as_str(), first);
@@ -60,7 +70,8 @@ fn snapshot(repo: &str, first: &str, tip: &str) {
     assert_eq!(history[0].timestamp, 1700000000);
     assert_eq!(history[0].subject.as_str(), "Second commit");
     assert_eq!(history[1].subject.as_str(), "First commit");
-    let root = tree(repo, tip, "").unwrap();
+    let root = reader.tree(tip, "").unwrap();
+    assert_eq!(reader.readme_from(tip, &root).unwrap().unwrap().as_slice(), b"# Version 2\n");
     assert!(root.iter().any(|e| e.name.as_str() == "docs" && e.kind.as_str() == "tree"
         && e.mode.as_str() == "040000" && e.oid.len() == tip.len()));
     let docs = tree(repo, tip, "docs").unwrap();
@@ -86,6 +97,11 @@ fn pull_request(repo: &str) {
     let other = resolve(repo, "other").unwrap();
     let empty = resolve(repo, "empty").unwrap();
     let large = resolve(repo, "large").unwrap();
+    if base.len() == 64 {
+        assert_eq!(tree(repo, &base[..40], ""), Err(Error::InvalidInput));
+        assert_eq!(log(repo, &base[..40], 1), Err(Error::InvalidInput));
+        assert_eq!(blob(repo, &base[..40], "file"), Err(Error::InvalidInput));
+    }
     let patch = diff(repo, &base, &head).unwrap();
     let orphan=std::env::args().nth(3).unwrap();
     assert!(forge_git::visible_commit(repo,&orphan).is_err());
@@ -144,6 +160,7 @@ fn main() {
         "init" => {
             init_bare(&repo, "main").unwrap();
             assert!(branches(&repo).unwrap().is_empty());
+            assert_eq!(forge_git::default_branch(&repo).unwrap().as_str(), "main");
             assert_eq!(activity(&repo, EMAIL, 20000).unwrap(), vec![0i64; 84]);
             init_bare(&repo, "main").unwrap();
             assert_eq!(init_bare(&repo, "other"), Err(Error::InvalidInput));

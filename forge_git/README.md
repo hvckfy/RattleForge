@@ -15,6 +15,25 @@ The tree root is `""`. Names, authors and subjects must be UTF-8. Blob and
 README contents are raw bytes. A symlink blob contains the target string.
 The README search considers only regular files in the root.
 
+## Package-backed reads
+
+The root module pins `rattle_git` 0.1.0 from the Fang 0.2.1 checkout and
+`rattle_process` 0.2.0. The package checks bare storage and object format,
+reads symbolic HEAD, resolves branches, captures and peels tags, and reads
+commit lists, trees and blobs. It also checks ancestry and generates
+complete patches. A Git object ID must have the width of the repository,
+including in SHA-256 repositories where a 40-character prefix could be
+ambiguous. A truncated patch maps to `Error::Limit`.
+
+`Reader` reuses a checked repository within one browser view. The README
+selector uses the displayed root entries. The service still selects a
+database ID, checks access and reachability, and enforces branch rules.
+It also retains Git's message formatting and specialized history views,
+push attribution and all writes. In particular, branch creation and
+deletion, edits and merges still use their original locked ref checks.
+Opening a reader performs an additional Git format check. No reader,
+branch tip or grant is cached across requests.
+
 [Code history and review](../docs/history.md) covers the user-facing views.
 Call `visible_commit` before using an externally supplied full SHA with low-level
 plumbing. The snapshot helpers verify reachability against branches and tags.

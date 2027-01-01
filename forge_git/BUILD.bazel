@@ -4,6 +4,7 @@ rattle_library(
     name = "forge_git",
     deps = [
         "@rattle//library/std",
+        "@rattle_git//:rattle_git",
         "@rattle_process//:rattle_process",
     ],
     visibility = ["//visibility:public"],

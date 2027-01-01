@@ -4,43 +4,38 @@ use crate::{Error, MAX_LIST_BYTES, repository, valid_branch, valid_oid};
 use crate::process::{predicate, run, run_input};
 use rattle_process::{Command, Stdio};
 
-fn pair(repo: &str, base: &str, head: &str) -> Result<(), Error> {
+fn pair(base: &str, head: &str) -> Result<(), Error> {
     if !valid_oid(base) || !valid_oid(head) || base.len() != head.len() {
         return Err(Error::InvalidInput);
     }
-    // A forty-character prefix is still an abbreviation in SHA-256 storage.
-    let mut format = repository(repo)?;
-    format.arg(b"rev-parse").arg(b"--show-object-format");
-    let kind = run(&format, 16)?;
-    if (kind.as_slice() == b"sha1\n" && base.len() == 40)
-        || (kind.as_slice() == b"sha256\n" && base.len() == 64) {
-        return Ok(());
-    }
-    Err(Error::InvalidInput)
+    Ok(())
 }
 
-fn compare(repo: &str, base: &str, head: &str, quiet: bool) -> Result<Command, Error> {
+fn unchanged(repo: &str, base: &str, head: &str) -> Result<bool, Error> {
     let mut cmd = repository(repo)?;
     cmd.arg(b"diff").arg(b"--no-ext-diff").arg(b"--no-textconv")
-        .arg(b"--no-color").arg(b"--no-renames").arg(b"--ignore-submodules=none");
-    if quiet { cmd.arg(b"--quiet"); }
-    cmd.arg(base.as_bytes()).arg(head.as_bytes()).arg(b"--");
-    Ok(cmd)
-}
-
-/// Unified diff of the two supplied snapshots, bounded to 1 MiB.
-pub fn diff(repo: &str, base_oid: &str, head_oid: &str) -> Result<String, Error> {
-    pair(repo, base_oid, head_oid)?;
-    let cmd = compare(repo, base_oid, head_oid, false)?;
-    String::from_utf8(run(&cmd, MAX_LIST_BYTES)?).map_err(|_| Error::InvalidData)
-}
-
-/// Includes equality, like git merge-base --is-ancestor.
-pub fn is_ancestor(repo: &str, ancestor: &str, descendant: &str) -> Result<bool, Error> {
-    pair(repo, ancestor, descendant)?;
-    let mut cmd = repository(repo)?;
-    cmd.arg(b"merge-base").arg(b"--is-ancestor").arg(ancestor.as_bytes()).arg(descendant.as_bytes());
+        .arg(b"--no-color").arg(b"--no-renames").arg(b"--ignore-submodules=none")
+        .arg(b"--quiet").arg(base.as_bytes()).arg(head.as_bytes()).arg(b"--");
     predicate(&cmd)
+}
+
+pub(crate) fn patch_text(patch: rattle_git::Patch) -> Result<String, Error> {
+    match patch {
+        rattle_git::Patch::Complete(bytes) => String::from_utf8(bytes).map_err(|_| Error::InvalidData),
+        rattle_git::Patch::Truncated => Err(Error::Limit),
+    }
+}
+
+/// Validate the bare object format and both complete commit identities in
+/// the same child. Skip numstat and reject partial patches as before.
+pub fn diff(repo: &str, base: &str, head: &str) -> Result<String, Error> {
+    pair(base, head)?;
+    patch_text(rattle_git::Repository::patch_at(repo, None, base, head, MAX_LIST_BYTES)?)
+}
+
+pub fn is_ancestor(repo: &str, ancestor: &str, descendant: &str) -> Result<bool, Error> {
+    pair(ancestor, descendant)?;
+    Ok(rattle_git::Repository::open(repo)?.is_ancestor(ancestor, descendant)?)
 }
 
 /// Advance base_ref only if both branch tips still match the reviewed
@@ -52,7 +47,7 @@ pub fn merge(repo: &str, base_ref: &str, base_oid: &str, head_ref: &str, head_oi
         return Err(Error::InvalidInput);
     }
     if !is_ancestor(repo, base_oid, head_oid)? { return Err(Error::Git); }
-    if predicate(&compare(repo, base_oid, head_oid, true)?)? { return Err(Error::InvalidInput); }
+    if unchanged(repo, base_oid, head_oid)? { return Err(Error::InvalidInput); }
 
     advance(repo,base_ref,base_oid,head_ref,head_oid,head_oid)
 }
@@ -155,6 +150,6 @@ pub fn merge_as(repo:&str,base_ref:&str,base:&str,head_ref:&str,head:&str,method
         let tree=merged_tree(repo,base,head,"")?;
         write_commit(repo,&tree,base,if method=="merge"{head}else{""},title,"")?
     };
-    if predicate(&compare(repo,base,&result,true)?)? {return Err(Error::InvalidInput);}
+    if unchanged(repo,base,&result)? {return Err(Error::InvalidInput);}
     advance(repo,base_ref,base,head_ref,head,&result)
 }

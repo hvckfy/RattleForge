@@ -43,10 +43,13 @@ pub fn comparison_base(repo:&str,name:&str)->Result<String,Error>{
         return Ok(name.to_string());
     }
     if !valid_branch(name){return Err(Error::InvalidInput);}
-    if let Ok(oid)=crate::resolve(repo,name){return Ok(oid);}
-    let mut cmd=repository(repo)?;
-    cmd.arg(b"rev-parse").arg(b"--verify").arg(format!("refs/tags/{}^{{commit}}",name).as_bytes());
-    let oid=parse::line(&run(&cmd,65)?)?.to_string();
+    let read = rattle_git::Repository::open(repo)?;
+    match read.resolve(name) {
+        Ok(oid) => return Ok(oid),
+        Err(rattle_git::Error::Git) => (),
+        Err(error) => return Err(error.into()),
+    }
+    let oid = read.resolve_tag(name)?;
     visible_commit(repo,&oid)?;
     Ok(oid)
 }
@@ -73,12 +76,8 @@ pub fn revision_diff(repo:&str,oid:&str,base:&str)->Result<String,Error>{
         visible_commit(repo,base)?;
         return crate::diff(repo,base,oid);
     }
-    // Root commits need --root. Merge commits default to the first parent.
-    let mut cmd=repository(repo)?;
-    cmd.arg(b"show").arg(b"--format=").arg(b"--root").arg(b"--diff-merges=first-parent")
-        .arg(b"--patch").arg(b"--no-ext-diff").arg(b"--no-textconv").arg(b"--no-color")
-        .arg(b"--no-renames").arg(oid.as_bytes()).arg(b"--");
-    String::from_utf8(run(&cmd,MAX_LIST_BYTES)?).map_err(|_|Error::InvalidData)
+    let read = rattle_git::Repository::open(repo)?;
+    crate::pull::patch_text(read.commit_patch(oid, MAX_LIST_BYTES)?)
 }
 
 pub fn archive(repo:&str,oid:&str,format:&str)->Result<Vec<u8>,Error>{

@@ -128,7 +128,9 @@ def fixture(base):
     git(work, "add", "--all")
     git(work, "commit", "-m", "Second commit", "-m", "Body on\nmore than one line")
     tip = git(work, "rev-parse", "HEAD")
-    git(work, "push", repo, "main", "feature/one", "refs/tags/tag-only")
+    git(work, "tag", "-a", "main", "-m", "Annotated tag", first)
+    git(work, "tag", "blob-tag", "HEAD:README")
+    git(work, "push", repo, "refs/heads/main", "feature/one", "refs/tags/*:refs/tags/*")
     git(repo, "replace", tip, first)
     probe("snapshot", root, first, tip)
 

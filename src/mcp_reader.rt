@@ -2,6 +2,7 @@
 //! never let a tool call choose a storage root, database path or command.
 //! Explicit revisions must be reachable through a current branch or tag.
 use fang::{JsonBuffer,JsonError,JsonLimits};
+use fang_mcp::Budget;
 use forge_access::{Access,McpAccountAuth,McpReadGrant,McpRepo};
 use forge_git as git;
 
@@ -75,51 +76,54 @@ fn safe_path(path:&str,allow_root:bool)->bool {
     path.len()<=1024 && !path.chars().any(|c|c.is_control()) && !path.contains('\\') && !path.contains(':') &&
         path.split('/').all(|c|!c.is_empty() && c!="." && c!=".." && !c.eq_ignore_ascii_case(".git"))
 }
-fn branch(store:&str,requested:&str)->Result<(String,String),ReadFault> {
-    let name=if requested.is_empty(){git::default_branch(store)?}else{requested.to_string()};
+fn checkpoint(budget:&Budget<'_>)->Result<(),ReadFault> {
+    if budget.stopped(){return Err(ReadFault::Unavailable);}
+    Ok(())
+}
+fn branch(store:&str,reader:&git::Reader<'_>,requested:&str,budget:&Budget<'_>)->Result<(String,String),ReadFault> {
+    let name=if requested.is_empty(){reader.default_branch()?}else{requested.to_string()};
     if name.len()>200 || (!git::valid_branch(&name) && !git::valid_oid(&name)){return Err(ReadFault::Invalid);}
+    checkpoint(budget)?;
     let oid=git::comparison_base(store,&name)?;
+    checkpoint(budget)?;
     Ok((name,oid))
 }
 fn branch_record(name:&str,oid:&str)->Result<JsonBuffer,ReadFault> {
     Ok(object()?.string(Some("branch"),name.as_bytes())?.string(Some("commit"),oid.as_bytes())?)
 }
-fn metadata(grant:&McpReadGrant,store:&str)->Result<JsonBuffer,ReadFault> {
-    let head=git::default_branch(store)?;
-    let all=git::branches(store)?;
+fn metadata(grant:&McpReadGrant,reader:&git::Reader<'_>,budget:&Budget<'_>)->Result<JsonBuffer,ReadFault> {
+    let head=reader.default_branch()?;
+    checkpoint(budget)?;
+    let all=reader.branches()?;
     let mut rows=repo_json(object()?,&grant.repo)?.string(Some("default_branch"),head.as_bytes())?
         .array(Some("branches"))?;
     for item in all.iter().take(MAX_TREE){rows=rows.string(None,item.name.as_bytes())?;}
     Ok(rows.end()?.boolean(Some("truncated"),all.len()>MAX_TREE)?)
 }
-fn tree(store:&str,requested:&str,path:&str)->Result<JsonBuffer,ReadFault> {
-    if !safe_path(path,true){return Err(ReadFault::Invalid);}
-    let (name,oid)=branch(store,requested)?;
-    let all=git::tree(store,&oid,path)?;
-    let mut rows=branch_record(&name,&oid)?.string(Some("path"),path.as_bytes())?.array(Some("entries"))?;
+fn tree(reader:&git::Reader<'_>,name:&str,oid:&str,path:&str)->Result<JsonBuffer,ReadFault> {
+    let all=reader.tree(oid,path)?;
+    let mut rows=branch_record(name,oid)?.string(Some("path"),path.as_bytes())?.array(Some("entries"))?;
     for item in all.iter().take(MAX_TREE){
         rows=rows.object(None)?.string(Some("name"),item.name.as_bytes())?.string(Some("kind"),item.kind.as_bytes())?
             .string(Some("mode"),item.mode.as_bytes())?.end()?;
     }
     Ok(rows.end()?.boolean(Some("truncated"),all.len()>MAX_TREE)?)
 }
-fn file(store:&str,requested:&str,path:&str)->Result<JsonBuffer,ReadFault> {
-    if !safe_path(path,false){return Err(ReadFault::Invalid);}
-    let (name,oid)=branch(store,requested)?;
+fn file(reader:&git::Reader<'_>,name:&str,oid:&str,path:&str,budget:&Budget<'_>)->Result<JsonBuffer,ReadFault> {
     let (parent,leaf)=path.rsplit_once('/').unwrap_or(("",path));
-    let all=git::tree(store,&oid,parent)?;
+    let all=reader.tree(oid,parent)?;
     let entry=all.iter().find(|e|e.name==leaf).ok_or(ReadFault::Missing)?;
     // Normal tracked text only. Never dereference a Git symlink, submodule,
     // or an object reached through a host file path.
     if entry.kind!="blob" || (entry.mode!="100644" && entry.mode!="100755"){return Err(ReadFault::Invalid);}
-    let text=git::blob(store,&oid,path)?;
+    checkpoint(budget)?;
+    let text=reader.blob(oid,path)?;
     if text.len()>MAX_TEXT || text.contains(&0) || std::str::from_utf8(&text).is_err(){return Err(ReadFault::Limit);}
-    Ok(branch_record(&name,&oid)?.string(Some("path"),path.as_bytes())?.string(Some("text"),&text)?)
+    Ok(branch_record(name,oid)?.string(Some("path"),path.as_bytes())?.string(Some("text"),&text)?)
 }
-fn commits(store:&str,requested:&str)->Result<JsonBuffer,ReadFault> {
-    let (name,oid)=branch(store,requested)?;
-    let all=git::log(store,&oid,PAGE+1)?;
-    let mut rows=branch_record(&name,&oid)?.array(Some("commits"))?;
+fn commits(reader:&git::Reader<'_>,name:&str,oid:&str)->Result<JsonBuffer,ReadFault> {
+    let all=reader.log(oid,PAGE+1)?;
+    let mut rows=branch_record(name,oid)?.array(Some("commits"))?;
     for c in all.iter().take(PAGE){
         rows=rows.object(None)?.string(Some("commit"),c.oid.as_bytes())?.string(Some("author"),c.author.as_bytes())?
             .string(Some("subject"),c.subject.as_bytes())?.integer(Some("timestamp"),c.timestamp)?.end()?;
@@ -156,18 +160,35 @@ fn issue(db:&str,grant:&McpReadGrant,number:i64)->Result<JsonBuffer,ReadFault> {
 
 /// Authorize the repository before work and recheck before returning data.
 pub fn read_repo(auth:&McpAccountAuth,a:&Access,server_root:&str,server_db:&str,
-    identity:crate::mcp::Identity,owner:&str,name:&str,request:RepoRead<'_>)->Result<Vec<u8>,ReadFault> {
+    identity:crate::mcp::Identity,owner:&str,name:&str,request:RepoRead<'_>,budget:&Budget<'_>)->Result<Vec<u8>,ReadFault> {
     let granted=auth.repo(a,identity,owner,name)?;
+    checkpoint(budget)?;
     let result=match request {
         RepoRead::Issues{before}=>issues(server_db,&granted,before),
         RepoRead::Issue{number}=>issue(server_db,&granted,number),
         other=>{
+            match &other {
+                RepoRead::Tree{path,..} if !safe_path(path,true)=>return Err(ReadFault::Invalid),
+                RepoRead::File{path,..} if !safe_path(path,false)=>return Err(ReadFault::Invalid),
+                _=>(),
+            }
             let store=git::repo_path(server_root,granted.repo.id)?;
+            let reader=git::Reader::open(&store)?;
+            checkpoint(budget)?;
             match other {
-                RepoRead::Metadata=>metadata(&granted,&store),
-                RepoRead::Tree{branch,path}=>tree(&store,branch,path),
-                RepoRead::File{branch,path}=>file(&store,branch,path),
-                RepoRead::Commits{branch}=>commits(&store,branch),
+                RepoRead::Metadata=>metadata(&granted,&reader,budget),
+                RepoRead::Tree{branch:target,path}=>{
+                    let (name,oid)=branch(&store,&reader,target,budget)?;
+                    tree(&reader,&name,&oid,path)
+                }
+                RepoRead::File{branch:target,path}=>{
+                    let (name,oid)=branch(&store,&reader,target,budget)?;
+                    file(&reader,&name,&oid,path,budget)
+                }
+                RepoRead::Commits{branch:target}=>{
+                    let (name,oid)=branch(&store,&reader,target,budget)?;
+                    commits(&reader,&name,&oid)
+                }
                 _=>Err(ReadFault::Invalid),
             }
         },

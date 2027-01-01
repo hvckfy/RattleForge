@@ -1,6 +1,6 @@
 //! Decode only complete records. A malformed record invalidates the response.
 
-use crate::{Branch, Commit, Entry, Error, MAX_BRANCHES, MAX_ENTRIES, validate};
+use crate::Error;
 
 pub(crate) struct Fields<'a> { pub(crate) rest: &'a [u8] }
 
@@ -17,65 +17,9 @@ pub(crate) fn text(bytes: &[u8]) -> Result<&str, Error> {
     std::str::from_utf8(bytes).map_err(|_| Error::InvalidData)
 }
 
-fn oid(bytes: &[u8]) -> Result<String, Error> {
-    if !validate::oid(bytes) { return Err(Error::InvalidData); }
-    Ok(text(bytes)?.to_string())
-}
-
 pub(crate) fn line(bytes: &[u8]) -> Result<&str, Error> {
     let mut fields = Fields { rest: bytes };
     let line = fields.take(b'\n')?;
     if line.is_empty() || !fields.rest.is_empty() { return Err(Error::InvalidData); }
     text(line)
-}
-
-pub(crate) fn branches(bytes: &[u8]) -> Result<Vec<Branch>, Error> {
-    let mut fields = Fields { rest: bytes };
-    let mut result = Vec::new();
-    while !fields.rest.is_empty() {
-        if result.len() >= MAX_BRANCHES { return Err(Error::Limit); }
-        let id = oid(fields.take(0)?)?;
-        let name = fields.take(b'\n')?;
-        if !validate::branch(name) { return Err(Error::InvalidData); }
-        result.push(Branch { oid: id, name: text(name)?.to_string() });
-    }
-    Ok(result)
-}
-
-pub(crate) fn commits(bytes: &[u8], limit: usize) -> Result<Vec<Commit>, Error> {
-    let mut fields = Fields { rest: bytes };
-    let mut result = Vec::new();
-    while !fields.rest.is_empty() {
-        if result.len() >= limit { return Err(Error::Limit); }
-        let id = oid(fields.take(0)?)?;
-        let timestamp = text(fields.take(0)?)?.parse::<i64>().map_err(|_| Error::InvalidData)?;
-        let author = text(fields.take(0)?)?.to_string();
-        let subject = text(fields.take(0)?)?.to_string();
-        result.push(Commit { oid: id, timestamp, author, subject });
-    }
-    Ok(result)
-}
-
-pub(crate) fn entries(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
-    let mut fields = Fields { rest: bytes };
-    let mut result = Vec::new();
-    while !fields.rest.is_empty() {
-        if result.len() >= MAX_ENTRIES { return Err(Error::Limit); }
-        let mode = fields.take(b' ')?;
-        let kind = fields.take(b' ')?;
-        let id = oid(fields.take(b'\t')?)?;
-        let name = fields.take(0)?;
-        if !(mode.len() == 6 && mode.iter().all(|b| *b >= b'0' && *b <= b'7'))
-            || !(kind == b"tree" || kind == b"blob" || kind == b"commit")
-            || !validate::relative(name) || name.contains(&b'/') {
-            return Err(Error::InvalidData);
-        }
-        result.push(Entry {
-            mode: text(mode)?.to_string(),
-            kind: text(kind)?.to_string(),
-            oid: id,
-            name: text(name)?.to_string(),
-        });
-    }
-    Ok(result)
 }

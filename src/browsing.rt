@@ -7,7 +7,8 @@ use fang_secrets::{Secret, Length};
 use fang_workers::{Executor, ExecutorConfig, JobContext, Submitter, Ticket};
 use std::io;
 use std::sync::{Arc, Mutex, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const POLICY: &str = "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self'; connect-src 'self'";
 type Output = Arc<Mutex<Option<Reply>>>;
@@ -21,9 +22,10 @@ pub(crate) struct Job {
     params: TextValues,
     signal: BinarySignal,
     output: Output,
+    stop: Arc<AtomicBool>,
 }
 
-fn render(state: &State, job: &Job) -> Reply {
+fn render(state: &State, job: &Job, deadline: Instant) -> Reply {
     let Some(secret) = &job.session else { return web::go("/login"); };
     let token = std::str::from_utf8(secret.bytes()).map_err(|_| Error::BadRequest)?;
     let user = match state.access.user(token) {
@@ -37,7 +39,7 @@ fn render(state: &State, job: &Job) -> Reply {
     })?;
     if job.signal.is_closed() { return Err(Error::ServiceUnavailable); }
     let v = Viewer { state, token, user, en: job.display.en, display: job.display };
-    let response = projects::browse(&v, &repo, &job.params, job.route)?;
+    let response = projects::browse(&v, &repo, &job.params, job.route, &job.stop, deadline)?;
     // The branch walk may take time. A logout, revocation or a recreated
     // repository must not disclose a result authorized before the walk.
     let current = state.access.repo(token, &job.owner, &job.project).map_err(|_| Error::NotFound)?;
@@ -50,11 +52,15 @@ struct Pending {
     submitter: Submitter<Job>,
     ticket: Option<Ticket<Job>>,
     output: Output,
+    stop: Arc<AtomicBool>,
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        if let Some(ticket) = self.ticket.take() { let _ = ticket.cancel(); }
+        if let Some(ticket) = self.ticket.take() {
+            self.stop.store(true, Ordering::Release);
+            let _ = ticket.cancel();
+        }
     }
 }
 
@@ -82,7 +88,7 @@ pub fn mount(router: &mut RouterBuilder, state: Arc<State>) -> io::Result<Execut
     let config = ExecutorConfig { workers: 4, max_queued: 12, max_cost: 16 };
     let workers = Executor::new(config, move |job: Job, context: &JobContext<'_>| {
         if context.is_cancelled() || job.signal.is_closed() { return; }
-        let reply = web::protect(render(&state, &job), job.display, POLICY);
+        let reply = web::protect(render(&state, &job, context.deadline()), job.display, POLICY);
         if job.signal.is_closed() { return; }
         if let Ok(mut slot) = job.output.lock() { *slot = Some(reply); }
         let _ = job.signal.notify();
@@ -92,11 +98,12 @@ pub fn mount(router: &mut RouterBuilder, state: Arc<State>) -> io::Result<Execut
         let limits = BodyLimits { bytes: 1, time: Duration::from_secs(30) };
         router.add_pattern_with_binary(b"GET", route.as_bytes(), limits, move |req, _, signal| {
             let output = Arc::new(Mutex::new(None));
+            let stop = Arc::new(AtomicBool::new(false));
             let session = Secret::copy_from(web::session(req)?.as_bytes(), Length::AtMost(256)).ok();
             let job = Job { route, owner: web::param(req,b"owner")?.to_string(),
                 project: web::param(req,b"project")?.to_string(), session, display: i18n::display(req),
-                params: req.query_values().map_err(|_| Error::BadRequest)?, signal, output: output.clone() };
-            Ok(Pending { job: Some(job), submitter: submitter.clone(), ticket: None, output })
+                params: req.query_values().map_err(|_| Error::BadRequest)?, signal, output: output.clone(), stop: stop.clone() };
+            Ok(Pending { job: Some(job), submitter: submitter.clone(), ticket: None, output, stop })
         }, &[]).map_err(invalid)?;
     }
     Ok(workers)
