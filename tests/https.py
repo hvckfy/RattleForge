@@ -3,7 +3,7 @@
 import argparse
 import base64
 from contextlib import closing
-from http.client import HTTPSConnection
+from http.client import HTTPSConnection, parse_headers
 from http.cookies import SimpleCookie
 from pathlib import Path
 import secrets
@@ -183,6 +183,27 @@ def exercise(root, server, origin, port, password):
     check("Notebook" not in page and "Workstation" in page, "Wrong token removed")
     discovery(spare_token, 401)
     discovery(owner_token, 200)
+
+    # HTTPSConnection normally consumes interim responses. Read the wire to
+    # check that a revoked token receives a final challenge before any 100.
+    for token, first in ((spare_token, 401), (owner_token, 100)):
+        auth = base64.b64encode(("alice:" + token).encode("ascii")).decode("ascii")
+        head = (f"POST {PRIVATE}.git/git-receive-pack HTTP/1.1\r\nHost: {HOST}:{port}\r\n"
+                f"Authorization: Basic {auth}\r\nExpect: 100-continue\r\nConnection: close\r\n"
+                "Content-Type: application/x-git-receive-pack-request\r\nContent-Length: 4\r\n\r\n")
+        with socket.create_connection((HOST, port), timeout=15) as wire:
+            with context.wrap_socket(wire, server_hostname=HOST) as tls, tls.makefile("rb") as source:
+                tls.sendall(head.encode("ascii"))
+                check(source.readline(1024).startswith(f"HTTP/1.1 {first} ".encode("ascii")),
+                      "Wrong TLS admission response")
+                fields = parse_headers(source)
+                if first == 401:
+                    check(fields.get_all("www-authenticate") == ['Basic realm="RattleForge"'],
+                          "Revoked TLS credential missing challenge")
+                else:
+                    tls.sendall(b"0000")
+                    check(source.readline(1024).startswith(b"HTTP/1.1 200 "), "Missing final TLS response")
+
     invitation = urlsplit(readonly_value(request("/users", {})))
     check(invitation.path == "/register", "Missing registration link")
     owner_cookie = headers.pop("Cookie")

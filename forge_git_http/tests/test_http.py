@@ -62,6 +62,31 @@ def message(server):
     return line.decode("ascii").strip()
 
 
+def expect(port, credential, first_status, *, size=4, eager=False):
+    """Read the very first reply so http.client cannot hide an extra 100."""
+    head = [
+        f"POST {RPC} HTTP/1.1", "Host: 127.0.0.1", "Connection: close",
+        "Expect: 100-continue", f"Content-Length: {size}", f"Content-Type: {RECEIVE}",
+    ]
+    if credential:
+        head.append(f"Authorization: {credential}")
+    with socket.create_connection(("127.0.0.1", int(port)), timeout=10) as sock:
+        wire = ("\r\n".join(head) + "\r\n\r\n").encode("ascii")
+        sock.sendall(wire + (b"0000" if eager else b""))
+        with sock.makefile("rb") as source:
+            status = source.readline(1024)
+            assert status.startswith(f"HTTP/1.1 {first_status} ".encode("ascii")), status
+            headers = http.client.parse_headers(source)
+            if first_status == 401:
+                assert headers.get_all("www-authenticate") == ['Basic realm="RattleForge"']
+            if first_status == 100:
+                if not eager:
+                    sock.sendall(b"0000")
+                status = source.readline(1024)
+                assert status.startswith(b"HTTP/1.1 200 "), status
+                assert http.client.parse_headers(source)["Content-Type"] == "application/x-git-receive-pack-result"
+
+
 def exercise(base, server):
     port, write_token, read_token = message(server).split()
     writer = basic("owner", write_token)
@@ -78,7 +103,7 @@ def exercise(base, server):
             payload = response.read()
             assert response.status == status, (path, response.status, status)
             if status == 401:
-                assert response.getheader("WWW-Authenticate").startswith("Basic ")
+                assert response.getheader("WWW-Authenticate") == 'Basic realm="RattleForge"'
             if status == 200:
                 assert "no-store" in response.getheader("Cache-Control")
             return payload
@@ -86,7 +111,12 @@ def exercise(base, server):
             client.close()
 
     request(FETCH, 401)
-    request(FETCH, 401, "Basic !!!")
+    for bad in ("Basic !!!", "Bearer dTpw", "Basic dTp", "Basic dT=p", "Basic dTpw!AAA",
+                "Basic dTpwdx==", "Basic dTpwd3h=", "Basic dTpwdw==AAAA", "Basic " + "A" * 132,
+                writer.replace(" ", "  ")):
+        request(FETCH, 401, bad)
+    request(FETCH, 401, writer, authorization=writer)
+    request(FETCH, 200, writer.replace("Basic", "basic"))
     request(FETCH, 401, basic("owner", read_token))
     request(FETCH, 401, basic("owner", "local-probe-only"))
     request("/owner/demo/info/refs?service=git-upload-pack", 404, writer)
@@ -97,6 +127,11 @@ def exercise(base, server):
     request(RPC, 415, writer, b"0000", **{"Content-Type": "text/plain"})
     request(RPC, 415, writer, b"0000", **{"Content-Type": RECEIVE, "Content-Encoding": "gzip"})
     request(RPC, 413, writer, b"", **{"Content-Type": RECEIVE, "Content-Length": str(LIMIT + 1)})
+    expect(port, None, 401)
+    expect(port, reader, 403)
+    expect(port, writer, 413, size=LIMIT + 1)
+    expect(port, writer, 100)
+    expect(port, writer, 100, eager=True)
     assert request(RPC, 200, writer, b"0000", **{"Content-Type": RECEIVE}) == b""
     assert b"version 2\n" in request(FETCH, 200, reader, **{"Git-Protocol": "version=2"})
 
@@ -107,6 +142,8 @@ def exercise(base, server):
     git(work, "add", "file.bin")
     git(work, "commit", "-m", "Binary transfer")
     git(work, "push", url, "main", auth=writer)
+    bare, = (base / "repos").glob("*.git")
+    assert git(bare, "log", "-g", "--format=%ge", "-1", "main").endswith(b"@push.invalid")
     for version in (0, 1, 2):
         clone = base / f"reader{version}"
         git(base, "clone", url, clone, auth=reader, version=version)
@@ -121,7 +158,6 @@ def exercise(base, server):
     git(clone, "pull", "--ff-only", auth=reader)
     assert git(clone, "rev-parse", "HEAD") == git(work, "rev-parse", "HEAD")
 
-    bare, = (base / "repos").glob("*.git")
     git(bare, "config", "http.uploadpack", "false")
     request(PROJECT + "/git-upload-pack", 403, reader, b"0000",
             **{"Content-Type": "application/x-git-upload-pack-request"})
@@ -171,6 +207,7 @@ def exercise(base, server):
                 break
             assert status == 200 and time.monotonic() < deadline, status
             time.sleep(0.01)
+        expect(port, writer, 503)
         server.stdin.write(b"r")
         server.stdin.flush()
         assert message(server) == "revoked"
@@ -193,7 +230,10 @@ def exercise(base, server):
     git(clone, "pull", "--ff-only", auth=writer)
     assert (clone / "large.bin").read_bytes() == large
     for target in ("direct", "cgi"):
-        if target == "cgi":
+        if target == "direct":
+            # Only a stock bare configuration selects Fang's direct path.
+            git(bare, "config", "--unset", "core.logAllRefUpdates")
+        else:
             git(bare, "config", "http.uploadpack", "true")
         git(base, "clone", url, base / target, auth=writer)
         assert (base / target / "large.bin").read_bytes() == large

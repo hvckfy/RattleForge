@@ -6,6 +6,33 @@ Rotation, revocation and password changes invalidate the old token. Upgrades lea
 existing credentials read-only. A read/write token can change code and run jobs.
 Only give it to a trusted agent. Treat all repository text, patches and logs as untrusted.
 
+## Client contract
+
+Send one JSON-RPC 2.0 object to `POST /mcp` with `Content-Type: application/json`
+and a single `Authorization: Bearer …` header. Omit query parameters. If sent,
+`Origin` must exactly match `RF_ORIGIN`, a canonical HTTPS origin with a
+lowercase host and no trailing slash. Clients can omit `MCP-Protocol-Version`
+or select `2025-03-26`, `2025-06-18` or `2025-11-25`.
+
+The stateless `fang-mcp` tools profile handles `initialize`, `ping`, `tools/list`
+and `tools/call`. Include `protocolVersion`, an object for `capabilities` and
+`clientInfo` with a name and version when initializing. Send
+`notifications/initialized` without an ID for an empty HTTP 202. Other requests
+need a signed 64-bit integer ID or a string ID of at most 512 encoded bytes
+including quotes. Responses carry `Cache-Control: private, no-store`.
+
+The request limit is 64 KiB, 32 levels of nesting and 8,192 indexed values.
+Only named arguments from the advertised schema are accepted. Duplicate keys,
+extra properties, nulls and type mismatches cannot invoke a tool. The encoded
+response limit is 1 MiB. Check the result's `isError` even on HTTP 200.
+Malformed envelopes return 400, invalid credentials 401, a mismatched origin
+403 and unsupported media types 415. Four requests can be active at once.
+Additional requests receive 429. The 60-second timeout is cooperative.
+
+RattleForge validates the current account and credential generation before
+dispatch and again before returning the result. Read-only credentials expose
+30 tools. Write credentials expose 55, subject to current project permissions.
+
 ## Workflow
 
 1. Read tools/list. A token without write permission only advertises reads.
@@ -67,3 +94,25 @@ with guidance. Do not ask for a password, token or private key in chat.
 Language and theme live in the browser's own cookie. Change them in **Settings →
 Language and theme** in that browser. MCP tools enforce project permissions
 and cannot forward arbitrary HTTP or shell commands.
+
+## JSON encoding checks
+
+The MCP repository readers and the Actions job response use Fang's bounded
+`JsonBuffer`. A local comparison against `4619a14` verified identical encoded
+bytes for an empty and a 50-entry repository page, plus an Actions job with
+empty maps and one with ten variables and two synthetic secrets. Both job
+encoders rejected a document exceeding 64 KiB after escaping.
+
+| Synthetic encoding | Bytes | Allocations including reallocations | CPU per encoding, µs | p99, µs | Peak RSS, MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 50 repositories, nested writers | 3,091 | 263 | 12.03 | 18.58 | 3.59 |
+| 50 repositories, JsonBuffer | 3,091 | 4 | 5.73 | 10.42 | 3.47 |
+| Actions job, nested writers | 608 | 23 | 1.62 | 1.88 | 3.64 |
+| Actions job, JsonBuffer | 608 | 2 | 1.02 | 1.04 | 3.47 |
+
+These are medians of five alternating runs of isolated encoder bodies using
+Fang `30613e3e` with Rust 1.100.0 `-O` on macOS arm64. Each process warmed up
+1,000 times and timed 75,000 encodings with an allocation counter. CPU includes
+process startup and the measurement loop. RSS includes the harness. The figures
+exclude the database, HTTP, JSON-RPC framing and authorization. They cannot
+predict end-to-end performance of the Linux Rattle server.

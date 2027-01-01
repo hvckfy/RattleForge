@@ -1,8 +1,7 @@
 //! Per-listener admission for Smart HTTP and authenticated snapshot downloads.
-use fang::Status;
+use fang_resilience::PermitPool;
 use std::env;
 use std::io;
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 use std::time::Duration;
 
 const MAX_BYTES: usize = 1_099_511_627_776;
@@ -31,8 +30,7 @@ pub fn transfer_timeout() -> io::Result<Duration> {
 
 #[derive(Clone)]
 pub struct Transfers {
-    active: Arc<AtomicUsize>,
-    max_active: usize,
+    pub(crate) permits: PermitPool,
     pub(crate) max_push: usize,
     pub(crate) max_download: usize,
     pub(crate) timeout: Duration,
@@ -41,27 +39,14 @@ pub struct Transfers {
 impl Transfers {
     pub fn from_env() -> io::Result<Self> {
         Ok(Self {
-            active: Arc::new(AtomicUsize::new(0)),
-            // Leave capacity for UI and runner heartbeats alongside concurrent artifact transfers.
-            max_active: setting("RF_GIT_MAX_ACTIVE", 2, 3)?,
+            permits: PermitPool::new(setting("RF_GIT_MAX_ACTIVE", 2, 3)?)
+                .ok_or(io::ErrorKind::InvalidInput)?,
             max_push: setting("RF_GIT_MAX_PUSH_BYTES", DEFAULT_BYTES, MAX_BYTES)?,
             max_download: setting("RF_GIT_MAX_DOWNLOAD_BYTES", DEFAULT_BYTES, MAX_BYTES)?,
             timeout: transfer_timeout()?,
         })
     }
 
-    pub(crate) fn enter(&self) -> Result<Slot, Status> {
-        let previous = self.active.fetch_add(1, Ordering::AcqRel);
-        let slot = Slot(self.active.clone());
-        if previous >= self.max_active { return Err(Status::ServiceUnavailable); }
-        Ok(slot)
-    }
-}
-
-// A response producer carries ownership beyond the request handler's return.
-pub(crate) struct Slot(Arc<AtomicUsize>);
-impl Drop for Slot {
-    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
 }
 
 #[test]
@@ -77,13 +62,13 @@ fn accepts_only_bounded_decimal_limits() {
 #[test]
 fn transfer_slots_are_shared_and_released() {
     let limits = Transfers {
-        active: Arc::new(AtomicUsize::new(0)), max_active: 1,
+        permits: PermitPool::new(1).unwrap(),
         max_push: 1024, max_download: 1024, timeout: Duration::from_secs(5),
     };
     let other = limits.clone();
-    let first = limits.enter().ok().unwrap();
-    assert!(other.enter().is_err());
-    assert!(other.enter().is_err());
+    let first = limits.permits.try_acquire().unwrap();
+    assert!(other.permits.try_acquire().is_none());
+    assert!(other.permits.try_acquire().is_none());
     drop(first);
-    assert!(other.enter().is_ok());
+    assert!(other.permits.try_acquire().is_some());
 }

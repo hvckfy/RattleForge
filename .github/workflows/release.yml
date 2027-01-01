@@ -63,14 +63,17 @@ jobs:
         run: |
           set -euo pipefail
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --keep_going \
-            --sandbox_default_allow_network=false //:rattleforge //forge_ssh:rattleforge_ssh
+            --sandbox_default_allow_network=false //:rattleforge //forge_ssh:rattleforge_ssh \
+            //forge_git:git_probe //forge_git_http:http_probe
           mkdir -p bin
           install -m755 bazel-bin/rattleforge bazel-bin/forge_ssh/rattleforge_ssh bin/
       - name: Exercise browser, Git, TLS, SSH and runner
         run: |
           set -euo pipefail
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
-            --test_output=errors //forge_access:access_test
+            --test_output=errors //forge_access:access_test //forge_actions:actions_test
+          python3 forge_git/tests/test_git.py bazel-bin/forge_git/git_probe
+          python3 forge_git_http/tests/test_http.py bazel-bin/forge_git_http/http_probe
           python3 -m unittest discover -s runner
           python3 -m unittest discover -s tests -p 'test_*.py'
           /usr/bin/python3 -c 'import yaml' || sudo apt-get install -y python3-yaml

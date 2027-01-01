@@ -1,8 +1,11 @@
 """Real streamed release/runner transfers in the disposable HTTP smoke fixture."""
+from contextlib import ExitStack
 from hashlib import sha256
 from http.client import HTTPConnection
 from io import BytesIO
 import json
+import socket
+import time
 from urllib.parse import urlencode
 from zipfile import ZipFile
 
@@ -10,7 +13,7 @@ from smoke import (ADDRESS, ORIGIN, PRIVATE, check, git, project_target, readonl
                    runner_post)
 
 
-def request(path, token=None, body=None, *, status=200, browser=None, digest=None):
+def request(path, token=None, body=None, *, status=200, browser=None, digest=None, fields=None, follow=True):
     headers = {"Host": "forge.example", "Connection": "close"}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -23,6 +26,7 @@ def request(path, token=None, body=None, *, status=200, browser=None, digest=Non
         body = urlencode(body).encode()
     elif body is not None:
         headers["Content-Type"] = "application/octet-stream"
+    headers.update(fields or {})
     client = HTTPConnection(*ADDRESS, timeout=15)
     try:
         client.request("GET" if body is None else "POST", path, body=body, headers=headers)
@@ -30,14 +34,113 @@ def request(path, token=None, body=None, *, status=200, browser=None, digest=Non
         data = response.read()
     finally:
         client.close()
+    if response.status == 303 and browser and follow and body is None:
+        location = response.getheader("Location")
+        check(location.startswith("/") and not location.startswith("//"), "Nonlocal file redirect")
+        return request(location, browser=browser, status=status, follow=False)
     check(response.status == status, f"Transfer {path} returned {response.status}, expected {status}")
     if status == 200 and path.partition("?")[0] == "/api/v1/releases":
         check(response.getheader("Cache-Control") == "no-store", "Missing release API cache policy")
     elif status == 200 and body is None:
-        check(response.chunked and response.getheader("X-RF-SHA256") == sha256(data).hexdigest(),
-              "Missing chunked response or invalid download checksum")
-        check(response.getheader("Cache-Control") == "private, no-store", "Missing download cache policy")
+        check(response.getheader("Content-Length") == str(len(data)) and
+              response.getheader("X-RF-SHA256") == sha256(data).hexdigest(),
+              "Missing fixed length or invalid download checksum")
+        check(response.getheader("Cache-Control") == "private, no-store, no-transform", "Missing download cache policy")
     return data
+
+
+def ranges(path, token, body, browser=None):
+    """The same representation must back validators, resumed bytes and HEAD."""
+    checksum = sha256(body).hexdigest()
+    tag = f'"{checksum}"'
+
+    def read(status, *, method="GET", **fields):
+        headers = {"Host": "forge.example", "Connection": "close", **fields}
+        if browser:
+            headers["Cookie"] = browser.cookie
+        else:
+            headers["Authorization"] = "Bearer " + token
+        client = HTTPConnection(*ADDRESS, timeout=15)
+        try:
+            client.request(method, path, headers=headers)
+            response = client.getresponse()
+            data = response.read()
+        finally:
+            client.close()
+        check(response.status == status, f"Range {path} returned {response.status}, expected {status}")
+        check(response.getheader("X-RF-SHA256") == checksum and response.getheader("ETag") == tag,
+              "Whole-object validators changed")
+        check(response.getheader("Accept-Ranges") == "bytes", "Missing range advertisement")
+        if status in (200, 206):
+            length = len(body) if method == "HEAD" else len(data)
+            check(response.getheader("Content-Length") == str(length), "Wrong representation length")
+        if status == 416:
+            check(response.getheader("Content-Range") == f"bytes */{len(body)}", "Missing available length")
+        if status == 206:
+            start = len(body) - len(data)
+            check(response.getheader("Content-Range") == f"bytes {start}-{len(body)-1}/{len(body)}",
+                  "Wrong returned byte interval")
+        return data
+
+    check(read(200, method="HEAD", Range="bytes=1-") == b"", "HEAD sent bytes")
+    check(read(416, Range=f"bytes={len(body)}-") == b"", "Invalid range returned a body")
+    check(read(304, **{"If-None-Match": tag}) == b"", "Validator missed")
+    if body:
+        check(read(206, Range="bytes=-1") == body[-1:], "Invalid suffix")
+        start = len(body) // 2
+        fields = {"Range": f"bytes={start}-", "If-Range": tag}
+        check(sha256(body[:start] + read(206, **fields)).hexdigest() == checksum, "Resumed file differs")
+        fields["If-Range"] = '"old-version"'
+        check(read(200, **fields) == body, "Stale validator must restart from zero")
+
+
+def transfer_checks(files, rid, release, automation, db):
+    path = f"{files}?release={rid}&name=parts.dat"
+    payload = bytes(range(251)) * 259
+    checksum = sha256(payload).hexdigest()
+    start = b'--rf\r\nContent-Disposition: form-data; name="file"; filename="ignored"\r\n\r\n'
+    end = b"\r\n--rf--\r\n"
+    fields = {"Content-Type": "multipart/form-data; boundary=rf", "X-RF-File-Bytes": str(len(payload))}
+    request(path, release, start + payload + end[:-2], fields=fields, status=400)
+    request(path, release, start + payload + end, fields=fields, digest="f" * 64, status=422)
+    request(path, release, start + payload + end, fields=fields, digest=checksum, status=204)
+    check(request(path, release) == payload, "Multipart framing became part of the object")
+    empty = f"{files}?release={rid}&name=empty"
+    request(empty, release, b"", digest=sha256(b"").hexdigest(), status=204)
+    ranges(empty, release, b"")
+
+    def start_upload(stack, name, key, status, size=6):
+        sock = stack.enter_context(socket.create_connection(ADDRESS, timeout=10))
+        reader = stack.enter_context(sock.makefile("rb"))
+        uri = f"{files}?release={rid}&name={name}"
+        sock.sendall((f"POST {uri} HTTP/1.1\r\nHost: forge.example\r\n"
+                      f"Authorization: Bearer {key}\r\nExpect: 100-continue\r\n"
+                      f"Content-Length: {size}\r\nConnection: close\r\n\r\n").encode())
+        check(reader.readline().split()[1] == str(status).encode(), "Incorrect pre-body admission")
+        if status == 100:
+            check(reader.readline() == b"\r\n", "Invalid interim response")
+        return sock, reader
+
+    with ExitStack() as stack:
+        start_upload(stack, "forbidden", automation, 403)
+        start_upload(stack, "oversize", release, 413, 2**40 + 1)
+        first, final = start_upload(stack, "expect.bin", release, 100)
+        second, _ = start_upload(stack, "aborted.bin", release, 100)
+        second.sendall(b"ab")
+        start_upload(stack, "busy.bin", release, 503)
+        request("/api/v1/releases", release)
+        first.sendall(b"a")
+        first.sendall(b"bcdef")
+        check(final.readline().split()[1] == b"204", "Missing final status or repeated 100 Continue")
+    # Disconnect cleanup is asynchronous. Do not retry a rejected write.
+    for _ in range(100):
+        if not db.execute("SELECT id FROM rf_files WHERE digest IS NULL").fetchone():
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError("Abandoned transfer still holds quota")
+    request(f"{files}?release={rid}&name=aborted.bin", release, status=404)
+    check(request(f"{files}?release={rid}&name=expect.bin", release) == b"abcdef", "Upload slot not returned")
 
 
 def check_files(owner, member, post_runs, db, root, worker):
@@ -73,6 +176,8 @@ def check_files(owner, member, post_runs, db, root, worker):
     request(first_url, release, b"duplicate", status=409)
     request(first_url, automation, status=403)
     check(request(first_url, release) == text, "Release bytes changed")
+    ranges(first_url, release, text)
+    ranges(f"{releases}/files?file={rid}&name=linux.bin", None, text, browser=owner)
     repo, = db.execute("SELECT repo_id FROM rf_releases WHERE id=?", (rid,)).fetchone()
     request(second_url + f"&repo_id={repo}", body=b"\x00\x01\xff", browser=owner, status=204)
     check(request(second_url, release) == b"\x00\x01\xff", "Second file unavailable")
@@ -88,6 +193,7 @@ def check_files(owner, member, post_runs, db, root, worker):
     published = owner.request(releases)
     check(all(label in published for label in ("Edited draft", "linux.bin", "windows.exe", digest)),
           "Incomplete published release")
+    transfer_checks(files, rid, release, automation, db)
     latest = json.loads(request(api, release, {"op": "create", "branch": "main", "tag": "fixture-latest",
                                               "sha": tip, "state": "latest"}))["id"]
     check(git(root, "ls-remote", "origin", "refs/tags/fixture-latest").split()[0].decode() == tip,
@@ -121,6 +227,7 @@ def check_files(owner, member, post_runs, db, root, worker):
     check("Draft for writers only" not in member.request("/alice/shared/releases"), "Draft visible to reader")
     shared_asset = f"/alice/shared/releases?file={sid}&name=readme.txt"
     request(shared_asset, browser=member, status=404)
+    request(shared_asset.replace("releases?", "releases/files?"), browser=member, status=404)
     request(api, shared_key, {"op": "publish", "release": sid, "state": "published"})
     check(request(shared_asset, browser=member) == b"draft", "Published file missing for reader")
     owner.request(shared_runs, {"op": "revoke", "event": "release"}, redirect="/alice/shared/actions?tab=settings")
@@ -164,6 +271,7 @@ jobs:
     request(artifact, automation, status=404)
     runner_post("finish" + lease + "&success=1", 204, worker)
     tick(db, root)
+    ranges(artifact, automation, bundle)
     check(request(artifact, automation) == bundle, "Wrong artifact")
     check(request(actions + f"/{build['id']}?artifact=1", browser=owner) == bundle, "UI artifact")
     request(upload + cache, token, status=403)
@@ -176,6 +284,7 @@ jobs:
     token = runner_post("job-token" + next_lease, 200, worker)["token"]
     request(download + "&kind=artifact&source=1", token, status=403)
     check(request(download + f"&kind=artifact&source={build['id']}", token) == bundle, "Wrong dependency bytes")
+    ranges(download + cache, token, bundle)
     check(request(download + cache, token) == bundle, "Cache miss")
     check(request(download + cache.replace("f00d", "") + "&prefix=1", token) == bundle, "Fallback miss")
     request(download + cache.replace("linux", "macos"), token, status=404)

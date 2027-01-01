@@ -223,21 +223,20 @@ fn directory(en: bool,store: &str, oid: &str, path: &str, root: &str, branch: &s
     Ok(out)
 }
 
-pub fn browse(v: &Viewer, repo: &Repo, req: &Request, route: &str) -> Reply {
+pub fn browse(v: &Viewer, repo: &Repo, params: &fang::TextValues, route: &str) -> Reply {
     let en = v.en;
     let store = git::repo_path(&v.state.root, repo.id).map_err(failure)?;
     let root = base(repo);
-    let params = req.query_values().map_err(|_| Error::BadRequest)?;
-    let requested = optional(&params, "ref")?;
-    let path = optional(&params, "path")?;
+    let requested = optional(params, "ref")?;
+    let path = optional(params, "path")?;
     let history = route.ends_with("/commits");
     let file = route.ends_with("/file");
     let title = if history { crate::i18n::s(en, "Коммиты", "Commits") } else { crate::i18n::s(en, "Код", "Code") };
-    let sha=optional(&params,"sha")?;
+    let sha=optional(params,"sha")?;
     let snapshot=!sha.is_empty();
     if snapshot && !requested.is_empty(){return Err(Error::BadRequest);}
     if history && snapshot {
-        return crate::history::detail(v,repo,&store,&sha,&optional(&params,"base")?);
+        return crate::history::detail(v,repo,&store,&sha,&optional(params,"base")?);
     }
     let mut body=crate::history::header(v,repo);
     let branches=if snapshot {

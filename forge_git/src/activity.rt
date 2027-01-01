@@ -39,6 +39,18 @@ pub fn activity(repo: &str, author_email: &str, today: i64) -> Result<Vec<i64>, 
     Ok(days)
 }
 
+/// Bare Git defaults to no reflogs. A new HTTP receive-pack uses the
+/// repository's own configuration. Leave explicit operator settings intact.
+pub fn enable_push_reflogs(repo: &str) -> Result<(), Error> {
+    let mut read = repository(repo)?;
+    read.arg(b"config").arg(b"--local").arg(b"--get").arg(b"core.logAllRefUpdates");
+    if !crate::process::matches_or_empty(&read, 128)?.is_empty() { return Ok(()); }
+    let mut set = repository(repo)?;
+    set.arg(b"config").arg(b"--local").arg(b"core.logAllRefUpdates").arg(b"always");
+    run(&set, 0)?;
+    Ok(())
+}
+
 /// Count only new history from refs accepted by this specific receive-pack.
 pub fn pushed(repo: &str, marker: &str, before: &[crate::Branch]) -> Result<Vec<String>, Error> {
     let mut logs = repository(repo)?;

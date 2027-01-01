@@ -1,0 +1,225 @@
+//! Static capability descriptors. The server validates every call against the same fields it lists.
+use fang_mcp::tools::{Field, Manual, Tool, Type};
+
+const ACTION: Field = Field { name: "action", kind: Type::Text, required: true };
+const OPTIONAL_AFTER: Field = Field { name: "after", kind: Type::Integer(0), required: false };
+const ARG: Field = Field { name: "arg", kind: Type::Text, required: true };
+const OPTIONAL_ASSET_HEX: Field = Field { name: "asset_hex", kind: Type::Text, required: false };
+const ASSIGNEE: Field = Field { name: "assignee", kind: Type::Text, required: true };
+const OPTIONAL_AVATAR_HEX: Field = Field { name: "avatar_hex", kind: Type::Text, required: false };
+const OPTIONAL_BASE: Field = Field { name: "base", kind: Type::Text, required: false };
+const BASE: Field = Field { name: "base", kind: Type::Text, required: true };
+const BASE_BRANCH: Field = Field { name: "base_branch", kind: Type::Text, required: true };
+const OPTIONAL_BEFORE: Field = Field { name: "before", kind: Type::Integer(0), required: false };
+const BIO: Field = Field { name: "bio", kind: Type::Text, required: true };
+const OPTIONAL_BODY: Field = Field { name: "body", kind: Type::Text, required: false };
+const BODY: Field = Field { name: "body", kind: Type::Text, required: true };
+const OPTIONAL_BRANCH: Field = Field { name: "branch", kind: Type::Text, required: false };
+const BRANCH: Field = Field { name: "branch", kind: Type::Text, required: true };
+const DESCRIPTION: Field = Field { name: "description", kind: Type::Text, required: true };
+const DISPLAY: Field = Field { name: "display", kind: Type::Text, required: true };
+const OPTIONAL_FILENAME: Field = Field { name: "filename", kind: Type::Text, required: false };
+const HEAD: Field = Field { name: "head", kind: Type::Text, required: true };
+const HEAD_BRANCH: Field = Field { name: "head_branch", kind: Type::Text, required: true };
+const LABEL: Field = Field { name: "label", kind: Type::Text, required: true };
+const LABELS: Field = Field { name: "labels", kind: Type::Text, required: true };
+const OPTIONAL_LINE: Field = Field { name: "line", kind: Type::Integer(0), required: false };
+const MESSAGE: Field = Field { name: "message", kind: Type::Text, required: true };
+const METHOD: Field = Field { name: "method", kind: Type::Text, required: true };
+const OPTIONAL_MODE: Field = Field { name: "mode", kind: Type::Text, required: false };
+const MODE: Field = Field { name: "mode", kind: Type::Text, required: true };
+const NAME: Field = Field { name: "name", kind: Type::Text, required: true };
+const NOTES: Field = Field { name: "notes", kind: Type::Text, required: true };
+const OPTIONAL_NUMBER: Field = Field { name: "number", kind: Type::Integer(0), required: false };
+const NUMBER: Field = Field { name: "number", kind: Type::Integer(1), required: true };
+const OPERATION: Field = Field { name: "operation", kind: Type::Text, required: true };
+const OWNER: Field = Field { name: "owner", kind: Type::Text, required: true };
+const OPTIONAL_PATH: Field = Field { name: "path", kind: Type::Text, required: false };
+const PATH: Field = Field { name: "path", kind: Type::Text, required: true };
+const PR: Field = Field { name: "pr", kind: Type::Integer(0), required: true };
+const OPTIONAL_QUERY: Field = Field { name: "query", kind: Type::Text, required: false };
+const QUERY: Field = Field { name: "query", kind: Type::Text, required: true };
+const REPO: Field = Field { name: "repo", kind: Type::Text, required: true };
+const REPO_ID: Field = Field { name: "repo_id", kind: Type::Integer(1), required: true };
+const REVISION: Field = Field { name: "revision", kind: Type::Integer(0), required: true };
+const SHA: Field = Field { name: "sha", kind: Type::Text, required: true };
+const STAGE: Field = Field { name: "stage", kind: Type::Text, required: true };
+const TITLE: Field = Field { name: "title", kind: Type::Text, required: true };
+const VALUE: Field = Field { name: "value", kind: Type::Text, required: true };
+const VERSION: Field = Field { name: "version", kind: Type::Integer(0), required: true };
+const OPTIONAL_VISIBILITY: Field = Field { name: "visibility", kind: Type::Text, required: false };
+const YAML: Field = Field { name: "yaml", kind: Type::Text, required: true };
+
+pub const TOOLS: &[Tool] = &[
+    Tool { name: "repositories", description: "List repositories currently visible to this account",
+        fields: &[OPTIONAL_AFTER], read_only: true },
+    Tool { name: "repository", description: "Read repository metadata and branch names",
+        fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "tree", description: "List immediate directory entries",
+        fields: &[OWNER, REPO, OPTIONAL_PATH, OPTIONAL_BRANCH], read_only: true },
+    Tool { name: "file", description: "Read a tracked UTF-8 regular file",
+        fields: &[OWNER, REPO, PATH, OPTIONAL_BRANCH], read_only: true },
+    Tool { name: "commits", description: "Read recent commits on a branch",
+        fields: &[OWNER, REPO, OPTIONAL_BRANCH], read_only: true },
+    Tool { name: "issues", description: "Read issue summaries",
+        fields: &[OWNER, REPO, OPTIONAL_BEFORE], read_only: true },
+    Tool { name: "issue", description: "Read an issue by number",
+        fields: &[OWNER, REPO, NUMBER], read_only: true },
+    Tool { name: "manual_help", description: "Explain a restricted action and relay the result to the user",
+        fields: &[ACTION], read_only: true },
+    Tool { name: "my_profile", description: "Account identity and profile",
+        fields: &[], read_only: true },
+    Tool { name: "profile", description: "Display name, biography and repositories visible to this account",
+        fields: &[NAME], read_only: true },
+    Tool { name: "search", description: "Search visible repositories, issue titles and pull requests",
+        fields: &[QUERY], read_only: true },
+    Tool { name: "avatar", description: "Read a visible user avatar as hexadecimal image bytes",
+        fields: &[NAME], read_only: true },
+    Tool { name: "my_activity", description: "Daily SSH and HTTPS push activity in visible repositories, UTC",
+        fields: &[], read_only: true },
+    Tool { name: "my_runners", description: "Personal runner status and capacity",
+        fields: &[], read_only: true },
+    Tool { name: "notifications", description: "Latest visible notifications",
+        fields: &[], read_only: true },
+    Tool { name: "explore", description: "mode: tags, graph, files, code, history, blame or line. branch accepts a tag or full visible SHA. Use query for search or line number.",
+        fields: &[OWNER, REPO, MODE, OPTIONAL_BRANCH, OPTIONAL_PATH, OPTIONAL_QUERY], read_only: true },
+    Tool { name: "diff", description: "Compare visible revisions. Defaults to the first parent of the given commit.",
+        fields: &[OWNER, REPO, SHA, OPTIONAL_BASE], read_only: true },
+    Tool { name: "board", description: "Board revision, portable YAML and automation rules",
+        fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "issue_comments", description: "Issue discussion, oldest first",
+        fields: &[OWNER, REPO, NUMBER, OPTIONAL_AFTER], read_only: true },
+    Tool { name: "pulls", description: "List pull requests",
+        fields: &[OWNER, REPO, OPTIONAL_BEFORE], read_only: true },
+    Tool { name: "pull", description: "Current refs, SHAs, state and review comments. Use diff with head and base to inspect changes.",
+        fields: &[OWNER, REPO, NUMBER, OPTIONAL_BEFORE], read_only: true },
+    Tool { name: "release_asset", description: "Read an attachment by tag as hexadecimal bytes",
+        fields: &[OWNER, REPO, NAME], read_only: true },
+    Tool { name: "releases", description: "List release notes and attachment names",
+        fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "runs", description: "List Actions runs. Supply number for the job log and benchmarks.",
+        fields: &[OWNER, REPO, OPTIONAL_NUMBER], read_only: true },
+    Tool { name: "ci_decisions", description: "Explain skipped Actions events",
+        fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "pipeline", description: "Actions configuration, report and recent pipelines (owner)",
+        fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "runners", description: "Runner status and capacity (owner)",
+        fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "variables", description: "Plain Actions variables and secret names only (owner)",
+        fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "members", description: "Repository members and their roles, repository owner only",
+        fields: &[OWNER, REPO, OPTIONAL_AFTER], read_only: true },
+    Tool { name: "settings", description: "Description, pinned state and protected branches",
+        fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "pin_repository", description: "Pin a visible repository or set mode to off to unpin",
+        fields: &[OWNER, REPO, REPO_ID, OPTIONAL_MODE], read_only: false },
+    Tool { name: "update_profile", description: "Set display name and biography. Optional PNG or JPEG in avatar_hex, maximum 24 KiB decoded.",
+        fields: &[DISPLAY, BIO, OPTIONAL_AVATAR_HEX], read_only: false },
+    Tool { name: "create_repository", description: "Create your own repository. Visibility private (default) or internal.",
+        fields: &[REPO, OPTIONAL_BRANCH, OPTIONAL_VISIBILITY], read_only: false },
+    Tool { name: "mark_seen", description: "Mark notifications through the given event number as read",
+        fields: &[NUMBER], read_only: false },
+    Tool { name: "create_issue", description: "Open an issue",
+        fields: &[OWNER, REPO, REPO_ID, TITLE, OPTIONAL_BODY], read_only: false },
+    Tool { name: "edit_issue", description: "Update title and body at the read version",
+        fields: &[OWNER, REPO, REPO_ID, NUMBER, VERSION, TITLE, BODY], read_only: false },
+    Tool { name: "issue_comment", description: "Add an issue comment",
+        fields: &[OWNER, REPO, REPO_ID, NUMBER, BODY], read_only: false },
+    Tool { name: "move_issue", description: "Move an issue to a configured stage key",
+        fields: &[OWNER, REPO, REPO_ID, NUMBER, VERSION, STAGE], read_only: false },
+    Tool { name: "issue_metadata", description: "Replace assignee, comma-separated labels and link to a PR or branch. Use pr=0 for branch only.",
+        fields: &[OWNER, REPO, REPO_ID, NUMBER, VERSION, ASSIGNEE, LABELS, BRANCH, PR], read_only: false },
+    Tool { name: "configure_board", description: "Apply portable board YAML at the current revision (owner)",
+        fields: &[OWNER, REPO, REPO_ID, REVISION, YAML], read_only: false },
+    Tool { name: "create_branch", description: "Create a branch at a visible commit",
+        fields: &[OWNER, REPO, REPO_ID, NAME, SHA], read_only: false },
+    Tool { name: "create_tag", description: "Create a lightweight tag at a visible commit",
+        fields: &[OWNER, REPO, REPO_ID, NAME, SHA], read_only: false },
+    Tool { name: "create_file", description: "Commit a new UTF-8 file at the exact current branch SHA",
+        fields: &[OWNER, REPO, REPO_ID, BRANCH, SHA, PATH, BODY, MESSAGE], read_only: false },
+    Tool { name: "edit_file", description: "Commit an existing UTF-8 file at the exact current branch SHA",
+        fields: &[OWNER, REPO, REPO_ID, BRANCH, SHA, PATH, BODY, MESSAGE], read_only: false },
+    Tool { name: "create_pull", description: "Open a PR between the named branches at the supplied SHAs",
+        fields: &[OWNER, REPO, REPO_ID, TITLE, BASE_BRANCH, BASE, HEAD_BRANCH, HEAD], read_only: false },
+    Tool { name: "review", description: "Comment on an exact PR pair. Line is the unified diff row or zero for general discussion.",
+        fields: &[OWNER, REPO, REPO_ID, NUMBER, BASE, HEAD, OPTIONAL_LINE, BODY], read_only: false },
+    Tool { name: "merge_pull", description: "Merge the reviewed PR subject to current branch rules. Method ff, merge, squash or rebase.",
+        fields: &[OWNER, REPO, REPO_ID, NUMBER, BASE, HEAD, METHOD], read_only: false },
+    Tool { name: "close_pull", description: "Close a PR without merging or deleting its branch",
+        fields: &[OWNER, REPO, REPO_ID, NUMBER], read_only: false },
+    Tool { name: "publish_release", description: "Create a release and tag at the branch SHA. Optional filename and asset_hex, maximum 24 KiB decoded.",
+        fields: &[OWNER, REPO, REPO_ID, NAME, BRANCH, SHA, NOTES, OPTIONAL_FILENAME, OPTIONAL_ASSET_HEX], read_only: false },
+    Tool { name: "launch_run", description: "Start a normal Actions job on the exact branch SHA and runner label",
+        fields: &[OWNER, REPO, REPO_ID, BRANCH, SHA, LABEL], read_only: false },
+    Tool { name: "cancel_run", description: "Cancel an Actions job",
+        fields: &[OWNER, REPO, REPO_ID, NUMBER], read_only: false },
+    Tool { name: "update_pipeline", description: "Apply a pipeline definition or simulate, run, retry or cancel. arg is the same JSON/YAML source or event JSON or decimal pipeline ID as the UI. Owner only.",
+        fields: &[OWNER, REPO, REPO_ID, OPERATION, ARG], read_only: false },
+    Tool { name: "set_variable", description: "Set a plain Actions variable (owner). Never pass secrets.",
+        fields: &[OWNER, REPO, REPO_ID, NAME, VALUE], read_only: false },
+    Tool { name: "set_description", description: "Update the repository description (owner)",
+        fields: &[OWNER, REPO, REPO_ID, DESCRIPTION], read_only: false },
+    Tool { name: "explain_ci", description: "Set skipped-event hints to on or off (owner)",
+        fields: &[OWNER, REPO, REPO_ID, MODE], read_only: false },
+];
+
+pub const ACCOUNTS: &str = "Скажите пользователю обратиться к администратору сервера и открыть «Пользователи». MCP не изменяет аккаунты и роли.";
+pub const MEMBERS: &str = "Скажите владельцу открыть «Настройки → Участники» и изменить доступ вручную.";
+pub const RUNNERS: &str = "Скажите пользователю открыть «Настройки → Раннеры» в проекте или «Мои раннеры» в профиле. Регистрацию и отзыв нужно подтвердить вручную.";
+pub const PROTECTION: &str = "Скажите владельцу перейти в «Настройки → Защита веток» и самостоятельно настроить правило.";
+pub const SECRETS: &str = "Скажите владельцу перейти в «Настройки → Переменные и секреты». Значения секретов через MCP недоступны.";
+pub const CREDENTIALS: &str = "Скажите пользователю открыть настройки аккаунта и самостоятельно изменить ключ, пароль или токен. Не запрашивайте значение в чате.";
+pub const REPOSITORY: &str = "Скажите владельцу открыть «Настройки → Основные → Удаление репозитория», проверить имя проекта и подтвердить удаление вручную.";
+pub const COMMENT: &str = "Скажите пользователю открыть обсуждение задачи, выбрать значок удаления у комментария и подтвердить действие.";
+pub const ISSUE: &str = "Скажите владельцу открыть задачу, нажать корзину рядом с заголовком и подтвердить номер задачи.";
+pub const DELETE_BRANCH: &str = "Скажите пользователю открыть список веток на вкладке «Код» и выбрать корзину у нужной ветки. Основную и защищённые ветки удалить нельзя.";
+pub const APPROVAL: &str = "Скажите владельцу проверить SHA, действия и полномочия запуска в Actions и подтвердить его лично.";
+
+pub const MANUAL: &[Manual] = &[
+    Manual { name: "add_user", guidance: ACCOUNTS },
+    Manual { name: "create_user", guidance: ACCOUNTS },
+    Manual { name: "delete_user", guidance: ACCOUNTS },
+    Manual { name: "edit_user", guidance: ACCOUNTS },
+    Manual { name: "update_user", guidance: ACCOUNTS },
+    Manual { name: "set_admin", guidance: ACCOUNTS },
+    Manual { name: "invite_member", guidance: MEMBERS },
+    Manual { name: "add_member", guidance: MEMBERS },
+    Manual { name: "remove_member", guidance: MEMBERS },
+    Manual { name: "update_member", guidance: MEMBERS },
+    Manual { name: "invite_user", guidance: MEMBERS },
+    Manual { name: "remove_runner", guidance: RUNNERS },
+    Manual { name: "delete_runner", guidance: RUNNERS },
+    Manual { name: "add_runner", guidance: RUNNERS },
+    Manual { name: "register_runner", guidance: RUNNERS },
+    Manual { name: "revoke_runner", guidance: RUNNERS },
+    Manual { name: "protect_branch", guidance: PROTECTION },
+    Manual { name: "unprotect_branch", guidance: PROTECTION },
+    Manual { name: "update_protection", guidance: PROTECTION },
+    Manual { name: "get_secret", guidance: SECRETS },
+    Manual { name: "set_secret", guidance: SECRETS },
+    Manual { name: "delete_secret", guidance: SECRETS },
+    Manual { name: "read_secret", guidance: SECRETS },
+    Manual { name: "issue_token", guidance: CREDENTIALS },
+    Manual { name: "revoke_token", guidance: CREDENTIALS },
+    Manual { name: "change_password", guidance: CREDENTIALS },
+    Manual { name: "add_key", guidance: CREDENTIALS },
+    Manual { name: "delete_key", guidance: CREDENTIALS },
+    Manual { name: "add_ssh_key", guidance: CREDENTIALS },
+    Manual { name: "delete_ssh_key", guidance: CREDENTIALS },
+    Manual { name: "delete_repository", guidance: REPOSITORY },
+    Manual { name: "delete_repo", guidance: REPOSITORY },
+    Manual { name: "delete_comment", guidance: COMMENT },
+    Manual { name: "delete_issue_comment", guidance: COMMENT },
+    Manual { name: "delete_issue", guidance: ISSUE },
+    Manual { name: "delete_branch", guidance: DELETE_BRANCH },
+    Manual { name: "approve_run", guidance: APPROVAL },
+    Manual { name: "approve_job", guidance: APPROVAL },
+    Manual { name: "delete_tag", guidance: super::HELP },
+    Manual { name: "delete_release", guidance: super::HELP },
+    Manual { name: "delete_pull", guidance: super::HELP },
+    Manual { name: "delete_file", guidance: super::HELP },
+    Manual { name: "delete_variable", guidance: super::HELP },
+    Manual { name: "delete_artifact", guidance: super::HELP },
+    Manual { name: "delete_cache", guidance: super::HELP },
+    Manual { name: "delete_avatar", guidance: super::HELP },
+];

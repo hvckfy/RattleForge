@@ -14,6 +14,7 @@ mod mcp_account;
 mod tests;
 
 pub use accounts::{ActivityProfile, ActivityWindow};
+pub use projects::{BrowserIdentity, GitIdentity};
 pub use mcp_account::{McpAccountAuth, McpReadGrant, McpRepo};
 pub use ssh::{push_marker, record_push, SshKey, ssh_key_id, ssh_repo, valid_ed25519};
 use fang_api_auth::{ApiToken, TokenKey};

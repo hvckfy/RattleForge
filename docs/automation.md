@@ -161,7 +161,7 @@ routing, permissions and form parsing. The schema deliberately leaves
 existing encoders.
 
 The [checked-in codecs](../api/automation.rt) come from
-[Fang 126308d](https://github.com/hvckfy/Rattle-Fang/tree/126308d7c322d8dafa9ca126c0931a82934cb4f5/tools/fang-openapi-codegen).
+[Fang 0.2.1 (30613e3e)](https://github.com/hvckfy/Rattle-Fang/tree/30613e3e4a69c5974bc5c4e6417945bb2f3b0232/tools/fang-openapi-codegen).
 After editing the schema or changing `FANG_REV`, regenerate from the repository
 root on the Linux build host. Review the diff before committing both files.
 

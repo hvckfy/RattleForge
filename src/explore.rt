@@ -142,7 +142,10 @@ pub fn browse(v:&Viewer,r:&Repo,req:&Request,post:bool)->Reply{
     }else{git::resolve(&store,&branch).map_err(|_|Error::NotFound)?};
     if mode=="archive" {
         let format=optional(&fields,"format")?;
-        return v.state.git_transfers.archive(req, &store, &oid, &format);
+        if format!="zip" && format!="tar.gz" {return Err(Error::UnprocessableContent);}
+        // Old links can name a branch. Pin it before redirecting to the
+        // streaming route, which independently checks session and visibility.
+        return go(&format!("{}/archive?sha={}&format={}",root,oid,format));
     }
     let key=if snapshot{"sha"}else{"ref"};
     let selected=if snapshot{&oid}else{&branch};

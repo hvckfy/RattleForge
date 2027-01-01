@@ -2,7 +2,8 @@ use crate::i18n::s;
 use crate::views::{base, h, mutation_path, page as render, secret};
 use crate::web::{Reply, Viewer, go, optional, param, value};
 use crate::State;
-use fang::{App, ApplicationError as Error, JsonError, JsonWriter, Request, Response, Status};
+use crate::App;
+use fang::{ApplicationError as Error, JsonBuffer, JsonError, JsonLimits, JsonWriter, Request, Response, Status};
 use forge_access::Repo;
 use forge_actions as jobs;
 use std::io;
@@ -18,18 +19,20 @@ pub(crate) fn failure(e: jobs::Error) -> Error {
     }
 }
 
+// Keep runner field order and the original 64 KiB document budget. A single
+// buffer avoids allocating and copying a second JSON object for each map.
 fn encode(job: &jobs::Job) -> Result<Vec<u8>, JsonError> {
-    let mut env = JsonWriter::new();
-    let mut secrets = JsonWriter::new();
-    for (name, value) in &job.env { env = env.string(name, value.as_bytes())?; }
-    if let Some((name, value)) = &job.secret { secrets = secrets.string(name, value)?; }
-    for (name,value) in &job.additional_secrets { secrets=secrets.string(name,value)?; }
-    let mut writer=JsonWriter::new();
-    if !job.spec.is_empty(){writer=writer.string("pipeline",job.spec.as_bytes())?;}
-    Ok(writer.integer("id", job.id)?.integer("attempt", job.attempt)?
-        .string("owner", job.owner.as_bytes())?.string("name", job.name.as_bytes())?
-        .string("branch", job.branch.as_bytes())?.string("oid", job.oid.as_bytes())?
-        .string("label", job.label.as_bytes())?.object("env", env)?.object("secrets", secrets)?.finish())
+    let mut writer = JsonBuffer::with_capacity(JsonLimits::standard(), 512).object(None)?;
+    if !job.spec.is_empty() { writer = writer.string(Some("pipeline"), job.spec.as_bytes())?; }
+    writer = writer.integer(Some("id"), job.id)?.integer(Some("attempt"), job.attempt)?
+        .string(Some("owner"), job.owner.as_bytes())?.string(Some("name"), job.name.as_bytes())?
+        .string(Some("branch"), job.branch.as_bytes())?.string(Some("oid"), job.oid.as_bytes())?
+        .string(Some("label"), job.label.as_bytes())?.object(Some("env"))?;
+    for (name, value) in &job.env { writer = writer.string(Some(name.as_str()), value.as_bytes())?; }
+    writer = writer.end()?.object(Some("secrets"))?;
+    if let Some((name, value)) = &job.secret { writer = writer.string(Some(name.as_str()), value)?; }
+    for (name, value) in &job.additional_secrets { writer = writer.string(Some(name.as_str()), value)?; }
+    writer.end()?.end()?.finish()
 }
 
 fn number(req: &Request, key: &[u8]) -> Result<i64, Error> {
@@ -445,7 +448,7 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
             return Response::text(&page);
         }
         if req.query_u64(b"artifact").map_err(|_|Error::BadRequest)?==Some(1){
-            return crate::storage::artifact(v.state,r.id,id);
+            return go(&format!("{}/{}/artifact",root,id));
         }
         let run = api.get(user, r.id, id).map_err(failure)?;
         let mut html = format!(r#"<a href="{}">← {ui_0}</a><h1>{ui_1} #{} · {}</h1>
@@ -458,7 +461,7 @@ pub fn page(v: &Viewer, r: &Repo, req: &Request, path: &str, post: bool) -> Repl
         }
         html.push_str(&benchmarks(v,r,&run.oid,id));
         if let Some((size,digest))=crate::storage::summary(v.state,r.id,id)?{
-            html.push_str(&format!(r#"<p><a href="{}/{}?artifact=1">{} · ZIP · {} B</a> <code>SHA-256 {}</code></p>"#,
+            html.push_str(&format!(r#"<p><a href="{}/{}/artifact">{} · ZIP · {} B</a> <code>SHA-256 {}</code></p>"#,
                 root,id,s(en,"Артефакты","Artifacts"),size,h(&digest)));
         }
         if run.attempt>0 {

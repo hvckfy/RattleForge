@@ -1,13 +1,19 @@
 //! Single disk store for CI bundles, caches and release files. Only a committed
 //! row with a digest makes bytes visible. Client text never enters a file path.
 use crate::{State,invalid};
-use crate::web::{Reply,optional,value};
-use fang::{App,ApplicationError as Error,BodyReader,BodyLimits,Request,Response};
+use crate::web::{optional,param,session,value};
+use fang::{ApplicationError as Error,Request};
+use fang_files::{Digest, Error as FileError, Pending, Snapshot, Uploads};
+use fang_files_ready::{Decision,Outcome,Representation,Work};
+use fang_secrets::{Length,Secret};
+use fang_sha256::Sha256;
+use std::cell::Cell;
+mod routes;
+pub use self::routes::{mount,FileWorkers};
 use fang_sqlite::{Connection,Value,Value::{Integer as I,Text as T}};
 use std::{env,fs,io};
-use std::io::{Read,Write};
+use std::io::{Read,Seek,SeekFrom,Write};
 use std::os::unix::fs::{DirBuilderExt,OpenOptionsExt,PermissionsExt};
-use std::sync::{Arc,Mutex,atomic::{AtomicUsize,Ordering}};
 use std::time::Duration;
 
 pub struct Store {
@@ -18,7 +24,7 @@ pub struct Store {
     artifacts:i64,
     caches:i64,
     pub timeout:Duration,
-    active:Arc<AtomicUsize>,
+    capacity:usize,
 }
 
 fn read_setting(key:&str,default:usize,max:usize)->io::Result<usize>{
@@ -31,19 +37,7 @@ fn read_setting(key:&str,default:usize,max:usize)->io::Result<usize>{
     Ok(n)
 }
 
-struct Slot(Arc<AtomicUsize>);
-impl Drop for Slot{
-    fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}
-}
-
 impl Store {
-    fn slot(&self)->Result<Slot,Error>{
-        let active=self.active.fetch_add(1,Ordering::AcqRel);
-        let slot=Slot(self.active.clone());
-        if active>=2{return Err(Error::ServiceUnavailable);}
-        Ok(slot)
-    }
-
     pub fn new(data:&str,path:&str)->io::Result<Self>{
         let root=format!("{}/blobs",data);
         let mut builder=fs::DirBuilder::new();
@@ -62,7 +56,7 @@ impl Store {
             artifacts:read_setting("RF_ARTIFACT_DAYS",30,3650)? as i64 * 86400,
             caches:read_setting("RF_CACHE_DAYS",7,3650)? as i64 * 86400,
             timeout:Duration::from_secs(read_setting("RF_FILE_TIMEOUT_SECONDS",3600,86400)? as u64),
-            active:Arc::new(AtomicUsize::new(0)),
+            capacity:read_setting("RF_FILE_TRANSFERS",2,64)?,
         })
     }
 }
@@ -123,7 +117,10 @@ fn component(x:&str,max:usize)->bool{
 struct Grant {repo:i64,owner:i64,run:i64,attempt:i64,kind:String,platform:String,key:String,release:i64,job:Option<crate::releases::JobGrant>}
 
 pub fn release_auth(s:&State,req:&Request)->Result<(i64,i64,Option<(i64,String,String)>),Error>{
-    let token=bearer(req)?;
+    authorize_release(s,bearer(req)?)
+}
+
+fn authorize_release(s:&State,token:&str)->Result<(i64,i64,Option<crate::releases::JobGrant>),Error>{
     match s.actions.api_grant(token,"release") {
         Ok((repo,owner))=>Ok((repo,owner,None)),
         Err(forge_actions::Error::Denied)=>s.actions.release_job(token)
@@ -132,43 +129,121 @@ pub fn release_auth(s:&State,req:&Request)->Result<(i64,i64,Option<(i64,String,S
         _=>Err(Error::ServiceUnavailable)
     }
 }
-fn authorize_file(s:&State,req:&Request)->Result<(i64,i64,Option<crate::releases::JobGrant>),Error>{
-    let (repo,owner,grant)=release_auth(s,req)?;
+fn authorize_file(s:&State,token:&str,release:i64)->Result<(i64,i64,Option<crate::releases::JobGrant>),Error>{
+    let (repo,owner,grant)=authorize_release(s,token)?;
     if let Some((_,tag,oid))=&grant {
         let rows=db(s)?.query("SELECT 1 FROM rf_releases WHERE repo_id=? AND id=? AND tag=? AND oid=?",
-            &[I(repo),I(number(req,b"release")?),T(tag.clone()),T(oid.clone())]).map_err(database)?;
+            &[I(repo),I(release),T(tag.clone()),T(oid.clone())]).map_err(database)?;
         if rows.is_empty(){return Err(Error::Forbidden);}
     }
     Ok((repo,owner,grant))
 }
 
-fn identify(s:&State,req:&Request,asset:bool)->Result<Grant,Error>{
-    let args=req.query_values().map_err(|_|Error::BadRequest)?;
-    if asset {
-        let (repo,owner,job)=if req.header_values(b"Authorization").is_empty() {
-            if header(req,b"Origin")?!=s.origin{return Err(Error::Forbidden);}
-            let user=s.access.user(crate::web::session(req)?).map_err(|_|Error::Forbidden)?;
-            let project=number(req,b"repo_id")?;
-            let rows=db(s)?.query("SELECT p.owner_id FROM rf_visible v JOIN rf_repos p ON p.id=v.id
-                WHERE v.viewer_id=? AND p.id=? AND v.can_write=1",&[I(user.id),I(project)]).map_err(database)?;
-            let Some([I(uid)])=rows.first().map(|x|x.as_slice()) else{return Err(Error::Forbidden);};
-            (project,*uid,None)
-        } else {authorize_file(s,req)?};
-        let key=value(&args,"name")?;
-        if !filename(&key){return Err(Error::BadRequest);}
-        return Ok(Grant{repo,owner,run:0,attempt:0,kind:"asset".to_string(),
-            platform:String::new(),key,job,release:number(req,b"release")?});
+const CHECKSUM:&[u8]=b"X-RF-SHA256";
+const MAX_FILE:usize=1_099_511_627_776;
+
+#[derive(Clone,Copy)]
+enum Route { Runner, Release, Artifact, BrowserRelease, BrowserArtifact }
+
+enum Subject {
+    Runner { run:i64, attempt:i64, kind:String, platform:String, key:String, source:i64, prefix:bool },
+    Release { release:i64, name:String, project:Option<i64> },
+    Artifact(i64),
+    Browser { owner:String, project:String, release:i64, name:String, run:i64 },
+}
+struct Incoming { size:usize, expected:Option<String>, form:bool }
+struct Ticket { auth:Secret, subject:Subject, incoming:Option<Incoming> }
+
+fn file_name(req:&Request)->Result<String,Error>{
+    let name=value(&req.query_values().map_err(|_|Error::BadRequest)?,"name")?;
+    if !filename(&name){return Err(Error::BadRequest);}
+    Ok(name)
+}
+
+// Parse only bounded fields on the readiness owner. All database operations,
+// including the first grant check and quota reservation, run on file workers.
+fn ticket(req:&Request,route:Route,origin:&str,limit:usize)->Result<Ticket,Error>{
+    let upload=req.method()==b"POST";
+    let browser_upload=upload && matches!(route,Route::Release) && !req.has_header(b"Authorization");
+    let raw=if browser_upload || matches!(route,Route::BrowserArtifact|Route::BrowserRelease){
+        if browser_upload && header(req,b"Origin")?!=origin{return Err(Error::Forbidden);}
+        session(req)?
+    }else{bearer(req)?};
+    let auth=Secret::copy_from(raw.as_bytes(),Length::AtMost(256)).map_err(|_|Error::Forbidden)?;
+    let subject=match route {
+        Route::Runner=>{
+            let args=req.query_values().map_err(|_|Error::BadRequest)?;
+            let kind=value(&args,"kind")?;
+            let platform=optional(&args,"platform")?;
+            let key=optional(&args,"key")?;
+            if !(kind=="artifact" && platform.is_empty() && key.is_empty() ||
+                 kind=="cache" && component(&platform,64) && component(&key,129)){return Err(Error::BadRequest);}
+            let source=if !upload && kind=="artifact" { number(req,b"source")? }else{0};
+            let prefix=req.query_u64(b"prefix").map_err(|_|Error::BadRequest)?.unwrap_or(0);
+            if prefix>1{return Err(Error::BadRequest);}
+            Subject::Runner {run:number(req,b"id")?,attempt:number(req,b"attempt")?,kind,platform,key,source,prefix:prefix==1}
+        },
+        Route::Release=>Subject::Release {release:number(req,b"release")?,name:file_name(req)?,
+            project:if browser_upload{Some(number(req,b"repo_id")?)}else{None}},
+        Route::Artifact=>Subject::Artifact(number(req,b"run")?),
+        Route::BrowserRelease|Route::BrowserArtifact=>{
+            let owner=param(req,b"owner")?;
+            let project=param(req,b"project")?;
+            if !forge_access::valid_project_path(owner,project){return Err(Error::NotFound);}
+            let (release,name,run)=if matches!(route,Route::BrowserRelease) {
+                (number(req,b"file")?,file_name(req)?,0)
+            }else{
+                let run=param(req,b"number")?.parse::<i64>().map_err(|_|Error::BadRequest)?;
+                if run<=0{return Err(Error::BadRequest);}
+                (0,String::new(),run)
+            };
+            Subject::Browser {owner:owner.to_string(),project:project.to_string(),release,name,run}
+        },
+    };
+    let incoming=if upload{
+        let form=matches!(route,Route::Release) &&
+            req.unique_header(b"Content-Type").map_err(|_|Error::BadRequest)?
+                .is_some_and(|x|x.starts_with(b"multipart/form-data"));
+        let size_header:&[u8]=if form { b"X-RF-File-Bytes" } else { b"Content-Length" };
+        let size=header(req,size_header)?.parse::<usize>().map_err(|_|Error::BadRequest)?;
+        if size>limit || req.has_header(b"Content-Range"){return Err(Error::BadRequest);}
+        let expected=if !req.has_header(CHECKSUM){None}else{
+            let hex=header(req,CHECKSUM)?;
+            if hex.len()!=64 || !hex.bytes().all(|b|b.is_ascii_hexdigit()){return Err(Error::BadRequest);}
+            Some(hex.to_string())
+        };
+        Some(Incoming{size,expected,form})
+    }else{None};
+    Ok(Ticket{auth,subject,incoming})
+}
+
+impl Ticket {
+    fn token(&self)->Result<&str,Error>{
+        std::str::from_utf8(self.auth.bytes()).map_err(|_|Error::Forbidden)
     }
-    let run=number(req,b"id")?;
-    let attempt=number(req,b"attempt")?;
-    let kind=value(&args,"kind")?;
-    let (repo,owner)=s.actions.transfer_grant(bearer(req)?,run,attempt,req.method()==b"GET" && kind=="artifact")
-        .map_err(|_|Error::Forbidden)?;
-    let platform=optional(&args,"platform")?;
-    let key=optional(&args,"key")?;
-    if !(kind=="artifact" && platform.is_empty() && key.is_empty() ||
-         kind=="cache" && component(&platform,64) && component(&key,129)){return Err(Error::BadRequest);}
-    Ok(Grant{repo,owner,run,attempt,kind,platform,key,release:0,job:None})
+
+    fn upload_grant(&self,s:&State)->Result<Grant,Error>{
+        let token=self.token()?;
+        match &self.subject {
+            Subject::Release{release,name,project}=>{
+                let (repo,owner,job)=if let Some(repo)=project {
+                    let user=s.access.user(token).map_err(|_|Error::Forbidden)?;
+                    let rows=db(s)?.query("SELECT p.owner_id FROM rf_visible v JOIN rf_repos p ON p.id=v.id
+                        WHERE v.viewer_id=? AND p.id=? AND v.can_write=1",&[I(user.id),I(*repo)]).map_err(database)?;
+                    let Some([I(uid)])=rows.first().map(|x|x.as_slice()) else{return Err(Error::Forbidden);};
+                    (*repo,*uid,None)
+                }else{authorize_file(s,token,*release)?};
+                Ok(Grant{repo,owner,run:0,attempt:0,kind:"asset".to_string(),
+                    platform:String::new(),key:name.clone(),job,release:*release})
+            },
+            Subject::Runner{run,attempt,kind,platform,key,..}=>{
+                let (repo,owner)=s.actions.transfer_grant(token,*run,*attempt,false).map_err(|_|Error::Forbidden)?;
+                Ok(Grant{repo,owner,run:*run,attempt:*attempt,kind:kind.clone(),platform:platform.clone(),
+                    key:key.clone(),release:0,job:None})
+            },
+            _=>Err(Error::Forbidden),
+        }
+    }
 }
 
 // Use a strictly increasing sequence, so successive hits in one second
@@ -206,26 +281,7 @@ fn reserve(s:&State,g:&Grant,size:i64)->Result<(i64,fs::File),Error>{
     Ok((*id,file))
 }
 
-fn receive(s:&State,req:&Request,reader:&mut BodyReader,g:&Grant,id:i64,size:usize,mut file:fs::File)->Result<(),Error>{
-    let hash=if g.release>0 && req.header_values(b"X-RF-SHA256").is_empty(){None}else{Some(header(req,b"X-RF-SHA256")?)};
-    if hash.is_some_and(|x|x.len()!=64 || !x.bytes().all(|b|b.is_ascii_hexdigit())){return Err(Error::BadRequest);}
-    let path=format!("{}/{}",s.files.path,id);
-    let mut buf=vec![0u8;65536];
-    let mut left=size;
-    loop{
-        let n=reader.read(&mut buf).map_err(|_|Error::BadRequest)?;
-        if n==0{break;}
-        if n>left || n>buf.len(){return Err(Error::BadRequest);}
-        file.write_all(&buf[..n]).map_err(|_|Error::ServiceUnavailable)?;
-        left-=n;
-    }
-    if left!=0{return Err(Error::BadRequest);}
-    file.flush().map_err(|_|Error::ServiceUnavailable)?;
-    drop(file);
-    let digest=forge_actions::file_digest(&path).map_err(|_|Error::ServiceUnavailable)?;
-    if hash.is_some_and(|x|!x.eq_ignore_ascii_case(&digest)){return Err(Error::UnprocessableContent);}
-    let current=identify(s,req,g.release>0)?;
-    if current.repo!=g.repo || current.owner!=g.owner{return Err(Error::Forbidden);}
+fn publish(s:&State,g:&Grant,id:i64,digest:String)->Result<(),Error>{
     let ttl=if g.kind=="cache"{s.files.caches}else{s.files.artifacts};
     let mut conn=db(s)?;
     let mut tx=conn.transaction().map_err(database)?;
@@ -247,9 +303,9 @@ fn receive(s:&State,req:&Request,reader:&mut BodyReader,g:&Grant,id:i64,size:usi
             ) WHERE bytes>?)",&[I(g.repo),I(s.files.cache_quota)]).map_err(database)?;
     }
     if g.release>0{
-        if current.job.is_some(){
+        if g.job.is_some(){
             let path=forge_git::repo_path(&s.root,g.repo).map_err(|_|Error::Internal)?;
-            crate::releases::check_job(&mut tx,current.job.as_ref(),g.repo,g.release,&path)?;
+            crate::releases::check_job(&mut tx,g.job.as_ref(),g.repo,g.release,&path)?;
         }
         tx.execute("INSERT INTO rf_release_files(release,file,name)
             SELECT r.id,f.id,? FROM rf_releases r JOIN rf_files f ON r.repo_id=f.repo
@@ -260,47 +316,133 @@ fn receive(s:&State,req:&Request,reader:&mut BodyReader,g:&Grant,id:i64,size:usi
     tx.commit().map_err(database)
 }
 
-fn upload(s:&State,req:&Request,reader:&mut BodyReader,asset:bool)->Reply{
-    let g=identify(s,req,asset)?;
-    let _slot=s.files.slot()?;
-    let size=header(req,b"Content-Length")?.parse::<usize>().map_err(|_|Error::BadRequest)?;
-    if size>s.files.limit{return Err(Error::BadRequest);}
-    let (id,file)=reserve(s,&g,size as i64)?;
-    if let Err(e)=receive(s,req,reader,&g,id,size,file){
-        // Delete only the reservation. A failed transfer must never unlink a
-        // pre-existing file that it did not create. The GC reconciles crashes.
-        let _=db(s)?.execute("DELETE FROM rf_files WHERE id=? AND digest IS NULL",&[I(id)]);
-        return Err(e);
+struct Hash(Sha256);
+impl Digest for Hash {
+    fn update(&mut self,chunk:&[u8])->Result<(),FileError>{
+        self.0.update(chunk).map_err(|_|FileError::Storage)
     }
-    Ok(Response::no_content())
+    fn finish(mut self)->Result<Option<[u8;32]>,FileError>{
+        self.0.finish().map(Some).map_err(|_|FileError::Storage)
+    }
 }
 
-fn send(s:&State,rows:&[Vec<Value>],name:&str)->Reply{
-    let Some([I(id),I(size),T(digest)])=rows.first().map(|r|r.as_slice()) else{return Err(Error::NotFound);};
-    if !filename(name){return Err(Error::BadRequest);}
-    let slot=s.files.slot()?;
-    let path=format!("{}/{}",s.files.path,id);
-    let f=fs::File::open(path.as_str()).map_err(|_|Error::NotFound)?;
-    let source=Mutex::new((f,slot));
-    let expected=*size;
-    let mut response=Response::stream(move |writer|{
-        let mut active=source.lock().map_err(|_|"file unavailable")?;
-        let mut left=expected;
-        let mut buf=vec![0u8;65536];
-        loop {
-            let n=active.0.read(&mut buf).map_err(|_|"read failed")?;
-            if n==0{break;}
-            if n>buf.len() || n as i64>left{return Err("unexpected file size");}
-            writer.write(&buf[..n])?;
-            left-=n as i64;
+fn hex(bytes:&[u8;32])->String{
+    let mut digest=String::with_capacity(64);
+    for &byte in bytes {
+        let digits=b"0123456789abcdef";
+        digest.push(digits[(byte>>4) as usize] as char);
+        digest.push(digits[(byte&15) as usize] as char);
+    }
+    digest
+}
+
+// Only the final publish callback can make a reserved row visible. The guard
+// remains worker-owned through admission failures, disconnects and timeouts.
+struct Reservation<'a> {
+    state:&'a State,
+    id:i64,
+    published:bool,
+}
+
+impl Drop for Reservation<'_>{
+    fn drop(&mut self){
+        if !self.published {
+            if let Ok(mut conn)=db(self.state){
+                let _=conn.execute("DELETE FROM rf_files WHERE id=? AND digest IS NULL",&[I(self.id)]);
+            }
         }
-        if left!=0{return Err("incomplete file");}
-        Ok(())
+    }
+}
+
+struct Draft<'a> {
+    file:fs::File,
+    reservation:Reservation<'a>,
+    grant:&'a Grant,
+    digest:&'a Cell<Option<[u8;32]>>,
+    failure:&'a mut Option<Error>,
+}
+
+impl Pending for Draft<'_> {
+    fn write(&mut self,chunk:&[u8])->Result<usize,FileError>{
+        self.file.write(chunk).map_err(|_|FileError::Busy)
+    }
+    fn seal(&mut self)->Result<(),FileError>{
+        self.file.flush().map_err(|_|FileError::Busy)
+    }
+    fn publish(&mut self)->Result<(),FileError>{
+        let digest=self.digest.get().ok_or(FileError::Incomplete)?;
+        match publish(self.reservation.state,self.grant,self.reservation.id,hex(&digest)) {
+            Ok(())=>{self.reservation.published=true;Ok(())},
+            Err(problem)=>{*self.failure=Some(problem);Err(FileError::Storage)},
+        }
+    }
+    fn discard(&mut self){
+        // Reservation::drop also covers a failure before Uploads::begin calls its opener.
+    }
+}
+
+fn upload(s:&State,t:&Ticket,input:&Incoming,uploads:&Uploads,work:Work<'_>)->Result<Outcome,Error>{
+    let grant=t.upload_grant(s)?;
+    if grant.release==0 && input.expected.is_none(){return Err(Error::BadRequest);}
+    if work.is_cancelled(){return Err(Error::ServiceUnavailable);}
+    let hash=Hash(Sha256::new(input.size as u64).map_err(|_|Error::ServiceUnavailable)?);
+    let (id,file)=reserve(s,&grant,input.size as i64)?;
+    let digest=Cell::new(None);
+    let mut failure=None;
+    let draft=Draft{file,reservation:Reservation{state:s,id,published:false},grant:&grant,
+        digest:&digest,failure:&mut failure};
+    let item=uploads.begin(Some(input.size as u64),hash,||Ok(draft)).map_err(|_|Error::ServiceUnavailable)?;
+    let received=work.receive(item,None,|info|{
+        let measured=info.digest.ok_or(Error::Internal)?;
+        if let Some(expected)=&input.expected {
+            if !expected.eq_ignore_ascii_case(&hex(&measured)){return Err(Error::UnprocessableContent);}
+        }
+        let current=t.upload_grant(s)?;
+        if current.repo!=grant.repo || current.owner!=grant.owner || current.job!=grant.job {
+            return Err(Error::Forbidden);
+        }
+        digest.set(Some(measured));
+        Ok(Decision::Commit)
     });
-    response.content_type(b"application/octet-stream").map_err(|_|Error::Internal)?;
-    response.add_header(b"Content-Disposition",format!("attachment; filename=\"{}\"",name).as_bytes()).map_err(|_|Error::Internal)?;
-    response.add_header(b"X-RF-SHA256",digest.as_bytes()).map_err(|_|Error::Internal)?;
-    Ok(response)
+    if let Some(error)=failure{return Err(error);}
+    received
+}
+
+struct Version { file:fs::File, length:u64, position:u64 }
+
+impl Snapshot for Version {
+    fn length(&self)->Option<u64>{Some(self.length)}
+    fn read_at(&mut self,offset:u64,out:&mut [u8])->Result<usize,FileError>{
+        if self.position!=offset {
+            let at=self.file.seek(SeekFrom::Start(offset)).map_err(|_|FileError::Storage)?;
+            if at!=offset{return Err(FileError::Storage);}
+            self.position=at;
+        }
+        let bytes=self.file.read(out).map_err(|_|FileError::Storage)?;
+        if bytes>out.len(){return Err(FileError::Storage);}
+        self.position+=bytes as u64;
+        Ok(bytes)
+    }
+}
+
+type Object=(Version,Representation);
+
+fn open_object(s:&State,rows:&[Vec<Value>],name:&str)->Result<Object,Error>{
+    let Some([I(id),I(size),T(digest)])=rows.first().map(|r|r.as_slice()) else{return Err(Error::NotFound);};
+    if !filename(name) || *id<=0 || *size<0{return Err(Error::BadRequest);}
+    let path=format!("{}/{}",s.files.path,id);
+    // Keep the existing private numeric layout. Linux flags avoid following a
+    // final symlink or blocking on a FIFO. The operator owns the directory tree.
+    let before=fs::symlink_metadata(path.as_str()).map_err(|_|Error::NotFound)?;
+    if !before.is_file() || before.len()!=*size as u64{return Err(Error::NotFound);}
+    let file=fs::OpenOptions::new().read(true).custom_flags(0o400000|0o4000)
+        .open(path.as_str()).map_err(|_|Error::NotFound)?;
+    let meta=file.metadata().map_err(|_|Error::ServiceUnavailable)?;
+    if !meta.is_file() || meta.len()!=*size as u64{return Err(Error::NotFound);}
+    let tag=format!("\"{}\"",digest);
+    let fields=Representation::new(tag.as_bytes(),b"application/octet-stream",Some(name.as_bytes()),
+        Some(digest.as_bytes()))?;
+    Ok((Version{file,length:meta.len(),position:0},fields))
 }
 
 fn bundle(s:&State,repo:i64,run:i64)->Result<Vec<Vec<Value>>,Error>{
@@ -314,26 +456,51 @@ pub fn summary(s:&State,repo:i64,run:i64)->Result<Option<(i64,String)>,Error>{
     if let Some([_,I(size),T(digest)])=rows.first().map(|r|r.as_slice()){return Ok(Some((*size,digest.clone())));}
     Ok(None)
 }
-pub fn artifact(s:&State,repo:i64,run:i64)->Reply{
-    send(s,&bundle(s,repo,run)?,&format!("artifacts-{}.zip",run))
+fn artifact(s:&State,repo:i64,run:i64)->Result<Object,Error>{
+    open_object(s,&bundle(s,repo,run)?,&format!("artifacts-{}.zip",run))
 }
-pub fn asset(s:&State,repo:i64,release:i64,name:&str)->Reply{
+fn asset(s:&State,repo:i64,release:i64,name:&str)->Result<Object,Error>{
     let rows=db(s)?.query("SELECT f.id,f.size,f.digest FROM rf_files f JOIN rf_release_files a ON a.file=f.id
         JOIN rf_releases r ON a.release=r.id WHERE r.repo_id=? AND r.id=? AND a.name=? AND f.repo=r.repo_id
         AND f.digest IS NOT NULL",&[I(repo),I(release),T(name.to_string())]).map_err(database)?;
-    send(s,&rows,name)
+    open_object(s,&rows,name)
 }
 
-fn download(s:&State,req:&Request)->Reply{
-    let g=identify(s,req,false)?;
-    if g.kind=="artifact" {
-        let source=number(req,b"source")?;
-        if db(s)?.query("SELECT 1 FROM rf_ci_downloads WHERE run=? AND source=?",
-            &[I(g.run),I(source)]).map_err(database)?.is_empty(){return Err(Error::Forbidden);}
-        return artifact(s,g.repo,source);
+fn download(s:&State,t:&Ticket)->Result<Object,Error>{
+    let token=t.token()?;
+    match &t.subject {
+        Subject::Artifact(run)=>{
+            let (repo,_)=s.actions.api_grant(token,"automation").map_err(|_|Error::Forbidden)?;
+            artifact(s,repo,*run)
+        },
+        Subject::Release{release,name,..}=>{
+            let (repo,_,_)=authorize_file(s,token,*release)?;
+            asset(s,repo,*release,name)
+        },
+        Subject::Browser{owner,project,release,name,run}=>{
+            let r=s.access.repo(token,owner,project).map_err(|e|match e{
+                forge_access::Error::Unavailable=>Error::ServiceUnavailable,_=>Error::NotFound,
+            })?;
+            if *run!=0{return artifact(s,r.id,*run);}
+            if !r.write && db(s)?.query("SELECT 1 FROM rf_public_releases WHERE repo_id=? AND id=?",
+                &[I(r.id),I(*release)]).map_err(database)?.is_empty(){return Err(Error::NotFound);}
+            asset(s,r.id,*release,name)
+        },
+        Subject::Runner{run,attempt,kind,platform,key,source,prefix}=>{
+            let (repo,owner)=s.actions.transfer_grant(token,*run,*attempt,kind=="artifact")
+                .map_err(|_|Error::Forbidden)?;
+            if kind=="artifact" {
+                if db(s)?.query("SELECT 1 FROM rf_ci_downloads WHERE run=? AND source=?",
+                    &[I(*run),I(*source)]).map_err(database)?.is_empty(){return Err(Error::Forbidden);}
+                return artifact(s,repo,*source);
+            }
+            cache(s,*run,repo,owner,platform,key,*prefix)
+        },
     }
-    let prefix=req.query_u64(b"prefix").map_err(|_|Error::BadRequest)?.unwrap_or(0);
-    if prefix>1{return Err(Error::BadRequest);}
+}
+
+fn cache(s:&State,run:i64,repo:i64,owner:i64,platform:&str,key:&str,prefix:bool)->Result<Object,Error>{
+
     let mut conn=db(s)?;
     let mut tx=conn.transaction().map_err(database)?;
     let rows=tx.query("SELECT f.id,f.size,f.digest FROM rf_files f JOIN rf_run_state q ON f.run=q.id
@@ -344,39 +511,11 @@ fn download(s:&State,req:&Request)->Reply{
         AND f.expires>unixepoch() AND q.status='success' AND q.label=cur.label AND q.branch=cur.branch
         AND x.event=y.event AND x.pr=y.pr
         AND (f.key=? OR (?=1 AND instr(f.key,?)=1)) ORDER BY f.id DESC LIMIT 1",
-        &[I(g.run),I(g.repo),I(g.owner),T(g.platform),T(g.key.clone()),I(prefix as i64),T(g.key)]).map_err(database)?;
+        &[I(run),I(repo),I(owner),T(platform.to_string()),T(key.to_string()),I(prefix as i64),T(key.to_string())]).map_err(database)?;
     // Open the file before updating recency. Nothing holds this transaction
     // while response bytes are sent, including when a slow client disconnects.
-    let response=send(s,&rows,"cache.zip")?;
+    let response=open_object(s,&rows,"cache.zip")?;
     if let Some([I(file),_,_])=rows.first().map(|r|r.as_slice()){touch_cache(&mut tx,*file)?;}
     tx.commit().map_err(database)?;
     Ok(response)
-}
-
-// Browser routes already set cache policy in web::protect.
-fn private_download(result:Reply)->Reply{
-    let mut response=result?;
-    response.add_header(b"Cache-Control",b"private, no-store").map_err(|_|Error::Internal)?;
-    Ok(response)
-}
-
-pub fn mount(app:&mut App,state:Arc<State>)->io::Result<()>{
-    for (route,asset) in [("/_runner/blob",false),("/api/v1/releases/files",true)]{
-        let s=state.clone();
-        let limits=BodyLimits{bytes:s.files.limit,time:s.files.timeout};
-        app.route_with_reader(b"POST",route.as_bytes(),limits,move |req,_,reader|upload(&s,req,reader,asset))?;
-    }
-    let s=state.clone();
-    app.get(b"/_runner/blob",move |req,_|private_download(download(&s,req)))?;
-    let s=state.clone();
-    app.get(b"/api/v1/artifacts",move |req,_|{
-        let (repo,_)=s.actions.api_grant(bearer(req)?,"automation").map_err(|_|Error::Forbidden)?;
-        private_download(artifact(&s,repo,number(req,b"run")?))
-    })?;
-    app.get(b"/api/v1/releases/files",move |req,_|{
-        let (repo,_,_)=authorize_file(&state,req)?;
-        let name=value(&req.query_values().map_err(|_|Error::BadRequest)?,"name")?;
-        private_download(asset(&state,repo,number(req,b"release")?,&name))
-    })?;
-    Ok(())
 }

@@ -1,0 +1,96 @@
+//! Keep database, Git and filesystem calls off the readiness loop. The
+//! worker key is only a single-use index, never a credential or a path.
+use super::{CHECKSUM, Error, MAX_FILE, Request, Route, State, Ticket, Uploads, Work,
+            download, invalid, io, ticket, upload};
+use fang::{BinaryAdmission, BinaryHeaders, BinaryProgress, BinaryReply, BinaryStream, BodyLimits, RouterBuilder};
+use fang_files_ready::{Body, Limits, ResponsePolicy, Transfer, Workers};
+use fang_resilience::PermitPool;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+pub type FileWorkers = Workers<u64>;
+
+// A cancelled job might never reach the worker. Store only a weak reference
+// here so cancellation drops its credentials immediately. Never reuse IDs.
+struct Tickets {
+    next: u64,
+    pending: Vec<(u64,Weak<Ticket>)>,
+}
+
+impl Tickets {
+    fn insert(&mut self, data:&Arc<Ticket>, limit:usize)->Result<u64,Error>{
+        self.pending.retain(|(_,t)|t.upgrade().is_some());
+        if self.pending.len()>=limit{return Err(Error::ServiceUnavailable);}
+        self.next=self.next.checked_add(1).ok_or(Error::ServiceUnavailable)?;
+        self.pending.push((self.next, Arc::downgrade(data)));
+        Ok(self.next)
+    }
+
+    fn take(&mut self, id:u64)->Result<Arc<Ticket>,Error>{
+        let at=self.pending.iter().position(|(key,_)|*key==id).ok_or(Error::ServiceUnavailable)?;
+        self.pending.swap_remove(at).1.upgrade().ok_or(Error::ServiceUnavailable)
+    }
+}
+
+struct Active { transfer:Transfer, admission:Option<Arc<Ticket>> }
+
+impl BinaryStream for Active {
+    fn work_timeout(&self)->Option<Duration>{self.transfer.work_timeout()}
+    fn admit_request(&mut self, req:&Request)->Result<BinaryAdmission,Error>{
+        let result=self.transfer.admit_request(req)?;
+        if matches!(&result,BinaryAdmission::Accept){self.admission=None;}
+        Ok(result)
+    }
+    fn consume(&mut self, data:&[u8])->Result<BinaryProgress,Error>{self.transfer.consume(data)}
+    fn reply(&mut self)->Result<BinaryReply,Error>{self.transfer.reply()}
+    fn headers(&mut self, headers:&mut BinaryHeaders)->Result<(),Error>{self.transfer.headers(headers)}
+    fn produce(&mut self, out:&mut[u8])->Result<BinaryProgress,Error>{self.transfer.produce(out)}
+}
+
+pub fn mount(builder:&mut RouterBuilder,state:Arc<State>)->io::Result<FileWorkers>{
+    let lifetime=state.files.timeout;
+    let workers=state.files.capacity;
+    let limit=state.files.limit;
+    let origin=state.origin.clone();
+    let uploads=Uploads::new(workers,limit as u64).map_err(|_|invalid("File upload budget"))?;
+    let permits=PermitPool::new(workers).ok_or_else(||invalid("File transfer budget"))?;
+    // The operator may lower the upload limit without losing read access to existing objects.
+    let limits=Limits{workers,work_timeout:lifetime.min(Duration::from_secs(30)),lifetime,
+        write_idle:lifetime.min(Duration::from_secs(60)),object_bytes:MAX_FILE};
+    let tickets=Arc::new(Mutex::new(Tickets{next:0,pending:Vec::with_capacity(workers)}));
+    let take=tickets.clone();
+    let pool=Workers::new(limits,permits,move |id:u64,work:Work<'_>|{
+        let t=take.lock().map_err(|_|Error::ServiceUnavailable)?.take(id)?;
+        if let Some(input)=&t.incoming{return upload(&state,&t,input,&uploads,work);}
+        let (object,meta)=download(&state,&t)?;
+        work.send(object,meta)
+    }).map_err(|_|invalid("File workers"))?;
+    let policy=ResponsePolicy::default().empty_commit().checksum_field(CHECKSUM)
+        .map_err(|_|invalid("File response policy"))?;
+    let files=pool.files().with_responses(policy);
+    for (path,route) in [
+        ("/_runner/blob",Route::Runner),
+        ("/api/v1/releases/files",Route::Release),
+        ("/api/v1/artifacts",Route::Artifact),
+        ("/:owner/:project/releases/files",Route::BrowserRelease),
+        ("/:owner/:project/actions/:number/artifact",Route::BrowserArtifact),
+    ] {
+        for method in ["GET","HEAD","POST"] {
+            if method=="POST" && !matches!(route,Route::Runner|Route::Release){continue;}
+            let origin=origin.clone();
+            let tickets=tickets.clone();
+            let handle=files.clone();
+            let bytes=if matches!(route,Route::Release){(limit+2048).min(MAX_FILE)}else{limit};
+            builder.add_pattern_with_binary(method.as_bytes(),path.as_bytes(),BodyLimits{bytes,time:lifetime},
+                move |req,_,signal|{
+                    let data=Arc::new(ticket(req,route,&origin,limit)?);
+                    let id=tickets.try_lock().map_err(|_|Error::ServiceUnavailable)?.insert(&data,workers)?;
+                    let transfer=if let Some(input)=&data.incoming{
+                        handle.upload(id,req,signal,if input.form{Body::SingleFile}else{Body::Raw})?
+                    }else{handle.download(id,req,signal)?};
+                    Ok(Active{transfer,admission:Some(data)})
+                },&[]).map_err(invalid)?;
+        }
+    }
+    Ok(pool)
+}
