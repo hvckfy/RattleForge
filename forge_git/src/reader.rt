@@ -20,37 +20,58 @@ impl From<ReadError> for Error {
 
 /// Keep the bare repository and its object format checked once per view.
 /// Never cache a user grant, a live branch tip or an object visibility decision.
-pub struct Reader<'a>(Repository<'a>);
+pub struct Reader<'a> {
+    path: &'a str,
+    repo: Repository<'a>,
+}
 
 impl<'a> Reader<'a> {
     pub fn open(path: &'a str) -> Result<Self, Error> {
-        Ok(Self(Repository::open(path)?))
+        Ok(Self { path, repo: Repository::open(path)? })
     }
 
     pub fn open_until(path: &'a str, stop: &'a std::sync::atomic::AtomicBool, deadline: std::time::Instant)
         -> Result<Self, Error> {
-        Ok(Self(Repository::open_until(path, Some(stop), deadline)?))
+        Ok(Self { path, repo: Repository::open_until(path, Some(stop), deadline)? })
+    }
+
+    /// Reuse the repository check, but always resolve a live branch or tag.
+    /// Full object IDs still need a reachable ref as a witness.
+    pub fn comparison_base(&self, name: &str) -> Result<String, Error> {
+        if valid_oid(name) {
+            crate::visible_commit(self.path, name)?;
+            return Ok(name.to_string());
+        }
+        if !valid_branch(name) { return Err(Error::InvalidInput); }
+        match self.repo.resolve(name) {
+            Ok(oid) => return Ok(oid),
+            Err(ReadError::Git) => (),
+            Err(e) => return Err(e.into()),
+        }
+        let oid = self.repo.resolve_tag(name)?;
+        crate::visible_commit(self.path, &oid)?;
+        Ok(oid)
     }
 
     pub fn default_branch(&self) -> Result<String, Error> {
-        Ok(self.0.symbolic_head()?.ok_or(Error::Git)?.branch)
+        Ok(self.repo.symbolic_head()?.ok_or(Error::Git)?.branch)
     }
 
     pub fn branches(&self) -> Result<Vec<Branch>, Error> {
-        Ok(self.0.branches()?)
+        Ok(self.repo.branches()?)
     }
 
     pub fn log(&self, oid: &str, limit: usize) -> Result<Vec<Commit>, Error> {
         if limit == 0 && valid_oid(oid) { return Ok(Vec::new()); }
-        Ok(self.0.log(oid, limit)?.commits)
+        Ok(self.repo.log(oid, limit)?.commits)
     }
 
     pub fn tree(&self, oid: &str, path: &str) -> Result<Vec<Entry>, Error> {
-        Ok(self.0.tree(oid, path)?)
+        Ok(self.repo.tree(oid, path)?)
     }
 
     pub fn blob(&self, oid: &str, path: &str) -> Result<Vec<u8>, Error> {
-        Ok(self.0.blob(oid, path)?)
+        Ok(self.repo.blob(oid, path)?)
     }
 
     /// Prefer Markdown. Reuse the root entries just rendered by the caller.

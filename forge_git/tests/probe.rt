@@ -117,6 +117,11 @@ fn pull_request(repo: &str) {
     }
     forge_git::create_at(repo,"snapshot",&base,true).unwrap();
     assert_eq!(forge_git::comparison_base(repo,"snapshot").unwrap(),base);
+    let reader = forge_git::Reader::open(repo).unwrap();
+    assert_eq!(reader.comparison_base("snapshot").unwrap(),base);
+    assert_eq!(reader.comparison_base("feature/saved").unwrap(),head);
+    assert_eq!(reader.comparison_base(&head).unwrap(),head);
+    assert!(reader.comparison_base(&orphan).is_err());
     for method in ["merge","squash","rebase"]{
         forge_git::create_at(repo,method,&base,false).unwrap();
         assert!(forge_git::merge_as(repo,method,&base,"feature/saved",&next,method,"stale").is_err());

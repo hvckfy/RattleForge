@@ -112,8 +112,8 @@ jobs:
       - name: Exercise simultaneous Git, MCP and heartbeat traffic
         if: "!cancelled() && steps.compile.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.package == false"
         run: |
-          python3 bench/workers/run.py bin/rattleforge --seconds 3 --rounds 1
-          python3 bench/workers/run.py bin/rattleforge --seconds 3 --rounds 1 --tls
+          python3 bench/workers/run.py bin/rattleforge --seconds 3 --rounds 1 --check-burst
+          python3 bench/workers/run.py bin/rattleforge --seconds 3 --rounds 1 --check-burst --tls
       - name: Package Linux services and container images
         if: github.event_name == 'push' || inputs.package
         env:

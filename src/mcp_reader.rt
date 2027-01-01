@@ -80,11 +80,11 @@ fn checkpoint(budget:&Budget<'_>)->Result<(),ReadFault> {
     if budget.stopped(){return Err(ReadFault::Unavailable);}
     Ok(())
 }
-fn branch(store:&str,reader:&git::Reader<'_>,requested:&str,budget:&Budget<'_>)->Result<(String,String),ReadFault> {
+fn branch(reader:&git::Reader<'_>,requested:&str,budget:&Budget<'_>)->Result<(String,String),ReadFault> {
     let name=if requested.is_empty(){reader.default_branch()?}else{requested.to_string()};
     if name.len()>200 || (!git::valid_branch(&name) && !git::valid_oid(&name)){return Err(ReadFault::Invalid);}
     checkpoint(budget)?;
-    let oid=git::comparison_base(store,&name)?;
+    let oid=reader.comparison_base(&name)?;
     checkpoint(budget)?;
     Ok((name,oid))
 }
@@ -178,15 +178,15 @@ pub fn read_repo(auth:&McpAccountAuth,a:&Access,server_root:&str,server_db:&str,
             match other {
                 RepoRead::Metadata=>metadata(&granted,&reader,budget),
                 RepoRead::Tree{branch:target,path}=>{
-                    let (name,oid)=branch(&store,&reader,target,budget)?;
+                    let (name,oid)=branch(&reader,target,budget)?;
                     tree(&reader,&name,&oid,path)
                 }
                 RepoRead::File{branch:target,path}=>{
-                    let (name,oid)=branch(&store,&reader,target,budget)?;
+                    let (name,oid)=branch(&reader,target,budget)?;
                     file(&reader,&name,&oid,path,budget)
                 }
                 RepoRead::Commits{branch:target}=>{
-                    let (name,oid)=branch(&store,&reader,target,budget)?;
+                    let (name,oid)=branch(&reader,target,budget)?;
                     commits(&reader,&name,&oid)
                 }
                 _=>Err(ReadFault::Invalid),

@@ -164,6 +164,22 @@ def once(factory, name, request):
         connection.close()
 
 
+def check_burst(factory, requests):
+    """Match the highest concurrency in the Forgejo comparison."""
+    count = 32
+    gate = Barrier(count, timeout=10)
+
+    def history(_):
+        gate.wait()
+        return once(factory, "git", requests["git"])
+
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        results = Counter(pool.map(history, range(count)))
+    print(json.dumps({"history_burst": dict(results)}), flush=True)
+    check(results["ok"] == count, "History queue rejected concurrent reads")
+    check(once(factory, "heartbeat", requests["heartbeat"]) == "ok", "Heartbeat after history burst")
+
+
 def summarize(samples, errors, elapsed):
     values = sorted(samples)
     check(values, "At least one request category made no progress")
@@ -258,6 +274,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=3, choices=range(1, 21), metavar="N")
     parser.add_argument("--pairs", type=int, default=2, choices=range(1, 33), metavar="N")
     parser.add_argument("--tls", action="store_true")
+    parser.add_argument("--check-burst", action="store_true", help="Check 32 simultaneous history reads after timing")
     args = parser.parse_args()
     binaries = {"candidate": args.binary.resolve(strict=True)}
     if args.baseline:
@@ -283,6 +300,8 @@ def main():
                         print(json.dumps({"repeat": repeat + 1, "binary": label, "claim_ms": round(claim, 4),
                                           **result}), flush=True)
                         failed |= any(row["errors"] for row in result["requests"].values())
+                    if args.check_burst:
+                        check_burst(factory, requests)
                     runner_post("finish?id=1&attempt=1&success=1", 204, runner)
     if failed:
         raise SystemExit("One or more requests failed, inspect the error counts")

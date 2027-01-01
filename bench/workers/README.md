@@ -7,10 +7,15 @@ account, project, commit, credential set and leased Actions job for each binary
 and repeat. Do not run it alongside the smoke tests on the same host.
 
 ```sh
-python3 bench/workers/run.py bin/rattleforge --seconds 3 --rounds 1
+python3 bench/workers/run.py bin/rattleforge --seconds 3 --rounds 1 --check-burst
 python3 bench/workers/run.py bin/rattleforge --baseline /tmp/forge-before --rounds 6 --seconds 20 > http.jsonl
 python3 bench/workers/run.py bin/rattleforge --baseline /tmp/forge-before --rounds 6 --seconds 20 --tls > tls.jsonl
 ```
+
+Use `--check-burst` for the extra history queue regression test. It starts
+32 readers together after both timed phases and checks one more heartbeat.
+The `history_burst` line reports individual response counts. This check is
+separate from the timed workload.
 
 The optional baseline must have the same login, runner enrollment, MCP token
 and manual job forms as commit `4619a14`. Both binaries use the same generator.

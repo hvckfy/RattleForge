@@ -26,8 +26,13 @@ Only named arguments from the advertised schema are accepted. Duplicate keys,
 extra properties, nulls and type mismatches cannot invoke a tool. The encoded
 response limit is 1 MiB. Check the result's `isError` even on HTTP 200.
 Malformed envelopes return 400, invalid credentials 401, a mismatched origin
-403 and unsupported media types 415. Four requests can be active at once.
-Additional requests receive 429. The 60-second timeout is cooperative.
+403 and unsupported media types 415. The Fang profile caps concurrent
+invocations at four and returns 429 on saturation. The 60-second timeout
+is cooperative. The 0.2.1 server takes a borrowed request and dispatches
+tools synchronously on the listener. Expensive MCP calls can still delay
+other traffic. File, tree and history reads reuse a checked Git repository
+for the duration of a request. See the [mixed workload test](../bench/workers/README.md)
+before sizing a deployment.
 
 RattleForge validates the current account and credential generation before
 dispatch and again before returning the result. Read-only credentials expose

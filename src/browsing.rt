@@ -4,7 +4,7 @@ use crate::{State, i18n, invalid, projects, web::{self, Reply, Viewer}};
 use fang::{ApplicationError as Error, BinaryProgress, BinaryReply, BinarySignal,
     BinaryStream, BodyLimits, RouterBuilder, TextValues};
 use fang_secrets::{Secret, Length};
-use fang_workers::{Executor, ExecutorConfig, JobContext, Submitter, Ticket};
+use fang_workers::{Executor, ExecutorConfig, JobContext, SubmissionError, Submitter, Ticket};
 use std::io;
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
@@ -49,6 +49,7 @@ fn render(state: &State, job: &Job, deadline: Instant) -> Reply {
 
 struct Pending {
     job: Option<Job>,
+    contention: u8,
     submitter: Submitter<Job>,
     ticket: Option<Ticket<Job>>,
     output: Output,
@@ -69,8 +70,19 @@ impl BinaryStream for Pending {
     fn produce(&mut self, _: &mut [u8]) -> Result<BinaryProgress, Error> { Err(Error::Internal) }
     fn reply(&mut self) -> Result<BinaryReply, Error> {
         if let Some(job) = self.job.take() {
-            self.ticket = Some(self.submitter.try_submit(job, 1, Duration::from_secs(30))
-                .map_err(|_| Error::ServiceUnavailable)?);
+            match self.submitter.try_submit(job, 1, Duration::from_secs(30)) {
+                Ok(ticket) => self.ticket = Some(ticket),
+                // A worker briefly owns the admission lock. Yield to the
+                // listener before resubmitting this still unaccepted read.
+                // Never repeat an accepted job or retry a full queue.
+                Err(SubmissionError::Contended(job, _)) if self.contention < 4 => {
+                    self.contention += 1;
+                    if !matches!(job.signal.notify(), Ok(true)) { return Err(Error::ServiceUnavailable); }
+                    self.job = Some(job);
+                    return Ok(BinaryReply::Pending);
+                }
+                Err(_) => return Err(Error::ServiceUnavailable),
+            }
         }
         let mut slot = match self.output.try_lock() {
             Ok(slot) => slot,
@@ -85,7 +97,7 @@ impl BinaryStream for Pending {
 }
 
 pub fn mount(router: &mut RouterBuilder, state: Arc<State>) -> io::Result<Executor<Job>> {
-    let config = ExecutorConfig { workers: 4, max_queued: 12, max_cost: 16 };
+    let config = ExecutorConfig { workers: 4, max_queued: 32, max_cost: 36 };
     let workers = Executor::new(config, move |job: Job, context: &JobContext<'_>| {
         if context.is_cancelled() || job.signal.is_closed() { return; }
         let reply = web::protect(render(&state, &job, context.deadline()), job.display, POLICY);
@@ -103,7 +115,7 @@ pub fn mount(router: &mut RouterBuilder, state: Arc<State>) -> io::Result<Execut
             let job = Job { route, owner: web::param(req,b"owner")?.to_string(),
                 project: web::param(req,b"project")?.to_string(), session, display: i18n::display(req),
                 params: req.query_values().map_err(|_| Error::BadRequest)?, signal, output: output.clone(), stop: stop.clone() };
-            Ok(Pending { job: Some(job), submitter: submitter.clone(), ticket: None, output, stop })
+            Ok(Pending { job: Some(job), contention: 0, submitter: submitter.clone(), ticket: None, output, stop })
         }, &[]).map_err(invalid)?;
     }
     Ok(workers)

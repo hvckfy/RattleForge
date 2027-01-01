@@ -157,7 +157,7 @@ Each server opens one listener with **48 concurrent connections**, up to
 [Live updates](../../docs/web-interface.md#live-updates) can occupy up to
 12 of these connections. Git, file transfers and repository browsing use
 separate worker pools. Reads of the repository tree, file view and commit
-list share four workers with room for 12 queued requests and a 30-second
+list share four workers with room for 32 queued requests and a 30-second
 job deadline. A saturated pool can return HTTP 503.
 
 Set optional limits in the server environment and restart. Use positive

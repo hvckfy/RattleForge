@@ -43,15 +43,7 @@ pub fn comparison_base(repo:&str,name:&str)->Result<String,Error>{
         return Ok(name.to_string());
     }
     if !valid_branch(name){return Err(Error::InvalidInput);}
-    let read = rattle_git::Repository::open(repo)?;
-    match read.resolve(name) {
-        Ok(oid) => return Ok(oid),
-        Err(rattle_git::Error::Git) => (),
-        Err(error) => return Err(error.into()),
-    }
-    let oid = read.resolve_tag(name)?;
-    visible_commit(repo,&oid)?;
-    Ok(oid)
+    crate::Reader::open(repo)?.comparison_base(name)
 }
 
 /// Return parent IDs and the commit message. Author and subject are also
