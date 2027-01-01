@@ -1,6 +1,6 @@
-# Git transfer paths in RattleForge 0.1.0
+# Git transfer paths in RattleForge 0.1.1
 
-The server mounts Git Smart HTTP and browser archives on the same Fang 0.2.1
+The server mounts Git Smart HTTP and browser archives on the same Fang 0.3.0
 readiness driver for direct HTTPS and HTTP behind a TLS proxy. SSH continues
 to use the separate forced command. See the [transfer limits and proxy
 settings](../forge_git_http/README.md#transfer-limits) before upgrading.

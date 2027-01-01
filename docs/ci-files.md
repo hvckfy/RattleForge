@@ -100,11 +100,12 @@ To resume a release upload with a release key or a scoped job token:
    cannot continue or finalize a transfer.
 
 Each continuation reserves the full size once. The service keeps at most
-32 active or paused continuations. The digest context is held in memory
-for `RF_FILE_TIMEOUT_SECONDS` from the first request. Start again from zero
-after expiry or a server restart. The scheduler removes abandoned disk
-reservations after their cleanup deadline. Ordinary uploads and multipart
-uploads discard their reservations on interruption.
+32 active or paused continuations. Each retains its SHA-256 state in memory
+and one open, unnamed file for `RF_FILE_TIMEOUT_SECONDS` from the first
+request. A timer releases expired drafts even without traffic. Start again
+from zero after expiry or a server restart. The scheduler clears abandoned
+quota reservations after their cleanup deadline. Ordinary uploads and
+multipart uploads discard their reservations on interruption.
 
 ## CI transport
 
@@ -153,11 +154,32 @@ Each worker hashes accepted bytes once as it writes to a staging object.
 Only the final grant check and successful metadata transaction make that
 object visible. Network transfers hold no SQLite write lock.
 
-Keep `RF_DATA/blobs` and its parents under exclusive operator control.
-Files use private numeric names and exclusive creation. The service still
-relies on a trusted directory tree pending the
-[rooted file contract](https://github.com/hvckfy/Rattle-Fang/issues/807).
+### Storage and upgrades
+
+The [Fang Linux adapter](https://github.com/hvckfy/Rattle-Fang/tree/eb3c0179/packages/fang-files/linux)
+requires Linux x86-64, a stable procfs, `openat2`, `O_TMPFILE`, `fsync`
+and hard-link publication on a local filesystem. Use a canonical absolute
+`RF_DATA` path. The service creates `RF_DATA/blobs` with mode 0700. Keep it
+owned by the service user and keep all ancestors under operator control.
 Never mount a writable runner workspace into this tree.
+
+The server pins the directory at startup. Uploads write to unnamed inodes.
+After sealing and validating a file the server links it as `object-<id>`
+with mode 0400. An existing name prevents publication. Each download
+reads from one open snapshot, including after a rename or unlink.
+
+For an upgrade, stop both the old server and scheduler and take a consistent
+backup before starting the new server. Startup migrates committed numeric
+files in place using hard links. No second copy of the object is needed.
+After an interruption restart the same version. It recognizes an unfinished
+link or verifies the remaining object against the stored SHA-256. If the
+names conflict or permissions are invalid, check the backup and repair the
+directory offline. To roll back, restore the database and files together.
+
+The filesystem link and SQLite commit are separate. A crash between them
+can leave an object without a committed record. Reconcile such names
+offline against the backup. Cleanup skips unpublished names and checks
+the identity of the open directory against the server's startup record.
 
 The [scheduler](../ci/README.md) removes abandoned uploads, expired caches
 and unpinned artifacts in batches. Allow disk headroom for staging, Git,
@@ -193,4 +215,5 @@ It uploads and downloads two files concurrently at each size (100 MiB
 and 5 GiB per client), compares whole-object digests with `sha256sum`
 and reports sampled idle and peak server RSS in KiB. The ordinary smoke
 test covers binary and empty uploads, multipart framing, resumption,
-range validators, slot exhaustion, disconnect cleanup and access denial.
+range validators, slot exhaustion, disconnect cleanup, access denial,
+directory pinning and two restarts across legacy and interrupted migrations.

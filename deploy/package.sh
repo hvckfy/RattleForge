@@ -22,7 +22,7 @@ cp --parents README.md MODULE.bazel api/automation.{json,rt} forge_{git,git_http
   docs/forgejo-comparison.{md,csv} docs/design/*.html bench/forgejo/{README,KANBAN}.md bench/workers/README.md \
   deploy/runner/README.md runner/{README,LINUX,NATIVE}.md "$stage/$server/"
 mkdir -p "$stage/$server/docs/licenses"
-cp docs/{actions,runner-power,automation,boards,ci-files,git-transport,history,mcp,web-interface}.md "$stage/$server/docs/"
+cp docs/{actions,runner-power,automation,boards,ci-files,fang-packages,git-transport,history,mcp,web-interface}.md "$stage/$server/docs/"
 cp docs/licenses/markdown-it-MIT.txt docs/licenses/rattle-fang-favicon-Apache-2.0.txt "$stage/$server/docs/licenses/"
 cp forge_ssh/README.md "$stage/$server/SSH.md"
 for service in "$server" "$worker"; do

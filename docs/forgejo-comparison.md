@@ -1,7 +1,7 @@
 # RattleForge vs Forgejo 17.0.5
 
 These historical numbers apply to the listed alpha builds. For the Fang
-0.2.1 development branch, [measure worker contention](../bench/workers/README.md)
+0.3.0 development branch, [measure worker contention](../bench/workers/README.md)
 separately and repeat the [Forgejo procedure](../bench/forgejo/README.md)
 before drawing performance conclusions.
 

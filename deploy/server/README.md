@@ -8,8 +8,9 @@ and give one server exclusive use of its data directory.
 
 ## Configuration shared by both installations
 
-Install the OpenSSL command-line tools on the host. For a fresh installation,
-create the configuration once.
+Install the OpenSSL command-line tools on the host. Native deployments
+need Git 2.43 or later for all merge modes, including replay with an
+explicit merge base. Create the configuration once for a fresh installation.
 
 ```bash
 bash deploy/server/create-env.sh
@@ -151,7 +152,7 @@ systemctl status rattleforge.service
 ## Limits and reverse proxy
 
 Both `serve` and `serve-tls` use the HTTP/1 readiness driver in
-[Fang 0.2.1](https://github.com/hvckfy/Rattle-Fang/tree/30613e3e4a69c5974bc5c4e6417945bb2f3b0232).
+[Fang 0.3.0](https://github.com/hvckfy/Rattle-Fang/tree/eb3c017963684453df0273cc1ec884357ebb72ba).
 Each server opens one listener with **48 concurrent connections**, up to
 16 requests per connection and a five-second TLS handshake deadline.
 [Live updates](../../docs/web-interface.md#live-updates) can occupy up to
@@ -160,7 +161,9 @@ separate worker pools. Reads of the repository tree, file view and commit
 list share four workers with room for 32 queued requests and a 30-second
 job deadline. A saturated pool can return HTTP 503.
 
-Set optional limits in the server environment and restart. Use positive
+Set optional limits in the server environment and restart. Fang Config
+reads the eleven listed overrides once at startup. An invalid override
+stops startup and reports the variable name. Use positive
 decimal integers without unit suffixes. The listener read timeout is 60
 seconds. Its write timeout is the larger of the two transfer timeouts.
 Individual routes also enforce their own deadlines.
@@ -191,10 +194,7 @@ previously stored files readable. File admission and finalization get up to
 30 seconds each. Downloads allow gaps of up to 60 seconds between writes.
 A shorter configured lifetime takes precedence.
 
-Keep the data directory and every parent under trusted operator control.
-Prevent symlinks or directory replacements by other users, including
-runners. The runtime changes for concurrent replacement beneath a retained
-filesystem root are tracked in [Fang #807](https://github.com/hvckfy/Rattle-Fang/issues/807).
+See [blob storage on Linux](#blob-storage-on-linux) before choosing a volume.
 
 For a local nginx TLS virtual host with `serve`, the following location
 uses the default 8 GiB file limit plus 2048 bytes for multipart framing.
@@ -306,9 +306,29 @@ profile migrations introduced in alpha.13.
    binaries and scheduler together. Replacing just the executable leaves the new
    database schema in place. Never run bootstrap again during an upgrade.
 
+### Blob storage on Linux
+
+RattleForge 0.1.1 uses [Fang’s Linux file adapter](https://github.com/hvckfy/Rattle-Fang/tree/eb3c017963684453df0273cc1ec884357ebb72ba/packages/fang-files/linux).
+Use a private local volume, a canonical absolute `RF_DATA` path and trusted
+ancestors. The server creates `blobs/` if missing. The directory must be
+owned by the service UID with mode 0700. Use the same UID and volume in
+the scheduler. Test `openat2`, `O_TMPFILE`, hard-link publication through
+`/proc/self/fd` and file synchronization on the chosen filesystem inside
+the actual service or container. Keep external writers and mount changes
+out of the storage tree.
+
+At first startup, committed numeric blobs become `object-<id>` with
+mode 0400. Migration uses a hard link on the same filesystem and keeps
+each ID and checksum. It can resume after interruption. A name collision,
+wrong owner, unexpected file kind or inconsistent metadata can stop startup.
+Keep the backup and investigate the cause before retrying. Never merge
+directories by copying files over an existing store. Confirm a previously
+uploaded file downloads with its recorded checksum before restarting the
+matching scheduler. Use the saved data snapshot for rollback to 0.1.0.
+
 ### Secrets, job leases and rollback
 
-Use the original `RF_SECRETS_KEY`. The Fang 0.2.1 adapter keeps the existing
+Use the original `RF_SECRETS_KEY`. The Fang 0.3.0 adapter keeps the existing
 AES-256-GCM storage layout (12-byte nonce, ciphertext, 16-byte tag) and
 authenticated record context. There is no bulk re-encryption. The key
 decoder and decrypted records use wiping buffers. Restoring a database

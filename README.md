@@ -4,17 +4,17 @@ A small, invite-only Git forge for a private domain. The server uses Rattle,
 Fang, SQLite and the system Git executable. It serves Russian and English HTML. Editing works without
 JavaScript. Local scripts enhance Markdown, diff preview, syntax coloring and live updates.
 
-**0.1.0 development branch for Linux x86-64.** See the [server](deploy/server/README.md) and
+**0.1.1 development branch for Linux x86-64.** See the [server](deploy/server/README.md) and
 [runner](deploy/runner/README.md) installation guides for systemd and Docker.
 Use a disposable data directory for the first Linux validation. Do not
 point it at existing Forgejo storage.
 
-The [build](MODULE.bazel) pins the Fang 0.2.1 packages to
-[`30613e3e`](https://github.com/hvckfy/Rattle-Fang/tree/30613e3e4a69c5974bc5c4e6417945bb2f3b0232).
+The [build](MODULE.bazel) pins the Fang 0.3.0 packages to
+[`eb3c0179`](https://github.com/hvckfy/Rattle-Fang/tree/eb3c017963684453df0273cc1ec884357ebb72ba).
 The loopback HTTP and direct HTTPS modes each use a readiness-driven HTTP/1
 listener with 48 connections and up to 16 requests per connection. Git
 transfers, disk files and repository browsing use separate worker pools.
-See [server limits and proxy configuration](deploy/server/README.md#limits-and-reverse-proxy).
+See the [Fang package map](docs/fang-packages.md) and [server limits and proxy configuration](deploy/server/README.md#limits-and-reverse-proxy).
 
 See the [measured comparison with Forgejo](docs/forgejo-comparison.md) for
 throughput, CPU, tail latency, memory, Git transfers and the test conditions.
@@ -117,7 +117,7 @@ before switching your server, SSH helper and scheduler to the new release.
 
 ## First Linux validation
 
-Target x86-64 Linux, glibc 2.34 or later, Git 2.31+, Bazel 9.3.1 and the Rattle
+Target x86-64 Linux, glibc 2.34 or later, Git 2.43+, Bazel 9.3.1 and the Rattle
 toolchain. The root module pins Fang, the process fork and Rattle. Keep
 Fang's isolated OpenSSL provider for the password implementation. Its build
 also needs GCC, make, Perl and GnuPG. Use Python 3.10+, PyYAML and the
@@ -135,7 +135,7 @@ no migration. Actions and disk storage install additional tables on startup.
 ```sh
 bazel build //:rattleforge //forge_ssh:rattleforge_ssh
 bazel test //forge_access:access_test //forge_work:work_test //forge_git_http:http_test //forge_ssh:ssh_test
-bazel test //forge_pull:pull_test //forge_actions:actions_test
+bazel test //forge_pull:pull_test //forge_actions:actions_test //transfer_limits:limits_test
 python3 tests/smoke.py bazel-bin/rattleforge
 python3 tests/https.py bazel-bin/rattleforge
 python3 forge_ssh/tests/transport.py bazel-bin/rattleforge bazel-bin/forge_ssh/rattleforge_ssh
@@ -195,15 +195,18 @@ project shows commands to transfer branches, history and tags from a local
 bare clone. LFS objects, users and discussions require separate migration.
 Back up `forge.db`, `repos/` and `blobs/` together with all writers stopped.
 
-## Filesystem requirements and next version
+## Storage on Linux
 
-The storage root and all parent directories must be under trusted operator
-control. Keep writable runner workspaces outside this tree.
-[Fang #807](https://github.com/hvckfy/Rattle-Fang/issues/807) tracks the
-runtime contracts for opening and creating objects beneath a retained root,
-including concurrent replacements. Adoption of those contracts remains
-pending. Static browser assets stay embedded. The planned 0.1.1 update
-targets Fang 0.3.0 and requires a separate compatibility review.
+The [Linux adapter for Fang #807](https://github.com/hvckfy/Rattle-Fang/issues/807)
+owns the private directory for artifacts, caches and release files. Use a
+local filesystem with `openat2`, `O_TMPFILE`, hard links and procfs.
+Keep runner workspaces outside the service data directory. Static browser
+assets stay embedded.
+
+**Before upgrading**, stop all writers and back up the database, repositories
+and blobs together. First start migrates numeric blob names to immutable
+`object-<id>` names. Rollback requires the matching snapshot. Read the
+[upgrade instructions](deploy/server/README.md#blob-storage-on-linux) first.
 
 ## Design references
 
