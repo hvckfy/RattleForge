@@ -162,7 +162,14 @@ def running(binary, root, password):
     }
     subprocess.run([binary, "bootstrap", "alice"], check=True, timeout=30, cwd=root,
                    env=dict(env, RF_BOOTSTRAP_PASSWORD=password))
-    process = subprocess.Popen([binary, "serve"], cwd=root, env=dict(env, RF_RUNNER_KEY=secrets.token_hex(32)))
+    env["RF_RUNNER_KEY"] = secrets.token_hex(32)
+    with serving(binary, root, env) as pid:
+        yield pid, lambda: serving(binary, root, env)
+
+
+@contextmanager
+def serving(binary, root, env):
+    process = subprocess.Popen([binary, "serve"], cwd=root, env=env)
     try:
         deadline = time.monotonic() + 20
         while True:
@@ -912,7 +919,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rattleforge-smoke-") as directory:
         root = Path(directory).resolve()
         password = secrets.token_hex(18)
-        with running(binary, root, password) as server_pid:
+        with running(binary, root, password) as (server_pid, restart):
             owner, member = accounts(password)
             git_settings(owner, member)
             projects(owner, member, root)
@@ -933,6 +940,8 @@ def main():
             from history_cases import check_history
             check_history(owner, root)
             preferences(owner)
+        from files_cases import check_upgrade
+        check_upgrade(root, restart, owner)
     print("RattleForge web smoke checks passed")
 
 

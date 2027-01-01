@@ -7,8 +7,22 @@ use fang_files_ready::{Body, Limits, ResponsePolicy, Transfer, Workers};
 use fang_resilience::PermitPool;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+use super::resume::Paused;
+use std::thread;
 
-pub type FileWorkers = Workers<u64>;
+pub struct FileWorkers {
+    pool:Workers<u64>,
+    paused:Arc<Paused>,
+    cleanup:thread::JoinHandle<()>,
+}
+
+impl FileWorkers {
+    pub fn shutdown(self){
+        self.pool.shutdown();
+        self.paused.stop();
+        let _=self.cleanup.join();
+    }
+}
 
 // A cancelled job might never reach the worker. Store only a weak reference
 // here so cancellation drops its credentials immediately. Never reuse IDs.
@@ -52,6 +66,7 @@ pub fn mount(builder:&mut RouterBuilder,state:Arc<State>)->io::Result<FileWorker
     let workers=state.files.capacity;
     let limit=state.files.limit;
     let origin=state.origin.clone();
+    let paused=state.files.paused.clone();
     let uploads=Uploads::new(workers,limit as u64).map_err(|_|invalid("File upload budget"))?;
     let permits=PermitPool::new(workers).ok_or_else(||invalid("File transfer budget"))?;
     // The operator may lower the upload limit without losing read access to existing objects.
@@ -92,5 +107,7 @@ pub fn mount(builder:&mut RouterBuilder,state:Arc<State>)->io::Result<FileWorker
                 },&[]).map_err(invalid)?;
         }
     }
-    Ok(pool)
+    let expiry=paused.clone();
+    let cleanup=thread::Builder::new().spawn(move ||expiry.expire(lifetime))?;
+    Ok(FileWorkers{pool,paused,cleanup})
 }

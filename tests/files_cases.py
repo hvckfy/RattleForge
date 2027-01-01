@@ -1,11 +1,13 @@
 """Real streamed release/runner transfers in the disposable HTTP smoke fixture."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from hashlib import sha256
 from http.client import HTTPConnection
 from io import BytesIO
 import json
 import os
 import socket
+import sqlite3
+import stat
 import time
 from urllib.parse import urlencode
 from zipfile import ZipFile
@@ -95,7 +97,7 @@ def ranges(path, token, body, browser=None):
         check(read(200, **fields) == body, "Stale validator must restart from zero")
 
 
-def transfer_checks(files, rid, release, automation, db):
+def transfer_checks(files, rid, release, automation, db, root):
     path = f"{files}?release={rid}&name=parts.dat"
     payload = bytes(range(251)) * 259
     checksum = sha256(payload).hexdigest()
@@ -118,6 +120,10 @@ def transfer_checks(files, rid, release, automation, db):
     request(partial, release, payload[:split], fields=prefix, status=400)
     request(partial, release, payload[split:], fields=suffix, digest=checksum, status=409)
     request(partial, release, payload[:split], fields=prefix, digest=checksum, status=204)
+    file_id, = db.execute("SELECT id FROM rf_files WHERE kind='asset' AND key='split.bin' AND digest IS NULL").fetchone()
+    blobs = root / "blobs"
+    destination = blobs / f"object-{file_id}"
+    check(not (blobs / str(file_id)).exists() and not destination.exists(), "Named partial upload")
     request(partial, release, status=404)
     request(status_url, automation, status=403)
     check(json.loads(request(status_url, release)) == {
@@ -127,7 +133,16 @@ def transfer_checks(files, rid, release, automation, db):
     request(partial, release, payload[split:], fields=suffix, digest="f" * 64, status=409)
     request(partial, release, payload[split:], fields=suffix, digest=checksum, status=204)
     request(status_url, release, status=404)
-    check(request(partial, release) == payload, "Resumed upload differs")
+    result = destination.stat()
+    check(stat.S_IMODE(result.st_mode) == 0o400 and result.st_nlink == 1, "Invalid published file mode")
+    held = root / "pinned-blobs"
+    blobs.rename(held)
+    blobs.mkdir(mode=0o700)
+    try:
+        check(request(partial, release) == payload, "Resumed file or pinned root differs")
+    finally:
+        blobs.rmdir()
+        held.rename(blobs)
     broken = partial.replace("split.bin", "corrupt.bin")
     request(broken, release, payload[:split], fields=prefix, digest=checksum, status=204)
     request(broken, release, payload[split:-1] + b"\xff", fields=suffix, digest=checksum, status=422)
@@ -275,7 +290,7 @@ def check_files(owner, member, post_runs, db, root, worker, server_pid):
     published = owner.request(releases)
     check(all(label in published for label in ("Edited draft", "linux.bin", "windows.exe", digest)),
           "Incomplete published release")
-    transfer_checks(files, rid, release, automation, db)
+    transfer_checks(files, rid, release, automation, db, root)
     if os.getenv("RF_SMOKE_LARGE_FILES") == "1":
         large_files(files, rid, release, root, server_pid)
     latest = json.loads(request(api, release, {"op": "create", "branch": "main", "tag": "fixture-latest",
@@ -486,3 +501,37 @@ jobs:
     for event in ("automation", "release"):
         owner.request(post_runs, {"op": "revoke", "event": event}, redirect=actions + "?tab=settings")
     request(first_url, release, status=403)
+
+
+def check_upgrade(root, restart, owner):
+    """Exercise all three legacy upgrade states without copying any large files."""
+    with closing(sqlite3.connect(root / "forge.db")) as db:
+        rows = db.execute("""SELECT f.id,r.release,r.name,f.digest FROM rf_files f
+            JOIN rf_release_files r ON r.file=f.id WHERE r.name IN ('linux.bin','windows.exe','split.bin')
+            AND f.size<1048576 ORDER BY f.id""").fetchall()
+        check(len(rows) == 3, "Missing release upgrade fixtures")
+        blobs = root / "blobs"
+        inodes = {}
+        with db:
+            for index, (file_id, *_) in enumerate(rows):
+                old = blobs / str(file_id)
+                new = blobs / f"object-{file_id}"
+                inodes[file_id] = new.stat().st_ino
+                db.execute("DELETE FROM rf_blob_layout WHERE file=?", (file_id,))
+                if index == 0:
+                    new.rename(old)
+                    old.chmod(0o600)
+                elif index == 1:
+                    os.link(new, old)
+                # Third file is already linked but its SQL marker did not commit.
+        for _ in range(2):
+            with restart():
+                for file_id, release, name, digest in rows:
+                    info = (blobs / f"object-{file_id}").stat()
+                    check(not (blobs / str(file_id)).exists() and info.st_nlink == 1 and
+                          info.st_ino == inodes[file_id] and stat.S_IMODE(info.st_mode) == 0o400,
+                          "Migration did not preserve the original inode")
+                    check(db.execute("SELECT published FROM rf_blob_layout WHERE file=?",
+                                     (file_id,)).fetchone() == (1,), "Missing publication marker")
+                    url = f"{PRIVATE}/releases/files?file={release}&name={name}"
+                    check(sha256(request(url, browser=owner)).hexdigest() == digest, "Migrated file differs")

@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "transfer_limits",
+    deps = ["@fang_config//:fang_config", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(name = "limits_test", crate = ":transfer_limits", fallback = False)

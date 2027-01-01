@@ -5,6 +5,7 @@ rattle_library(
     deps = [
         "//forge_access:forge_access",
         "//forge_git:forge_git",
+        "//transfer_limits:transfer_limits",
         "@fang//:fang",
         "@fang_auth//:fang_auth",
         "@fang_git_http//:fang_git_http",
@@ -40,6 +41,7 @@ rattle_binary(
         ":forge_git_http",
         "//forge_access:forge_access",
         "//forge_git:forge_git",
+        "//transfer_limits:transfer_limits",
         "@fang//:fang",
         "@rattle//library/std",
     ],

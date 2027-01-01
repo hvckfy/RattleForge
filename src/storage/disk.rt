@@ -1,0 +1,97 @@
+//! One immutable Linux publication root per server process. Continuations
+//! borrow that same descriptor across requests, never reopen a pathname.
+use super::{Connection, I, Sha256, Snapshot, T, fs, hex, invalid, io};
+use fang_files_linux::Root;
+use std::os::unix::fs::{MetadataExt,OpenOptionsExt,PermissionsExt};
+use std::sync::OnceLock;
+
+static ROOT:OnceLock<Root>=OnceLock::new();
+
+pub(super) fn open(path:&str,conn:&mut Connection)->io::Result<&'static Root>{
+    let root=Root::open(path).map_err(|_|invalid("Expected private Linux RF_DATA/blobs, mode 0700"))?;
+    migrate(path,&root,conn)?;
+    ROOT.set(root).map_err(|_|invalid("File root already installed"))?;
+    ROOT.get().ok_or_else(||invalid("Missing file root"))
+}
+
+fn migration()->io::Error{invalid("Cannot migrate legacy RF_DATA/blobs. Check backup, owner, names and permissions")}
+
+// Only the offline, single-writer upgrade uses the old numerical paths.
+// Once a row has a layout record, the serving code never falls back to one.
+// Hold the SQLite write reservation across the name change so housekeeping
+// cannot collect that file during migration.
+fn migrate(path:&str,root:&Root,conn:&mut Connection)->io::Result<()>{
+    let directory=fs::symlink_metadata(path)?;
+    let uid=directory.uid();
+    let mut after=0;
+    loop {
+        let mut tx=conn.transaction().map_err(|_|migration())?;
+        let rows=tx.query("SELECT f.id,f.size,f.digest FROM rf_files f WHERE f.id>? AND f.digest IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM rf_blob_layout b WHERE b.file=f.id) ORDER BY f.id LIMIT 1",
+            &[I(after)]).map_err(|_|migration())?;
+        if rows.is_empty(){
+            // The matching scheduler refuses cleanup while this row is absent
+            // and checks the identity of its own open directory before unlink.
+            tx.execute("INSERT INTO rf_blob_root(singleton,device,inode) VALUES(1,?,?)",
+                &[T(directory.dev().to_string()),T(directory.ino().to_string())]).map_err(|_|migration())?;
+            return tx.commit().map_err(|_|migration());
+        }
+        let [I(id),I(size),T(digest)]=rows[0].as_slice() else{return Err(migration());};
+        if *id<=0 || *size<0{return Err(migration());}
+        let old=format!("{}/{}",path,id);
+        let new=format!("{}/object-{}",path,id);
+        let recovering=match fs::symlink_metadata(old.as_str()){
+            Ok(meta)=>{
+                link_legacy(&old,&new,&meta,uid,*size as u64)?;
+                fs::remove_file(old.as_str())?;
+                false
+            },
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>true,
+            Err(e)=>return Err(e),
+        };
+        let mut version=root.snapshot(*id as u64).map_err(|_|migration())?;
+        if version.length()!=Some(*size as u64){return Err(migration());}
+        // Recovery after unlink and before the SQLite commit. Never claim
+        // a preexisting object merely because its name and size match.
+        if recovering{verify(&mut version,*size as u64,digest)?;}
+        tx.execute("INSERT INTO rf_blob_layout(file,published) VALUES(?,1)",&[I(*id)]).map_err(|_|migration())?;
+        tx.commit().map_err(|_|migration())?;
+        after=*id;
+    }
+}
+
+fn same(a:&fs::Metadata,b:&fs::Metadata)->bool{a.dev()==b.dev() && a.ino()==b.ino()}
+
+fn link_legacy(old:&str,new:&str,meta:&fs::Metadata,uid:u32,size:u64)->io::Result<()>{
+    if !meta.is_file() || meta.uid()!=uid || meta.len()!=size ||
+        !matches!(meta.mode()&0o7777,0o600|0o400){return Err(migration());}
+    if meta.nlink()==1 {
+        let file=fs::OpenOptions::new().read(true).custom_flags(0o400000|0o4000).open(old)?;
+        let opened=file.metadata()?;
+        if !same(meta,&opened) || opened.nlink()!=1{return Err(migration());}
+        file.set_permissions(fs::Permissions::from_mode(0o400))?;
+        file.sync_all()?;
+        // linkat without overwrite. Never rename onto a different object.
+        fs::hard_link(old,new)?;
+    }else if meta.nlink()!=2{return Err(migration());}
+    // Also accepts an interruption between link and unlink.
+    let linked=fs::symlink_metadata(new)?;
+    if !same(meta,&linked) || linked.nlink()!=2 || linked.mode()&0o7777!=0o400{
+        return Err(migration());
+    }
+    Ok(())
+}
+
+fn verify(version:&mut fang_files_linux::Version,size:u64,expected:&str)->io::Result<()>{
+    let mut hash=Sha256::new(size).map_err(|_|migration())?;
+    let mut buffer=vec![0u8;65536];
+    let mut offset=0;
+    while offset<size {
+        let n=version.read_at(offset,&mut buffer).map_err(|_|migration())?;
+        if n==0 || n>buffer.len(){return Err(migration());}
+        hash.update(&buffer[..n]).map_err(|_|migration())?;
+        offset+=n as u64;
+    }
+    if hex(&hash.finish().map_err(|_|migration())?)!=expected{return Err(migration());}
+    Ok(())
+}

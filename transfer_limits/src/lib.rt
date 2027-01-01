@@ -1,0 +1,87 @@
+#![dialect(Rust)]
+
+//! A single startup snapshot for the HTTP listener, Git and file workers.
+//! Only known non-secret settings enter Fang's typed environment source.
+use fang_config::{parse, Value};
+use fang_config::sources::{EnvNames, Kind, resolve};
+use std::{env, io};
+
+const TIB: usize = 1_099_511_627_776;
+const PIB: usize = 1_125_899_906_842_624;
+
+pub struct Limits {
+    pub git_max_push_bytes: usize,
+    pub git_max_download_bytes: usize,
+    pub git_max_active: usize,
+    pub git_timeout_seconds: usize,
+    pub file_bytes: usize,
+    pub file_transfers: usize,
+    pub file_timeout_seconds: usize,
+    pub repo_file_quota: usize,
+    pub cache_quota: usize,
+    pub artifact_days: usize,
+    pub cache_days: usize,
+}
+
+fn invalid(name: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, name.to_string())
+}
+
+fn limit(name: &str, raw: Option<&str>, default: usize, max: usize) -> io::Result<usize> {
+    let Some(value) = raw else { return Ok(default); };
+    // Preserve zero-padded decimal overrides accepted by existing deployments.
+    // The old file limits also accepted a single leading plus.
+    let mut digits = value.as_bytes();
+    if !name.starts_with("RF_GIT_") && digits.first() == Some(&b'+') { digits = &digits[1..]; }
+    while digits.len() > 1 && digits[0] == b'0' { digits = &digits[1..]; }
+    let key = name.strip_prefix("RF_").ok_or_else(|| invalid(name))?.to_ascii_lowercase();
+    let empty = parse(b"").map_err(|_| invalid(name))?;
+    let names = EnvNames { prefix: "RF_", separator: "_" };
+    let config = resolve(&[(key.as_str(), Kind::Integer)], &empty, &empty, names, &[(name, digits)], &[])
+        .map_err(|_| invalid(name))?;
+    match config.get(&key) {
+        Some(Value::Integer(n)) if n > 0 && n <= max as i64 => Ok(n as usize),
+        _ => Err(invalid(name)),
+    }
+}
+
+fn setting(name: &str, default: usize, max: usize) -> io::Result<usize> {
+    let raw = match env::var(name) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(_) => return Err(invalid(name)),
+    };
+    limit(name, raw.as_deref(), default, max)
+}
+
+impl Limits {
+    pub fn from_env() -> io::Result<Self> {
+        Ok(Self {
+            git_max_push_bytes: setting("RF_GIT_MAX_PUSH_BYTES", 4_294_967_296, TIB)?,
+            git_max_download_bytes: setting("RF_GIT_MAX_DOWNLOAD_BYTES", 4_294_967_296, TIB)?,
+            git_max_active: setting("RF_GIT_MAX_ACTIVE", 2, 3)?,
+            git_timeout_seconds: setting("RF_GIT_TIMEOUT_SECONDS", 1800, 86400)?,
+            file_bytes: setting("RF_FILE_BYTES", 8_589_934_592, TIB)?,
+            file_transfers: setting("RF_FILE_TRANSFERS", 2, 64)?,
+            file_timeout_seconds: setting("RF_FILE_TIMEOUT_SECONDS", 3600, 86400)?,
+            repo_file_quota: setting("RF_REPO_FILE_QUOTA", 34_359_738_368, PIB)?,
+            cache_quota: setting("RF_CACHE_QUOTA", 8_589_934_592, PIB)?,
+            artifact_days: setting("RF_ARTIFACT_DAYS", 30, 3650)?,
+            cache_days: setting("RF_CACHE_DAYS", 7, 3650)?,
+        })
+    }
+}
+
+#[test]
+fn accepts_compatible_decimal_limits_without_silent_fallback() {
+    let name = "RF_GIT_MAX_PUSH_BYTES";
+    assert_eq!(limit(name, None, 42, TIB).unwrap(), 42);
+    assert_eq!(limit(name, Some("004294967296"), 42, TIB).unwrap(), 4_294_967_296);
+    assert_eq!(limit(name, Some("1099511627776"), 42, TIB).unwrap(), TIB);
+    assert_eq!(limit("RF_FILE_TRANSFERS", Some("+01"), 2, 64).unwrap(), 1);
+    for raw in ["0","-1","+1","","ten","2 ","1099511627777","999999999999999999999"] {
+        assert!(limit(name, Some(raw), 42, TIB).is_err());
+    }
+    assert!(limit("RF_FILE_TIMEOUT_SECONDS", Some("86401"), 3600, 86400).is_err());
+    assert!(limit("RF_REPO_FILE_QUOTA", Some("1125899906842625"), 42, PIB).is_err());
+}

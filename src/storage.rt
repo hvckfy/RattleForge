@@ -3,23 +3,25 @@
 use crate::{State,invalid};
 use crate::web::{optional,param,session,value};
 use fang::{ApplicationError as Error,Request};
-use fang_files::{Digest, Error as FileError, Pending, Snapshot, Uploads};
+use fang_files::{Digest, Error as FileError, Pending, Snapshot, Staged, Upload, Uploads};
+use fang_files_linux::{Draft as LinuxDraft,Root,Version};
 use fang_files_ready::{Decision,Outcome,Representation,Work};
 use fang_secrets::{Length,Secret};
 use fang_sha256::Sha256;
 use std::cell::Cell;
+mod disk;
 mod routes;
 mod resume;
 pub use self::resume::progress;
 pub use self::routes::{mount,FileWorkers};
 use fang_sqlite::{Connection,Value,Value::{Integer as I,Text as T}};
-use std::{env,fs,io};
-use std::io::{Read,Seek,SeekFrom,Write};
-use std::os::unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,PermissionsExt};
+use std::{fs,io};
+use std::os::unix::fs::{DirBuilderExt,PermissionsExt};
 use std::time::Duration;
 
 pub struct Store {
-    path:String,
+    root:&'static Root,
+    drafts:Uploads,
     limit:usize,
     quota:i64,
     cache_quota:i64,
@@ -27,21 +29,11 @@ pub struct Store {
     caches:i64,
     pub timeout:Duration,
     capacity:usize,
-    paused:std::sync::Mutex<Vec<resume::Slot>>,
-}
-
-fn read_setting(key:&str,default:usize,max:usize)->io::Result<usize>{
-    let n=match env::var(key){
-        Ok(x)=>x.parse::<usize>().map_err(|_|invalid(key))?,
-        Err(env::VarError::NotPresent)=>default,
-        _=>return Err(invalid(key)),
-    };
-    if n==0 || n>max{return Err(invalid(key));}
-    Ok(n)
+    paused:std::sync::Arc<resume::Paused>,
 }
 
 impl Store {
-    pub fn new(data:&str,path:&str)->io::Result<Self>{
+    pub fn new(data:&str,path:&str,limits:&transfer_limits::Limits)->io::Result<Self>{
         let root=format!("{}/blobs",data);
         let mut builder=fs::DirBuilder::new();
         if let Err(e)=builder.mode(0o700).create(root.as_str()){
@@ -51,16 +43,18 @@ impl Store {
         if !info.is_dir() || info.permissions().mode()&0o077!=0{return Err(invalid("Expected private RF_DATA/blobs"));}
         let mut db=Connection::file(path,1500).map_err(|_|invalid("Storage database"))?;
         install(&mut db).map_err(|_|invalid("Storage schema"))?;
+        let capacity=limits.file_transfers;
+        let limit=limits.file_bytes;
+        let drafts=Uploads::new(capacity+resume::MAX_PAUSED,limit as u64)
+            .map_err(|_|invalid("File staging budget"))?;
         Ok(Self {
-            path:root,
-            limit:read_setting("RF_FILE_BYTES",8589934592,1099511627776)?,
-            quota:read_setting("RF_REPO_FILE_QUOTA",34359738368,1125899906842624)? as i64,
-            cache_quota:read_setting("RF_CACHE_QUOTA",8589934592,1125899906842624)? as i64,
-            artifacts:read_setting("RF_ARTIFACT_DAYS",30,3650)? as i64 * 86400,
-            caches:read_setting("RF_CACHE_DAYS",7,3650)? as i64 * 86400,
-            timeout:Duration::from_secs(read_setting("RF_FILE_TIMEOUT_SECONDS",3600,86400)? as u64),
-            paused:std::sync::Mutex::new(Vec::new()),
-            capacity:read_setting("RF_FILE_TRANSFERS",2,64)?,
+            root:disk::open(&root,&mut db)?, drafts, limit, capacity,
+            quota:limits.repo_file_quota as i64,
+            cache_quota:limits.cache_quota as i64,
+            artifacts:limits.artifact_days as i64 * 86400,
+            caches:limits.cache_days as i64 * 86400,
+            timeout:Duration::from_secs(limits.file_timeout_seconds as u64),
+            paused:std::sync::Arc::new(resume::Paused::new()),
         })
     }
 }
@@ -87,6 +81,14 @@ fn install(db:&mut Connection)->Result<(),fang_sqlite::Error>{
         "INSERT OR IGNORE INTO rf_cache_lru(file) SELECT id FROM rf_files
             WHERE kind='cache' AND digest IS NOT NULL AND NOT EXISTS
             (SELECT 1 FROM rf_cache_lru l WHERE l.file=rf_files.id) ORDER BY id",
+        // This ownership record deliberately survives deletion of rf_files.
+        // GC distinguishes old numeric paths, unpublished reservations and
+        // successfully linked names, even after repository cascades.
+        "CREATE TABLE IF NOT EXISTS rf_blob_root(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), device TEXT NOT NULL, inode TEXT NOT NULL) STRICT",
+        "DELETE FROM rf_blob_root",
+        "CREATE TABLE IF NOT EXISTS rf_blob_layout(
+            file INTEGER PRIMARY KEY,published INTEGER NOT NULL CHECK(published IN (0,1))) STRICT",
         "CREATE TABLE IF NOT EXISTS rf_unlink(id INTEGER PRIMARY KEY) STRICT",
         "CREATE TRIGGER IF NOT EXISTS rf_cleanup_file AFTER DELETE ON rf_files
             BEGIN INSERT OR IGNORE INTO rf_unlink VALUES(OLD.id); END"
@@ -97,12 +99,11 @@ fn install(db:&mut Connection)->Result<(),fang_sqlite::Error>{
 fn database(_:fang_sqlite::Error)->Error{Error::ServiceUnavailable}
 fn db(s:&State)->Result<Connection,Error>{Connection::file(&s.db,1500).map_err(database)}
 fn header<'a>(req:&'a Request,name:&[u8])->Result<&'a str,Error>{
-    let values=req.header_values(name);
-    if values.len()!=1{return Err(Error::BadRequest);}
-    std::str::from_utf8(values[0]).map_err(|_|Error::BadRequest)
+    let value=req.unique_header(name).map_err(|_|Error::BadRequest)?.ok_or(Error::BadRequest)?;
+    std::str::from_utf8(value).map_err(|_|Error::BadRequest)
 }
 pub fn bearer(req:&Request)->Result<&str,Error>{
-    header(req,b"Authorization").map_err(|_|Error::Forbidden)?.strip_prefix("Bearer ").ok_or(Error::Forbidden)
+    crate::web::bearer(req)
 }
 pub fn number(req:&Request,key:&[u8])->Result<i64,Error>{
     match req.query_u64(key).map_err(|_|Error::BadRequest)?{
@@ -262,7 +263,7 @@ fn touch_cache(tx:&mut fang_sqlite::Transaction<'_>,id:i64)->Result<(),Error>{
     Ok(())
 }
 
-fn reserve(s:&State,g:&Grant,size:i64)->Result<(i64,fs::File),Error>{
+fn reserve(s:&State,g:&Grant,size:i64)->Result<i64,Error>{
     if g.kind=="cache" && size>s.files.cache_quota{return Err(Error::Conflict);}
     let mut conn=db(s)?;
     let mut tx=conn.transaction().map_err(database)?;
@@ -279,19 +280,12 @@ fn reserve(s:&State,g:&Grant,size:i64)->Result<(i64,fs::File),Error>{
         T(g.platform.clone()),T(g.key.clone()),I(size),I(s.files.timeout.as_secs() as i64+3600)]).map_err(|_|Error::Conflict)?;
     let ids=tx.query("SELECT last_insert_rowid()",&[]).map_err(database)?;
     let [I(id)]=ids[0].as_slice() else{return Err(Error::Internal);};
-    // Open while the reservation is still uncommitted. On a collision (e.g.
-    // after a partial restore) rollback cannot enqueue the old file for GC.
-    let path=format!("{}/{}",s.files.path,id);
-    let file=fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
-        .open(path.as_str()).map_err(|_|Error::ServiceUnavailable)?;
-    if tx.commit().is_err(){
-        let _=fs::remove_file(path.as_str());
-        return Err(Error::ServiceUnavailable);
-    }
-    Ok((*id,file))
+    tx.execute("INSERT INTO rf_blob_layout(file,published) VALUES(?,0)",&[I(*id)]).map_err(database)?;
+    tx.commit().map_err(database)?;
+    Ok(*id)
 }
 
-fn publish(s:&State,g:&Grant,id:i64,digest:String)->Result<(),Error>{
+fn publish(s:&State,g:&Grant,id:i64,digest:String,sealed:Sealed)->Result<(),Error>{
     let ttl=if g.kind=="cache"{s.files.caches}else{s.files.artifacts};
     let mut conn=db(s)?;
     let mut tx=conn.transaction().map_err(database)?;
@@ -323,6 +317,12 @@ fn publish(s:&State,g:&Grant,id:i64,digest:String)->Result<(),Error>{
             &[T(g.key.clone()),I(g.release),I(id)]).map_err(|_|Error::Conflict)?;
         if !matches!(tx.query("SELECT changes()",&[]).map_err(database)?[0].as_slice(),[I(1)]){return Err(Error::Conflict);}
     }
+    tx.execute("UPDATE rf_blob_layout SET published=1 WHERE file=? AND published=0",&[I(id)]).map_err(database)?;
+    if !matches!(tx.query("SELECT changes()",&[]).map_err(database)?[0].as_slice(),[I(1)]){return Err(Error::Conflict);}
+    // The inode was synced by seal before entering SQLite. Link it only
+    // after authorization and all metadata checks. A collision rolls back
+    // without giving GC authority over the pre-existing object.
+    sealed.commit().map_err(|_|Error::ServiceUnavailable)?;
     tx.commit().map_err(database)
 }
 
@@ -370,8 +370,15 @@ impl Drop for Reservation<'_>{
     }
 }
 
+// The outer Upload checks a single HTTP body. The inner upload owns the
+// anonymous inode and checks total length across every accepted part. Only
+// the last part can seal or publish it. The SHA provider sees each byte once.
+type Blob=Upload<LinuxDraft<'static>,()>;
+type Sealed=Staged<LinuxDraft<'static>>;
+
 struct Draft<'a,'s> {
-    file:fs::File,
+    blob:&'a mut Option<Blob>,
+    sealed:Option<Sealed>,
     reservation:&'a mut Reservation<'s>,
     last:bool,
     grant:&'a Grant,
@@ -381,27 +388,29 @@ struct Draft<'a,'s> {
 
 impl Pending for Draft<'_,'_> {
     fn write(&mut self,chunk:&[u8])->Result<usize,FileError>{
-        self.file.write(chunk).map_err(|_|FileError::Busy)
+        let open=self.blob.take().ok_or(FileError::Closed)?;
+        *self.blob=Some(open.append(chunk).map_err(|_|FileError::Busy)?);
+        Ok(chunk.len())
     }
     fn seal(&mut self)->Result<(),FileError>{
-        // File::flush is a no-op on an unbuffered descriptor. Surface delayed
-        // write errors before the reservation or continuation becomes visible.
-        if self.file.sync_data().is_err(){
-            *self.failure=Some(Error::ServiceUnavailable);
-            return Err(FileError::Busy);
+        if self.last{
+            let open=self.blob.take().ok_or(FileError::Closed)?;
+            self.sealed=Some(open.finish().map_err(|_|FileError::Busy)?);
         }
         Ok(())
     }
     fn publish(&mut self)->Result<(),FileError>{
         if !self.last{return Ok(());}
         let digest=self.digest.get().ok_or(FileError::Incomplete)?;
-        match publish(self.reservation.state,self.grant,self.reservation.id,hex(&digest)) {
+        let sealed=self.sealed.take().ok_or(FileError::Incomplete)?;
+        match publish(self.reservation.state,self.grant,self.reservation.id,hex(&digest),sealed) {
             Ok(())=>{self.reservation.retained=true;Ok(())},
             Err(problem)=>{*self.failure=Some(problem);Err(FileError::Storage)},
         }
     }
     fn discard(&mut self){
-        // Reservation::drop also covers a failure before Uploads::begin calls its opener.
+        // Drop closes the anonymous inode unless the caller keeps a hashed
+        // prefix for an explicitly resumable request.
     }
 }
 
@@ -418,20 +427,20 @@ fn upload(s:&State,t:&Ticket,input:&Incoming,uploads:&Uploads,work:Work<'_>)->Re
     }else{None};
     let (start,total)=input.part.as_ref().map_or((0,input.size),|r|(r.start,r.total));
     let last=start+input.size==total;
-    let (id,file,hash)=if start==0 {
+    let (id,prior,hash)=if start==0 {
         let hash=Sha256::new(total as u64).map_err(|_|Error::ServiceUnavailable)?;
-        let (id,file)=reserve(s,&grant,total as i64)?;
-        (id,file,hash)
-    }else{claim.as_mut().ok_or(Error::Conflict)?.reopen(s)?};
+        (reserve(s,&grant,total as i64)?,None,hash)
+    }else{claim.as_mut().ok_or(Error::Conflict)?.resume(s)?};
     let mut reservation=Reservation{state:s,id,retained:false};
-    let identity=if claim.is_some(){
-        let meta=file.metadata().map_err(|_|Error::ServiceUnavailable)?;
-        Some((meta.dev(),meta.ino()))
-    }else{None};
+    let mut blob=match prior {
+        Some(open)=>Some(open),
+        None=>Some(s.files.root.begin(&s.files.drafts,id as u64,Some(total as u64),())
+            .map_err(|_|Error::ServiceUnavailable)?),
+    };
     let mut hash=Some(hash);
     let digest=Cell::new(None);
     let mut failure=None;
-    let draft=Draft{file,reservation:&mut reservation,grant:&grant,last,digest:&digest,failure:&mut failure};
+    let draft=Draft{blob:&mut blob,sealed:None,reservation:&mut reservation,grant:&grant,last,digest:&digest,failure:&mut failure};
     let item=uploads.begin(Some(input.size as u64),Hash{context:&mut hash,last},||Ok(draft))
         .map_err(|_|Error::ServiceUnavailable)?;
     let mut denied=false;
@@ -454,30 +463,13 @@ fn upload(s:&State,t:&Ticket,input:&Incoming,uploads:&Uploads,work:Work<'_>)->Re
     if let Some(error)=failure{return Err(error);}
     // Keep only a hashed, contiguous prefix. A truncated request has no
     // publication authority. The next request must present a fresh grant.
-    if let (Some(cursor),Some(hash),Some(expected),Some(identity))=(claim.as_mut(),hash,&input.expected,identity){
-        if !denied && hash.bytes()>0 && hash.bytes()<total as u64 {
-            cursor.pause(id,&grant,total,expected,hash,identity);
+    if let (Some(cursor),Some(hash),Some(expected),Some(open))=(claim.as_mut(),hash,&input.expected,blob){
+        if !denied && hash.bytes()==open.bytes() && hash.bytes()>0 && hash.bytes()<total as u64 {
+            cursor.pause(id,&grant,total,expected,hash,open);
             reservation.retained=true;
         }
     }
     received
-}
-
-struct Version { file:fs::File, length:u64, position:u64 }
-
-impl Snapshot for Version {
-    fn length(&self)->Option<u64>{Some(self.length)}
-    fn read_at(&mut self,offset:u64,out:&mut [u8])->Result<usize,FileError>{
-        if self.position!=offset {
-            let at=self.file.seek(SeekFrom::Start(offset)).map_err(|_|FileError::Storage)?;
-            if at!=offset{return Err(FileError::Storage);}
-            self.position=at;
-        }
-        let bytes=self.file.read(out).map_err(|_|FileError::Storage)?;
-        if bytes>out.len(){return Err(FileError::Storage);}
-        self.position+=bytes as u64;
-        Ok(bytes)
-    }
 }
 
 type Object=(Version,Representation);
@@ -485,20 +477,12 @@ type Object=(Version,Representation);
 fn open_object(s:&State,rows:&[Vec<Value>],name:&str)->Result<Object,Error>{
     let Some([I(id),I(size),T(digest)])=rows.first().map(|r|r.as_slice()) else{return Err(Error::NotFound);};
     if !filename(name) || *id<=0 || *size<0{return Err(Error::BadRequest);}
-    let path=format!("{}/{}",s.files.path,id);
-    // Keep the existing private numeric layout. Linux flags avoid following a
-    // final symlink or blocking on a FIFO. The operator owns the directory tree.
-    let before=fs::symlink_metadata(path.as_str()).map_err(|_|Error::NotFound)?;
-    if !before.is_file() || before.len()!=*size as u64{return Err(Error::NotFound);}
-    let file=fs::OpenOptions::new().read(true).custom_flags(0o400000|0o4000)
-        .open(path.as_str()).map_err(|_|Error::NotFound)?;
-    let meta=file.metadata().map_err(|_|Error::ServiceUnavailable)?;
-    if !meta.is_file() || meta.len()!=*size as u64 || meta.nlink()!=1 ||
-        before.dev()!=meta.dev() || before.ino()!=meta.ino(){return Err(Error::NotFound);}
+    let file=s.files.root.snapshot(*id as u64).map_err(|_|Error::NotFound)?;
+    if file.length()!=Some(*size as u64){return Err(Error::NotFound);}
     let tag=format!("\"{}\"",digest);
     let fields=Representation::new(tag.as_bytes(),b"application/octet-stream",Some(name.as_bytes()),
         Some(digest.as_bytes()))?;
-    Ok((Version{file,length:meta.len(),position:0},fields))
+    Ok((file,fields))
 }
 
 fn bundle(s:&State,repo:i64,run:i64)->Result<Vec<Vec<Value>>,Error>{

@@ -6,7 +6,7 @@
 mod archive;
 mod basic;
 mod limits;
-pub use limits::{Transfers, transfer_timeout};
+pub use limits::Transfers;
 
 use fang::{ApplicationError, Request, RequestError, RouterBuilder};
 use fang_git_http::{Access as Permission, Denial, Limits};

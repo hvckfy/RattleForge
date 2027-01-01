@@ -1,32 +1,7 @@
 //! Per-listener admission for Smart HTTP and authenticated snapshot downloads.
 use fang_resilience::PermitPool;
-use std::env;
 use std::io;
 use std::time::Duration;
-
-const MAX_BYTES: usize = 1_099_511_627_776;
-const DEFAULT_BYTES: usize = 4_294_967_296;
-
-fn bounded(value: &str, max: usize) -> Option<usize> {
-    if !value.as_bytes().iter().all(|b| b.is_ascii_digit()) { return None; }
-    match value.parse::<usize>() {
-        Ok(n) if n > 0 && n <= max => Some(n),
-        _ => None,
-    }
-}
-
-fn setting(name: &str, default: usize, max: usize) -> io::Result<usize> {
-    let n = match env::var(name) {
-        Ok(value) => bounded(&value, max),
-        Err(env::VarError::NotPresent) => Some(default),
-        Err(_) => None,
-    };
-    n.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, name.to_string()))
-}
-
-pub fn transfer_timeout() -> io::Result<Duration> {
-    Ok(Duration::from_secs(setting("RF_GIT_TIMEOUT_SECONDS", 1800, 86400)? as u64))
-}
 
 #[derive(Clone)]
 pub struct Transfers {
@@ -37,26 +12,14 @@ pub struct Transfers {
 }
 
 impl Transfers {
-    pub fn from_env() -> io::Result<Self> {
+    pub fn new(limits: &transfer_limits::Limits) -> io::Result<Self> {
         Ok(Self {
-            permits: PermitPool::new(setting("RF_GIT_MAX_ACTIVE", 2, 3)?)
-                .ok_or(io::ErrorKind::InvalidInput)?,
-            max_push: setting("RF_GIT_MAX_PUSH_BYTES", DEFAULT_BYTES, MAX_BYTES)?,
-            max_download: setting("RF_GIT_MAX_DOWNLOAD_BYTES", DEFAULT_BYTES, MAX_BYTES)?,
-            timeout: transfer_timeout()?,
+            permits: PermitPool::new(limits.git_max_active).ok_or(io::ErrorKind::InvalidInput)?,
+            max_push: limits.git_max_push_bytes,
+            max_download: limits.git_max_download_bytes,
+            timeout: Duration::from_secs(limits.git_timeout_seconds as u64),
         })
     }
-
-}
-
-#[test]
-fn accepts_only_bounded_decimal_limits() {
-    assert_eq!(bounded("4294967296", MAX_BYTES), Some(DEFAULT_BYTES));
-    assert_eq!(bounded("1099511627776", MAX_BYTES), Some(MAX_BYTES));
-    for raw in ["0","-1","+1","","ten","2 ","1099511627777","999999999999999999999"] {
-        assert_eq!(bounded(raw, MAX_BYTES), None);
-    }
-    assert_eq!(bounded("86401", 86400), None);
 }
 
 #[test]

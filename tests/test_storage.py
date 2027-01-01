@@ -84,6 +84,8 @@ class StorageTest(unittest.TestCase):
         for s in RELEASE + STORAGE:
             if s.startswith(("CREATE ", "INSERT OR IGNORE INTO rf_release_flags", "INSERT OR IGNORE INTO rf_cache_lru")):
                 self.db.execute(s)
+        root = self.blobs.stat()
+        self.db.execute("INSERT OR REPLACE INTO rf_blob_root VALUES (1,?,?)", (str(root.st_dev), str(root.st_ino)))
 
     def one(self, query, *args):
         return self.db.execute(query, args).fetchone()
@@ -342,6 +344,44 @@ class StorageTest(unittest.TestCase):
         housekeeping.collect(self.db, self.data)
         self.assertEqual(path.read_bytes(), b"restored file")
 
+    def test_cleanup_keeps_collision_and_only_reclaims_linked_names(self):
+        lost, linked = self.reserve(), self.reserve()
+        self.db.execute(sql(STORAGE, "INSERT INTO rf_blob_layout", "VALUES(?,0)"), (lost,))
+        self.db.execute(sql(STORAGE, "INSERT INTO rf_blob_layout", "VALUES(?,0)"), (linked,))
+        self.db.execute(sql(STORAGE, "UPDATE rf_blob_layout SET published=1"), (linked,))
+        self.assertEqual(self.finish(linked), 1)
+        for n in (lost, linked):
+            obj = self.blobs / f"object-{n}"
+            obj.write_bytes(b"sample")
+            obj.chmod(0o400)
+            (self.blobs / str(n)).write_text("unowned")
+        self.db.execute("DELETE FROM rf_repos WHERE id=1")
+        housekeeping.collect(self.db, self.data)
+        self.assertEqual((self.blobs / f"object-{lost}").read_bytes(), b"sample")
+        self.assertFalse((self.blobs / f"object-{linked}").exists())
+        self.assertEqual((self.blobs / str(linked)).read_text(), "unowned")
+        self.assertIsNone(self.one("SELECT file FROM rf_blob_layout"))
+        self.assertIsNone(self.one("SELECT id FROM rf_unlink"))
+
+    def test_cleanup_defers_during_migration_and_on_root_replacement(self):
+        n = self.reserve()
+        self.db.execute("UPDATE rf_files SET expires=0")
+        self.db.execute("DELETE FROM rf_blob_root")
+        housekeeping.collect(self.db, self.data)
+        self.assertEqual(self.one(USAGE, 1), (6,))
+        self.install()
+        original = self.data / "old-root"
+        self.blobs.rename(original)
+        self.blobs.mkdir(mode=0o700)
+        (self.blobs / str(n)).write_text("replacement")
+        housekeeping.collect(self.db, self.data)
+        self.assertEqual(self.one(USAGE, 1), (6,))
+        self.assertEqual((self.blobs / str(n)).read_text(), "replacement")
+        self.blobs.rename(self.data / "replacement")
+        original.rename(self.blobs)
+        housekeeping.collect(self.db, self.data)
+        self.assertEqual(self.one(USAGE, 1), (0,))
+
     def test_cleanup_retries_unlink_after_repo_cascade_and_missing_files(self):
         f = self.reserve()
         path = self.blobs / str(f)
@@ -350,7 +390,7 @@ class StorageTest(unittest.TestCase):
         self.db.execute("DELETE FROM rf_repos WHERE id=1")
         with patch.object(housekeeping.os, "unlink", side_effect=PermissionError):
             housekeeping.collect(self.db, self.data)
-        self.assertEqual(self.one("SELECT count(*) FROM rf_unlink"), (2,))
+        self.assertEqual(self.one("SELECT count(*) FROM rf_unlink"), (1,))
         self.assertTrue(path.exists())
         housekeeping.collect(self.db, self.data)
         self.assertFalse(path.exists())

@@ -151,13 +151,15 @@ fn run() -> io::Result<()> {
         !s.starts_with('-') && !s.ends_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'-')) {
         return Err(invalid("RF_SSH_HOST"));
     }
+    let limits = transfer_limits::Limits::from_env()?;
     let state = Arc::new(State {
-        files: storage::Store::new(&data,&db)?, git_transfers: forge_git_http::Transfers::from_env()?,
+        files: storage::Store::new(&data, &db, &limits)?,
+        git_transfers: forge_git_http::Transfers::new(&limits)?,
         origin, ssh_host, db, root: format!("{}/repos", data), access, mcp, actions, creation: Mutex::new(()),
     });
 
     let mut app = App(RouterBuilder::new(&[]));
-    let transfer = forge_git_http::transfer_timeout()?;
+    let transfer = Duration::from_secs(limits.git_timeout_seconds as u64);
     let config = ServerConfig {
         response_body_limit: forge_git_http::MAX_RESPONSE_BYTES,
         read_timeout: Duration::from_secs(60),

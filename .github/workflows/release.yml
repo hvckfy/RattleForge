@@ -68,11 +68,11 @@ jobs:
             //forge_git:git_probe //forge_git_http:http_probe
           mkdir -p bin
           install -m755 bazel-bin/rattleforge bazel-bin/forge_ssh/rattleforge_ssh bin/
-      - name: Test access and Actions
+      - name: Test access, Actions, pull requests and transfer limits
         run: |
           set -euo pipefail
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
-            --test_output=errors //forge_access:access_test //forge_actions:actions_test
+            --test_output=errors //forge_access:access_test //forge_actions:actions_test //forge_pull:pull_test //transfer_limits:limits_test
       - name: Check repository fixtures
         if: "!cancelled() && steps.compile.outcome == 'success'"
         run: |

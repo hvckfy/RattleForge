@@ -34,9 +34,10 @@ fn main() -> io::Result<()> {
     let reader_id=access.git_tokens(&reader).unwrap()[0].id;
 
     let mut builder = RouterBuilder::new(&[]);
-    let transfers = forge_git_http::Transfers::from_env()?;
+    let limits = transfer_limits::Limits::from_env()?;
+    let transfers = forge_git_http::Transfers::new(&limits)?;
     let config = ServerConfig {
-        write_timeout: forge_git_http::transfer_timeout()?,
+        write_timeout: Duration::from_secs(limits.git_timeout_seconds as u64),
         response_body_limit: forge_git_http::MAX_RESPONSE_BYTES,
         ..ServerConfig::default()
     };

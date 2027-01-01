@@ -1,4 +1,4 @@
-module(name = "rattleforge", version = "0.1.0")
+module(name = "rattleforge", version = "0.1.1")
 
 bazel_dep(name = "rattle")
 git_override(
@@ -7,7 +7,7 @@ git_override(
     commit = "3237c1496bb7566637d2bacf51c67d8c984d4e56",
     strip_prefix = "rattle",
 )
-# Match the exact process submodule used by Fang 0.2.1.
+# Match the exact process submodule used by Fang 0.3.0.
 bazel_dep(name = "rattle_process", version = "0.2.0")
 git_override(
     module_name = "rattle_process",
@@ -16,9 +16,9 @@ git_override(
 )
 
 # The Fang packages live in the same repository and must agree on one revision.
-FANG_REV = "30613e3e4a69c5974bc5c4e6417945bb2f3b0232"
+FANG_REV = "eb3c017963684453df0273cc1ec884357ebb72ba"
 FANG_REMOTE = "https://github.com/hvckfy/Rattle-Fang.git"
-bazel_dep(name = "fang", version = "0.2.1")
+bazel_dep(name = "fang", version = "0.3.0")
 bazel_dep(name = "fang_https_openssl", version = "0.1.0")
 git_override(
     module_name = "fang_https_openssl",
@@ -81,12 +81,26 @@ git_override(
     commit = FANG_REV,
     strip_prefix = "packages/fang-auth",
 )
+bazel_dep(name = "fang_config", version = "0.1.0")
+git_override(
+    module_name = "fang_config",
+    remote = FANG_REMOTE,
+    commit = FANG_REV,
+    strip_prefix = "packages/fang-config",
+)
 bazel_dep(name = "fang_files", version = "0.1.0")
 git_override(
     module_name = "fang_files",
     remote = FANG_REMOTE,
     commit = FANG_REV,
     strip_prefix = "packages/fang-files",
+)
+bazel_dep(name = "fang_files_linux", version = "0.1.0")
+git_override(
+    module_name = "fang_files_linux",
+    remote = FANG_REMOTE,
+    commit = FANG_REV,
+    strip_prefix = "packages/fang-files/linux",
 )
 bazel_dep(name = "fang_files_ready", version = "0.1.0")
 git_override(
@@ -166,7 +180,7 @@ git_override(
     strip_prefix = "packages/rattle-git",
 )
 
-bazel_dep(name = "rules_cc", version = "0.2.18")
+bazel_dep(name = "rules_cc", version = "0.3.08")
 
 # Foreign images use the pinned toolchain from Rattle's own MODULE.bazel.
 bazel_dep(name = "rules_rust", version = "0.74.0")
