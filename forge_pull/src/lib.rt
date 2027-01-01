@@ -117,8 +117,9 @@ fn check_store(repo:i64,store:&str)->Result<(),Error>{
 }
 
 fn tips(store:&str,p:&Pull)->Result<(String,String),Error>{
-    let base=forge_git::resolve(store,&p.base_ref).map_err(|_|Error::Conflict)?;
-    let head=forge_git::resolve(store,&p.head_ref).map_err(|_|Error::Conflict)?;
+    let reader = forge_git::Reader::open(store).map_err(|_| Error::Conflict)?;
+    let base = reader.resolve(&p.base_ref).map_err(|_| Error::Conflict)?;
+    let head = reader.resolve(&p.head_ref).map_err(|_| Error::Conflict)?;
     Ok((base,head))
 }
 

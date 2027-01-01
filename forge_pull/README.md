@@ -17,8 +17,10 @@ comments.
 
 ## Reviewed merges
 
-The reviewed merge path checks both submitted tips before publication and
-under Git ref locks. Protected branches require the target to be an ancestor
+A single `forge_git::Reader` resolves both branch tips for review. Each
+resolution reads a live ref. At publication, `rattle_git` checks both
+submitted tips together under Git ref locks. The source branch stays
+unchanged for fast-forward, merge commit, squash and rebase. Protected branches require the target to be an ancestor
 of the source and reject pending benchmark evaluations. The stored comparison
 updates only when the transaction succeeds. If the process crashes after Git
 publication but before SQLite commit, inspect the target history and close

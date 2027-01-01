@@ -8,7 +8,7 @@ each client in **Settings → HTTPS tokens**. Copy it when first shown. Issuing
 another token preserves the previous ones. Revoking a row invalidates only
 that token. Keep tokens out of URLs and logs.
 
-The adapter exposes two RPC services and their discovery requests. It
+The `fang_git_http` readiness adapter exposes both RPC services and discovery. It
 checks access on every request and again after reading each POST. Both the
 advertisement and the RPC for receive-pack require write access. The repository
 path comes from the authorized database ID. Discovery and pushes use
@@ -32,12 +32,17 @@ same settings. Changing these limits does not change SSH or browser uploads.
 | `RF_GIT_MAX_ACTIVE` | 2 | Shared by discovery, RPC and archive downloads, 1–3 concurrent transfers |
 | `RF_GIT_TIMEOUT_SECONDS` | 1800 | Separate request-body and child deadlines, at most 86400 seconds |
 
-Fang 0.2.1 handles socket readiness for both direct TLS and the HTTP proxy
+Fang 0.3.0 handles socket readiness for both direct TLS and the HTTP proxy
 listener. Git commands, authorization queries and upload staging run on a
 dedicated pool of up to `RF_GIT_MAX_ACTIVE` workers. A transfer holds a shared
 slot through reporting and child cleanup. Busy routes return 503. The
 readiness driver has separate admission, body, work and output deadlines.
 Idle limits, proxy timeouts and filesystem delays can also affect elapsed time.
+
+Browser archives share the Git worker pool and use `fang_process_stream`.
+RattleForge selects an accessible commit by SHA and supports both ZIP and
+tar.gz. The optional Git adapter archive route is disabled because it serves
+only HEAD as ZIP and expects an HTTPS token instead of a browser session.
 
 Both fixed-length and chunked requests support `Expect: 100-continue`. At
 the origin, Fang checks admission before issuing the interim response. A

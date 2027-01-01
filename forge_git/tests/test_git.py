@@ -57,9 +57,39 @@ def pull_fixture(base, algorithm):
     commit("empty", b"one\n", first)
     commit("large", b"x" * (1 << 20), first)
     orphan = git(repo, "commit-tree", first + "^{tree}", "-m", "Unpublished")
+    # The source changes an independent file so that rebase must actually
+    # replay one commit and keep the original author and message.
+    original_tree = git(repo, "ls-tree", first)
+    independent = git(repo, "hash-object", "-w", "--stdin", data=b"reviewed")
+    tree = git(repo, "mktree", data=(original_tree + "\n100644 blob " + independent + "\tnote\n").encode())
+    source = git(repo, "commit-tree", tree, "-p", first, "-m", "Independent", "-m", "Original body")
+    git(repo, "update-ref", "refs/heads/independent", source)
     probe("pull", root, orphan)
+    replayed = git(repo, "rev-parse", "refs/heads/replayed")
+    assert git(repo, "rev-parse", replayed + "^") == head
+    assert git(repo, "rev-parse", "refs/heads/independent") == source
+    for fmt in ("%an <%ae> %aI", "%B"):
+        assert git(repo, "show", "-s", "--format=" + fmt, source) == git(repo, "show", "-s", "--format=" + fmt, replayed)
+    assert git(repo, "show", replayed + ":note") == "reviewed"
+    assert git(repo, "show", replayed + ":file") == "two"
     assert git(repo, "rev-parse", "refs/heads/main") == head
     assert git(repo, "rev-parse", "refs/heads/feature/saved") == head
+
+
+def refs_fixture(base):
+    root = base / "guarded"
+    root.mkdir()
+    repo = root / "7.git"
+    git(root, "init", "--bare", "--template=", "--initial-branch=unborn", repo)
+    tree = git(repo, "mktree")
+    live = git(repo, "commit-tree", tree, "-m", "Live")
+    git(repo, "update-ref", "refs/heads/live", live)
+    archive = git(repo, "commit-tree", tree, "-m", "Only on an annotated tag")
+    git(repo, "tag", "-a", "archive", "-m", "Keep for review", archive)
+    probe("refs", root, archive)
+    assert git(repo, "symbolic-ref", "HEAD") == "refs/heads/unborn"
+    assert git(repo, "for-each-ref", "--format=%(refname)") == "refs/heads/live"
+    assert git(repo, "rev-parse", "refs/heads/live") == live
 
 
 def activity_fixture(base):
@@ -151,6 +181,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         base = Path(directory).resolve()
         fixture(base)
+        refs_fixture(base)
         activity_fixture(base)
         pull_fixture(base, "sha1")
         pull_fixture(base, "sha256")

@@ -1,22 +1,13 @@
-//! Two-commit comparisons and a compare-and-swap fast-forward.
+//! Compare immutable snapshots and publish only the exact reviewed tips.
 
-use crate::{Error, MAX_LIST_BYTES, repository, valid_branch, valid_oid};
-use crate::process::{predicate, run, run_input};
-use rattle_process::{Command, Stdio};
+use crate::{Error, MAX_LIST_BYTES, Reader, valid_branch, valid_oid};
+use rattle_git::{CommitInfo, MAX_REPLAY_COMMITS, MergeMode, Repository, Tip, WriteError};
 
 fn pair(base: &str, head: &str) -> Result<(), Error> {
     if !valid_oid(base) || !valid_oid(head) || base.len() != head.len() {
         return Err(Error::InvalidInput);
     }
     Ok(())
-}
-
-fn unchanged(repo: &str, base: &str, head: &str) -> Result<bool, Error> {
-    let mut cmd = repository(repo)?;
-    cmd.arg(b"diff").arg(b"--no-ext-diff").arg(b"--no-textconv")
-        .arg(b"--no-color").arg(b"--no-renames").arg(b"--ignore-submodules=none")
-        .arg(b"--quiet").arg(base.as_bytes()).arg(head.as_bytes()).arg(b"--");
-    predicate(&cmd)
 }
 
 pub(crate) fn patch_text(patch: rattle_git::Patch) -> Result<String, Error> {
@@ -35,121 +26,49 @@ pub fn diff(repo: &str, base: &str, head: &str) -> Result<String, Error> {
 
 pub fn is_ancestor(repo: &str, ancestor: &str, descendant: &str) -> Result<bool, Error> {
     pair(ancestor, descendant)?;
-    Ok(rattle_git::Repository::open(repo)?.is_ancestor(ancestor, descendant)?)
+    Reader::open(repo)?.is_ancestor(ancestor, descendant)
 }
 
-/// Advance base_ref only if both branch tips still match the reviewed
-/// commits. No worktree, implicit merge commit, branch deletion or force.
-pub fn merge(repo: &str, base_ref: &str, base_oid: &str, head_ref: &str, head_oid: &str)
-    -> Result<(), Error> {
+/// Advance only the target, with both branch tips locked by the package.
+pub fn merge(repo: &str, base_ref: &str, base: &str, head_ref: &str, head: &str) -> Result<(), Error> {
+    merge_as(repo, base_ref, base, head_ref, head, "ff", "RattleForge merge")
+}
+
+pub fn merge_as(path: &str, base_ref: &str, base: &str, head_ref: &str, head: &str,
+    method: &str, title: &str) -> Result<(), Error> {
     if !valid_branch(base_ref) || !valid_branch(head_ref) || base_ref == head_ref
-        || base_oid.as_bytes().eq_ignore_ascii_case(head_oid.as_bytes()) {
+        || base.as_bytes().eq_ignore_ascii_case(head.as_bytes()) {
         return Err(Error::InvalidInput);
     }
-    if !is_ancestor(repo, base_oid, head_oid)? { return Err(Error::Git); }
-    if unchanged(repo, base_oid, head_oid)? { return Err(Error::InvalidInput); }
-
-    advance(repo,base_ref,base_oid,head_ref,head_oid,head_oid)
-}
-
-fn advance(repo:&str,base_ref:&str,base_oid:&str,head_ref:&str,head_oid:&str,result:&str)->Result<(),Error>{
-    // Both old values are compared under Git's ref locks. A truncated
-    // transaction ending before "commit" aborts. -z keeps refnames literal.
-    let transaction = format!(
-        "start\0verify refs/heads/{}\0{}\0update refs/heads/{}\0{}\0{}\0prepare\0commit\0",
-        head_ref, head_oid, base_ref, result, base_oid,
-    );
-    let mut cmd = repository(repo)?;
-    cmd.env(b"GIT_COMMITTER_NAME", b"RattleForge")
-        .env(b"GIT_COMMITTER_EMAIL", b"forge@localhost")
-        .arg(b"update-ref").arg(b"--stdin").arg(b"-z").arg(b"--no-deref")
-        .arg(b"-m").arg(b"RattleForge merge").stdin(Stdio::Pipe);
-    let result = run_input(&cmd, transaction.as_bytes(), 128)?;
-    if result.as_slice() != b"start: ok\nprepare: ok\ncommit: ok\n" { return Err(Error::InvalidData); }
-    Ok(())
-}
-
-fn object(cmd:&Command)->Result<String,Error>{
-    let value=crate::parse::line(&run(cmd,65)?)?.to_string();
-    if !valid_oid(&value) {return Err(Error::InvalidData);}
-    Ok(value)
-}
-
-fn merged_tree(repo:&str,base:&str,head:&str,parent:&str)->Result<String,Error>{
-    let mut cmd=repository(repo)?;
-    cmd.arg(b"merge-tree").arg(b"--write-tree");
-    if !parent.is_empty() {cmd.arg(format!("--merge-base={}",parent).as_bytes());}
-    cmd.arg(base.as_bytes()).arg(head.as_bytes());
-    // On conflicts Git exits non-zero, no tree from stdout is accepted.
-    object(&cmd)
-}
-
-fn write_commit(repo:&str,tree:&str,base:&str,second:&str,message:&str,original:&str)->Result<String,Error>{
-    let mut cmd=repository(repo)?;
-    cmd.arg(b"commit-tree").arg(tree.as_bytes()).arg(b"-p").arg(base.as_bytes())
-        .env(b"GIT_COMMITTER_NAME",b"RattleForge").env(b"GIT_COMMITTER_EMAIL",b"forge@localhost")
-        .stdin(Stdio::Pipe);
-    if !second.is_empty(){cmd.arg(b"-p").arg(second.as_bytes());}
-    let mut body=message.to_string();
-    if !original.is_empty(){
-        let mut read=repository(repo)?;
-        read.arg(b"show").arg(b"-s").arg(b"--format=%an%x00%ae%x00%aI%x00%B").arg(original.as_bytes()).arg(b"--");
-        let raw=run(&read,MAX_LIST_BYTES)?;
-        let mut fields=crate::parse::text(&raw)?.splitn(4,'\0');
-        for key in ["GIT_AUTHOR_NAME","GIT_AUTHOR_EMAIL","GIT_AUTHOR_DATE"]{
-            let value=fields.next().ok_or(Error::InvalidData)?;
-            if value.len()>4096 || value.chars().any(|c|c.is_control()){return Err(Error::InvalidData);}
-            cmd.env(key.as_bytes(),value.as_bytes());
-        }
-        let source=fields.next().ok_or(Error::InvalidData)?;
-        body=source.strip_suffix('\n').unwrap_or(source).to_string();
-    }else{
-        cmd.env(b"GIT_AUTHOR_NAME",b"RattleForge").env(b"GIT_AUTHOR_EMAIL",b"forge@localhost");
+    pair(base, head)?;
+    let message = if method == "ff" { "RattleForge merge" } else { title };
+    if message.trim().is_empty() || message.len() > 1024 || message.contains('\0') {
+        return Err(Error::InvalidInput);
     }
-    let raw=run_input(&cmd,body.as_bytes(),65)?;
-    let result=crate::parse::line(&raw)?;
-    if !valid_oid(result){return Err(Error::InvalidData);}
-    Ok(result.to_string())
-}
-
-// Rebase a short, linear series in the object database. Preserve authors
-// and messages, and leave the contributor's original branch untouched.
-fn replay(repo:&str,base:&str,head:&str)->Result<String,Error>{
-    let mut cmd=repository(repo)?;
-    cmd.arg(b"rev-list").arg(b"--reverse").arg(b"--parents").arg(b"-33")
-        .arg(format!("{}..{}",base,head).as_bytes()).arg(b"--");
-    let raw=run(&cmd,65536)?;
-    let chain=crate::parse::text(&raw)?;
-    if chain.lines().count()>32 {return Err(Error::Limit);}
-    let mut tip=base.to_string();
-    let mut previous=String::new();
-    for row in chain.lines(){
-        let (oid,parent)=row.split_once(' ').ok_or(Error::InvalidInput)?;
-        if !valid_oid(oid) || !valid_oid(parent) || (!previous.is_empty() && parent!=previous) {
-            return Err(Error::InvalidInput);
-        }
-        let tree=merged_tree(repo,&tip,oid,parent)?;
-        tip=write_commit(repo,&tree,&tip,"","",oid)?;
-        previous=oid.to_string();
-    }
-    if previous!=head{return Err(Error::Git);}
-    Ok(tip)
-}
-
-/// Build the complete result before a single compare-and-swap on both tips.
-/// No checkout or rebase state is created in the shared bare repository.
-pub fn merge_as(repo:&str,base_ref:&str,base:&str,head_ref:&str,head:&str,method:&str,title:&str)->Result<(),Error>{
-    if method=="ff" {return merge(repo,base_ref,base,head_ref,head);}
-    if !matches!(method,"merge"|"squash"|"rebase") || !valid_branch(base_ref) || !valid_branch(head_ref)
-        || base_ref==head_ref || title.is_empty() || title.len()>1024 || title.contains('\0')
-        || crate::resolve(repo,base_ref)?!=base || crate::resolve(repo,head_ref)?!=head
-        || is_ancestor(repo,head,base)? {return Err(Error::InvalidInput);}
-    let result=if method=="rebase" {
-        if is_ancestor(repo,base,head)? {head.to_string()} else {replay(repo,base,head)?}
-    }else{
-        let tree=merged_tree(repo,base,head,"")?;
-        write_commit(repo,&tree,base,if method=="merge"{head}else{""},title,"")?
+    let mut mode = match method {
+        "ff" => MergeMode::FastForward,
+        "merge" => MergeMode::MergeCommit,
+        "squash" => MergeMode::Squash,
+        "rebase" => MergeMode::Replay { limit: MAX_REPLAY_COMMITS },
+        _ => return Err(Error::InvalidInput),
     };
-    if unchanged(repo,base,&result)? {return Err(Error::InvalidInput);}
-    advance(repo,base_ref,base,head_ref,head,&result)
+    let repo = Repository::open(path)?;
+    // An already up-to-date rebase is a fast-forward in RattleForge. No
+    // replay limit applies when the source commits can be reused verbatim.
+    if method == "rebase" && repo.is_ancestor(base, head)? { mode = MergeMode::FastForward; }
+    let who = crate::refs::committer()?;
+    let info = CommitInfo { author: who, committer: who, message };
+    let target = Tip { branch: base_ref, oid: base };
+    let source = Tip { branch: head_ref, oid: head };
+    match repo.merge(target, source, mode, &info) {
+        Ok(_) => Ok(()),
+        // The package groups diverged histories and equal trees under
+        // Conflict. Preserve the existing fast-forward distinction without
+        // repeating ancestry checks on successful merges.
+        Err(WriteError::Conflict) if matches!(mode, MergeMode::FastForward) => {
+            if repo.is_ancestor(base, head)? { Err(Error::InvalidInput) } else { Err(Error::Git) }
+        }
+        Err(WriteError::Stale) if method != "ff" => Err(Error::InvalidInput),
+        Err(error) => Err(error.into()),
+    }
 }

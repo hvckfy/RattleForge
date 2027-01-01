@@ -59,7 +59,8 @@ fn guarded<F: FnOnce(&Pull) -> Result<(), Error>>(
 }
 
 fn publish(store: &str, pull: &Pull) -> Result<(), Error> {
-    let tip = forge_git::resolve(store, &pull.base_ref).map_err(|_| Error::Git)?;
+    let reader = forge_git::Reader::open(store).map_err(|_| Error::Git)?;
+    let tip = reader.resolve(&pull.base_ref).map_err(|_| Error::Git)?;
     if tip == pull.base_oid {
         // The Git ref transaction checks BOTH old tips under the ref locks.
         return forge_git::merge(store, &pull.base_ref, &pull.base_oid, &pull.head_ref, &pull.head_oid)
@@ -69,11 +70,11 @@ fn publish(store: &str, pull: &Pull) -> Result<(), Error> {
     // Retry after Git succeeded but the process died before SQLite commit.
     // A manual fast-forward has the same observable result. A later push may
     // have advanced the target again. Never rewind it or merge a newer head.
-    if !forge_git::is_ancestor(store, &pull.base_oid, &pull.head_oid).map_err(|_| Error::Git)? ||
-        !forge_git::is_ancestor(store, &pull.head_oid, &tip).map_err(|_| Error::Git)? {
+    if !reader.is_ancestor(&pull.base_oid, &pull.head_oid).map_err(|_| Error::Git)? ||
+        !reader.is_ancestor(&pull.head_oid, &tip).map_err(|_| Error::Git)? {
         return Err(Error::Conflict);
     }
-    if forge_git::resolve(store, &pull.base_ref).map_err(|_| Error::Git)? != tip {
+    if reader.resolve(&pull.base_ref).map_err(|_| Error::Git)? != tip {
         return Err(Error::Conflict);
     }
     Ok(())

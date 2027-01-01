@@ -7,7 +7,9 @@
 mod activity;
 mod edit;
 mod explore;
-pub use explore::{explore, protect, protected, protected_refs, create_ref, create_tag, delete_branch, delete_tag};
+pub use explore::{explore, protect, protected, protected_refs};
+mod refs;
+pub use refs::{create_ref, create_tag, delete_branch, delete_tag};
 mod history;
 pub use history::{visible_commit, revision_diff, revision_info, archive, create_at, comparison_base};
 mod parse;

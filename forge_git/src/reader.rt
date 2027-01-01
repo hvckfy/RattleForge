@@ -53,6 +53,14 @@ impl<'a> Reader<'a> {
         Ok(oid)
     }
 
+    pub fn resolve(&self, name: &str) -> Result<String, Error> {
+        Ok(self.repo.resolve(name)?)
+    }
+
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool, Error> {
+        Ok(self.repo.is_ancestor(ancestor, descendant)?)
+    }
+
     pub fn default_branch(&self) -> Result<String, Error> {
         Ok(self.repo.symbolic_head()?.ok_or(Error::Git)?.branch)
     }
@@ -103,7 +111,7 @@ pub fn tags(repo: &str) -> Result<Vec<Branch>, Error> {
 
 pub fn resolve(repo: &str, name: &str) -> Result<String, Error> {
     if !valid_branch(name) { return Err(Error::InvalidInput); }
-    Ok(Repository::open(repo)?.resolve(name)?)
+    Reader::open(repo)?.resolve(name)
 }
 
 /// A tag on a tree or blob has no release commit. Capture and peel the same ref.

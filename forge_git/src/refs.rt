@@ -1,0 +1,59 @@
+//! RattleForge selects the allowed source and surviving refs. rattle_git
+//! validates direct refs and locks all reviewed values for publication.
+
+use crate::{Error, protected, valid_branch, valid_oid};
+use rattle_git::{Guard, Repository, Signature, Target, WriteError};
+use std::time::UNIX_EPOCH;
+
+pub(crate) fn committer() -> Result<Signature<'static>, Error> {
+    let unix_seconds = UNIX_EPOCH.try_elapsed().map_err(|_| Error::Io)?.as_secs();
+    Ok(Signature { name: "RattleForge", email: "forge@localhost", unix_seconds })
+}
+
+// Preserve the public error categories. Never retry a failed or uncertain
+// ref transaction here. Recovery requires inspecting the actual branch.
+impl From<WriteError> for Error {
+    fn from(error: WriteError) -> Self {
+        match error {
+            WriteError::Stale | WriteError::Conflict => Error::Git,
+            WriteError::Failure(reason) | WriteError::Unconfirmed(reason) => reason.into(),
+        }
+    }
+}
+
+pub(crate) fn guarded_create(repo: &Repository<'_>, name: &str, tag: bool, at: &str, guard: Guard<'_>)
+    -> Result<(), Error> {
+    let target = if tag { Target::Tag(name) } else { Target::Branch(name) };
+    Ok(repo.create_ref_guarded(target, at, guard, committer()?)?)
+}
+
+pub fn create_ref(repo: &str, name: &str, branch: &str, oid: &str, tag: bool) -> Result<(), Error> {
+    if !valid_branch(name) || !valid_branch(branch) || !valid_oid(oid) { return Err(Error::InvalidInput); }
+    let guard = Guard { target: Target::Branch(branch), expected: oid };
+    guarded_create(&Repository::open(repo)?, name, tag, oid, guard)
+}
+
+pub fn create_tag(repo: &str, tag: &str, branch: &str, oid: &str) -> Result<(), Error> {
+    create_ref(repo, tag, branch, oid, true)
+}
+
+/// An imported repository can have an unborn HEAD. Always verify a surviving
+/// branch in the deletion transaction, even if HEAD does not yet exist.
+pub fn delete_branch(path: &str, branch: &str, expected: &str) -> Result<(), Error> {
+    if !valid_branch(branch) || !valid_oid(expected) { return Err(Error::InvalidInput); }
+    let repo = Repository::open(path)?;
+    let default = repo.symbolic_head()?.ok_or(Error::Git)?.branch;
+    if default == branch || protected(path, branch)? { return Err(Error::InvalidInput); }
+    let heads = repo.branches()?;
+    if !heads.iter().any(|b| b.name == branch && b.oid == expected) { return Err(Error::Git); }
+    let keep = heads.iter().find(|b| b.name == default)
+        .or_else(|| heads.iter().find(|b| b.name != branch)).ok_or(Error::InvalidInput)?;
+    let survivor = Guard { target: Target::Branch(&keep.name), expected: &keep.oid };
+    Ok(repo.delete_ref_guarded(Target::Branch(branch), expected, survivor, committer()?)?)
+}
+
+/// An annotated tag requires its own object ID, even when it peels to a commit.
+pub fn delete_tag(path: &str, tag: &str, expected: &str) -> Result<(), Error> {
+    if !valid_branch(tag) || !valid_oid(expected) { return Err(Error::InvalidInput); }
+    Ok(Repository::open(path)?.delete_ref(Target::Tag(tag), expected, committer()?)?)
+}
