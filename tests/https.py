@@ -107,7 +107,8 @@ def transfer(root, url, owner_token, writer_token, db, repo, protect):
         check(git("-C", client, "rev-parse", "origin/main") == git("-C", "work", "rev-parse", "HEAD"),
               "Incremental fetch did not transfer the new commit")
     activity(expected, "incremental fetch by owner")
-    if os.getenv("RF_SMOKE_LARGE_GIT") == "1":
+    large = os.getenv("RF_SMOKE_LARGE_GIT") == "1"
+    if large:
         # Make both the individual blob and its incompressible pack cross
         # 2^31. Keep the fixture generator bounded independently of Git.
         check(shutil.disk_usage(root).free > 16 * 1024**3, "Large Git smoke needs 16 GiB free")
@@ -133,7 +134,10 @@ def transfer(root, url, owner_token, writer_token, db, repo, protect):
     protect()
     git("-C", "work", "-c", "user.name=Alice", "-c", "user.email=alice@example.invalid",
         "commit", "--allow-empty", "-m", "Protected update")
-    git("-C", "work", "push", url, "main", writer=True, rejected=True)
+    # receive.hideRefs omits the protected tip during negotiation. The
+    # client may need to pack and transmit the large blob again before Git
+    # reports the rejection. Still require a real remote rejection below.
+    git("-C", "work", "push", url, "main", writer=True, rejected=True, timeout=1800 if large else 45)
     check(git("-C", "work", "ls-remote", url, "refs/heads/main").split()[0].decode("ascii") == second,
           "Protected branch moved through HTTPS")
     activity(expected, "rejected update")
