@@ -8,6 +8,7 @@ and repeat. Do not run it alongside the smoke tests on the same host.
 
 ```sh
 python3 bench/workers/run.py bin/rattleforge --seconds 3 --rounds 1 --check-burst
+python3 bench/workers/run.py bin/rattleforge --seconds 3 --rounds 1 --check-writes --tls
 python3 bench/workers/run.py bin/rattleforge --baseline /tmp/forge-before --rounds 6 --seconds 20 > http.jsonl
 python3 bench/workers/run.py bin/rattleforge --baseline /tmp/forge-before --rounds 6 --seconds 20 --tls > tls.jsonl
 ```
@@ -16,6 +17,15 @@ Use `--check-burst` for the extra history queue regression test. It starts
 32 readers together after both timed phases and checks one more heartbeat.
 The `history_burst` line reports individual response counts. This check is
 separate from the timed workload.
+
+Use `--check-writes` to exercise the candidate's issue writer after timing.
+The probe holds a SQLite write transaction in its disposable database,
+submits 16 distinct comments, checks that the listener can still serve
+the login page and releases the lock after the excess requests receive
+HTTP 503. It compares every successful POST against the stored comments,
+checks that refused writes left no rows and submits one more comment
+after recovery. The `issue_writes` line reports response counts. The
+baseline skips this check because older servers write synchronously.
 
 The optional baseline must have the same login, runner enrollment, MCP token
 and manual job forms as commit `4619a14`. Both binaries use the same generator.
