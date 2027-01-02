@@ -84,15 +84,23 @@ impl<'a> Reader<'a> {
 
     /// Prefer Markdown. Reuse the root entries just rendered by the caller.
     pub fn readme_from(&self, oid: &str, entries: &[Entry]) -> Result<Option<Vec<u8>>, Error> {
+        match Self::readme_entry(entries) {
+            Some(item) => Ok(Some(self.blob(oid, &item.name)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Select a regular file from the current root before consulting a blob cache.
+    pub fn readme_entry(entries: &[Entry]) -> Option<&Entry> {
         for candidate in ["README.md", "README.markdown", "README.rst", "README.txt", "README"] {
             for item in entries {
-                if item.kind == "blob" && item.mode != "120000"
+                if item.kind == "blob" && (item.mode == "100644" || item.mode == "100755")
                     && item.name.as_bytes().eq_ignore_ascii_case(candidate.as_bytes()) {
-                    return Ok(Some(self.blob(oid, &item.name)?));
+                    return Some(item);
                 }
             }
         }
-        Ok(None)
+        None
     }
 }
 

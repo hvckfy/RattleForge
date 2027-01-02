@@ -59,6 +59,7 @@ struct State {
     mcp: Option<forge_access::McpAccountAuth>,
     actions: forge_actions::Actions,
     creation: Mutex<()>,
+    readmes: projects::Readmes,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -153,6 +154,7 @@ fn run() -> io::Result<()> {
     }
     let limits = transfer_limits::Limits::from_env()?;
     let state = Arc::new(State {
+        readmes: projects::Readmes::new(),
         files: storage::Store::new(&data, &db, &limits)?,
         git_transfers: forge_git_http::Transfers::new(&limits)?,
         origin, ssh_host, db, root: format!("{}/repos", data), access, mcp, actions, creation: Mutex::new(()),

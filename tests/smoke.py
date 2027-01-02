@@ -526,6 +526,7 @@ def review(owner, member, root):
     owner.request(project_target(item + "/comment", generation), {"body": "General reply"}, multiline=True, redirect=item)
 
     (root / "client" / "review.txt").write_text("Changed after review\n", encoding="utf-8")
+    (root / "client" / "README.md").write_text("# Revised <project>\n", encoding="utf-8")
     git(root, "commit", "-am", "Revised proposal")
     git(root, "push", "origin", "feature/next")
     latest = git(root, "rev-parse", "HEAD").decode()
@@ -543,6 +544,11 @@ def review(owner, member, root):
     owner.request(project_target(updated + "/merge", generation), {}, redirect=updated)
     check(git(root, "ls-remote", "origin", "refs/heads/main").split()[0].decode() == latest,
           "Target did not fast-forward to the reviewed commit")
+    page = owner.request(PRIVATE)
+    check("Revised &lt;project&gt;" in page and "Test &lt;project&gt;" not in page, "Stale README after merge")
+    snapshot = owner.request(PRIVATE + "?sha=" + base)
+    check("Test &lt;project&gt;" in snapshot and "Revised &lt;project&gt;" not in snapshot,
+          "Snapshot used the default branch README")
     check("<strong>Влит</strong>" in member.request(updated) and "Revised proposal" in owner.request(PRIVATE + "/commits"),
           "Merged history and review status disagree")
     member.request(project_target(updated + "/comment", generation), note, multiline=True, status=409)
@@ -705,11 +711,15 @@ def actions(owner, member, root, server_pid):
 
 
 def revoke(owner, member):
-    owner.request(project_target(PRIVATE + "/members", project_generation(owner)), {"remove": "bob", "confirm_remove": "yes"}, redirect=PRIVATE + "/members")
-    for path in (PRIVATE, PRIVATE + "/issues", PRIVATE + "/issues/1", PRIVATE + "/board",
+    generation = project_generation(owner)
+    check("Revised &lt;project&gt;" in member.request(PRIVATE), "Member cannot see updated README")
+    owner.request(project_target(PRIVATE + "/members", generation), {"remove": "bob", "confirm_remove": "yes"},
+                  redirect=PRIVATE + "/members")
+    check("Revised &lt;project&gt;" not in member.request(PRIVATE, status=404), "README leaked after revocation")
+    for path in (PRIVATE + "/issues", PRIVATE + "/issues/1", PRIVATE + "/board",
                  PRIVATE + "/pulls", PRIVATE + "/pulls/1", PRIVATE + "/actions/1"):
         member.request(path, status=404)
-    member.request(PRIVATE + "/issues/1", {"body": "After revocation"}, status=404)
+    member.request(project_target(PRIVATE + "/issues/1", generation), {"body": "After revocation"}, status=404)
     member.request(PRIVATE + "/pulls/1/merge", {}, status=404)
     activity(member, 0)
     check(PRIVATE not in member.request("/"), "Revoked repository is still visible")

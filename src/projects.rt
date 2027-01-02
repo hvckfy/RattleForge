@@ -3,6 +3,7 @@ use crate::web::{Reply, Viewer, access, go, optional, value};
 use fang::{ApplicationError as Error, Request};
 use forge_access::Repo;
 use forge_git as git;
+use std::sync::{Arc, Mutex};
 
 fn failure(e: git::Error) -> Error {
     match e {
@@ -184,7 +185,47 @@ fn preview(en: bool, bytes: &[u8], markdown: bool) -> String {
     html
 }
 
-fn directory(en: bool, reader: &git::Reader<'_>, oid: &str, path: &str, root: &str, branch: &str) -> Result<String, Error> {
+// FIFO, at most 512 KiB of blob data. A hit still requires a fresh root
+// listing from the authorized snapshot. Render for the current viewer.
+const README_SLOTS: usize = 16;
+const README_BYTES: usize = 32 * 1024;
+
+struct CachedReadme {
+    repo: i64,
+    oid: String,
+    bytes: Arc<Vec<u8>>,
+}
+
+pub(crate) struct Readmes(Mutex<Vec<CachedReadme>>);
+
+impl Readmes {
+    pub(crate) fn new() -> Self { Self(Mutex::new(Vec::with_capacity(README_SLOTS))) }
+
+    fn load(&self, repo: i64, reader: &git::Reader<'_>, commit: &str, entries: &[git::Entry])
+        -> Result<Option<Arc<Vec<u8>>>, git::Error> {
+        let Some(entry) = git::Reader::readme_entry(entries) else { return Ok(None); };
+        if let Ok(cache) = self.0.try_lock() {
+            if let Some(hit) = cache.iter().find(|item| item.repo == repo && item.oid == entry.oid) {
+                return Ok(Some(hit.bytes.clone()));
+            }
+        }
+        // Run Git outside the lock. Another reader may fill the same slot.
+        let bytes = Arc::new(reader.blob(commit, &entry.name)?);
+        if bytes.capacity() <= README_BYTES {
+            if let Ok(mut cache) = self.0.try_lock() {
+                if !cache.iter().any(|item| item.repo == repo && item.oid == entry.oid) {
+                    if cache.len() == README_SLOTS { cache.remove(0); }
+                    cache.push(CachedReadme { repo, oid: entry.oid.clone(), bytes: bytes.clone() });
+                }
+            }
+        }
+        Ok(Some(bytes))
+    }
+}
+
+fn directory(v: &Viewer, repo: &Repo, reader: &git::Reader<'_>, oid: &str, path: &str,
+    root: &str, branch: &str) -> Result<String, Error> {
+    let en = v.en;
     let entries = reader.tree(oid, path).map_err(failure)?;
     let mut out = String::from(r#"<div class="tree">"#);
     let prefix = if path.is_empty() { String::new() } else { format!("{}/", path) };
@@ -212,9 +253,13 @@ fn directory(en: bool, reader: &git::Reader<'_>, oid: &str, path: &str, root: &s
     }
     out.push_str("</div>");
     if path.is_empty() {
-        match reader.readme_from(oid, &entries) {
+        match v.state.readmes.load(repo.id, reader, oid, &entries) {
             Ok(Some(bytes)) => {
-                out.push_str(&format!(r#"<article class="readme"><small>README</small><div class="fallback">{}</div>{}</article>"#,preview(en,&bytes,true),crate::markdown::render(&bytes)));
+                out.push_str(r#"<article class="readme"><small>README</small><div class="fallback">"#);
+                out.push_str(&preview(en, bytes.as_slice(), true));
+                out.push_str("</div>");
+                out.push_str(&crate::markdown::render(bytes.as_slice()));
+                out.push_str("</article>");
             },
             Ok(None) => (),
             Err(_) => out.push_str(crate::i18n::s(en, "<p>Не удалось показать README.</p>", "<p>Could not display the README.</p>")),
@@ -358,7 +403,7 @@ git -C import.git push {} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'<
             body.push_str(&format!(r#"<a class="item latest" href="{}/commits?sha={}"><b>{}</b><span>{}</span><code>{}</code></a>"#,
                 root,oid,h(&head.author), h(&head.subject), &oid[..8]));
         }
-        match directory(en, &reader, oid, &path, &root, &selector) {
+        match directory(v, repo, &reader, oid, &path, &root, &selector) {
             Ok(tree) => body.push_str(&tree),
             Err(Error::NotFound) if !path.is_empty() =>
                 body.push_str(crate::i18n::s(en, "<p>Папка недоступна в этой ветке. Выберите «Файлы», чтобы перейти в корень.</p>", "<p>This directory is not available on this branch. Select Files to return to the root.</p>")),

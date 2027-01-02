@@ -30,6 +30,14 @@ selector uses the displayed root entries. The service still selects a
 database ID, checks access and reachability, and enforces branch rules.
 The reader never caches a branch tip or an access decision across requests.
 
+The web server keeps up to 16 regular README blobs in memory, with a
+32 KiB buffer limit per entry. Each request selects a README from a fresh
+root listing and looks up its repository ID and full blob ID. The server
+renders the bytes for the current viewer and rechecks access before
+returning the page. A changed README gets a new blob ID. Larger files
+and cache misses use the ordinary bounded Git read. Cache contention
+also falls back to Git, which runs outside the cache lock.
+
 RattleForge uses `rattle_git` for guarded branch and tag creation, deletion
 and the four merge strategies. A new ref verifies its source in the same
 transaction. An annotated tag is guarded by its raw object ID even when
