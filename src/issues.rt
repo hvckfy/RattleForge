@@ -1,9 +1,20 @@
-use crate::i18n::s;
+use crate::{State, invalid};
+use crate::i18n::{self, Display, s};
 use crate::views::{self, base, h, url};
-use crate::web::{Reply, Viewer, go, param};
-use fang::{ApplicationError as Error, MultipartError, MultipartLimits, Request, Status};
-use forge_access::Repo;
+use crate::web::{self, Reply, Viewer, param};
+use fang::{ApplicationError as Error, CompletionChallenge, CompletionConfig, CompletionSender,
+    MultipartError, MultipartLimits, Request, RouterBuilder, Status};
+use fang_workers::{Executor, ExecutorConfig, JobContext, SubmissionError};
+use forge_access::{BrowserIdentity, Repo};
 use forge_work::{self as work, Board, Comment, Issue};
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+const FORM_BYTES: usize = 64 * 1024;
+// A rejected form can echo its entire escaped draft (up to six bytes per byte).
+const WRITE_CAP: usize = 6 * FORM_BYTES + 16 * 1024;
+const WRITES: usize = 8;
 
 fn default_label(en: bool, stage: &str) -> &'static str {
     match stage {
@@ -66,7 +77,8 @@ enum Action {
 
 // Accept exactly one action; reject ambiguous submissions.
 fn action(req: &Request, create: bool) -> Result<Action, Error> {
-    let limits = MultipartLimits { fields: 4, files: 0, field_bytes: 32768, file_bytes: 0, total_bytes: 65536 };
+    if req.body().len() > FORM_BYTES { return Err(Error::BadRequest); }
+    let limits = MultipartLimits { fields: 4, files: 0, field_bytes: 32768, file_bytes: 0, total_bytes: FORM_BYTES };
     let pairs = match req.multipart(&limits) {
         Ok(parts) => {
             let mut fields = Vec::new();
@@ -365,14 +377,39 @@ fn issue_page(v: &Viewer, repo: &Repo, issue: &Issue, cfg: &Board, thread: &[Com
     views::page(v,Some(repo),s(en,"Задачи","Issues"),&html)
 }
 
-fn feedback(v: &Viewer, status: Status, message: &str, path: &str, content: &str) -> Reply {
-    let html = format!(r#"<main class="auth"><h1>{}</h1>{}<p><a href="{}">{}</a></p></main>"#,
-        h(message),content,h(path),s(v.en,"Вернуться","Back"));
-    views::document(v.display,status,message,&html)
+pub fn page(v: &Viewer,repo: &Repo,req: &Request,path: &str) -> Reply {
+    let viewer=v.user.id;
+    let before=cursor(req,b"before")?;
+    let board=path.ends_with("/board") || cursor(req,b"board")?==1;
+    let mut db=work::open(&v.state.db).map_err(failure)?;
+    let cfg=work::board(&mut db,viewer,repo.id).map_err(failure)?;
+    if path.ends_with("/issues") || path.ends_with("/board") {
+        let items=work::list(&mut db,viewer,repo.id,before).map_err(failure)?;
+        return index(v,repo,&items,&cfg,board,before);
+    }
+
+    let number=positive(param(req,b"number")?)?;
+    let after=cursor(req,b"after")?;
+    let issue=work::get(&mut db,viewer,repo.id,number).map_err(failure)?;
+    let thread=work::comments(&mut db,viewer,repo.id,number,after).map_err(failure)?;
+    let more=match thread.last() {
+        Some(last) if thread.len()==work::PAGE_SIZE=>!work::comments(&mut db,viewer,repo.id,number,last.id).map_err(failure)?.is_empty(),
+        _=>false,
+    };
+    issue_page(v,repo,&issue,&cfg,&thread,board,before,after,more)
 }
 
-fn retry(v: &Viewer, e: work::Error, path: &str, repo_id: i64, title: Option<&str>, body: &str, expected: Option<i64>) -> Reply {
-    let en=v.en;
+enum Outcome { Redirect(String), Html(Status, Vec<u8>) }
+type MutationReply = Result<Outcome, Error>;
+
+fn feedback(display: Display, status: Status, message: &str, path: &str, content: &str) -> MutationReply {
+    let html = format!(r#"<main class="auth"><h1>{}</h1>{}<p><a href="{}">{}</a></p></main>"#,
+        h(message),content,h(path),s(display.en,"Вернуться","Back"));
+    Ok(Outcome::Html(status, views::document_bytes(display, message, &html)))
+}
+
+fn retry(display: Display, e: work::Error, path: &str, repo_id: i64, title: Option<&str>, body: &str, expected: Option<i64>) -> MutationReply {
+    let en=display.en;
     let (status,message)=match e {
         work::Error::Invalid => (Status::UnprocessableContent,s(en,"Проверьте текст: заголовок до 240 байт, описание и комментарий до 8192 байт.",
             "Check the text: titles allow up to 240 bytes, descriptions and comments up to 8192 bytes.")),
@@ -384,98 +421,234 @@ fn retry(v: &Viewer, e: work::Error, path: &str, repo_id: i64, title: Option<&st
                 s(en,"Задача изменилась. Скопируйте нужный текст и откройте текущую версию.",
                     "The issue changed. Copy what you need, then open the current version."),
                 s(en,"Ваш заголовок","Your title"),h(title.unwrap_or("")),s(en,"Ваш текст","Your text"),h(body));
-            return feedback(v,Status::Conflict,s(en,"Изменения не сохранены","Changes not saved"),path,&draft);
+            return feedback(display,Status::Conflict,s(en,"Изменения не сохранены","Changes not saved"),path,&draft);
         }
         _ => return Err(failure(e)),
     };
-    feedback(v,status,message,path,&editor(en,path,repo_id,title,body,expected))
+    feedback(display,status,message,path,&editor(en,path,repo_id,title,body,expected))
 }
 
-fn save_metadata(v:&Viewer,repo:&Repo,db:&mut fang_sqlite::Connection,number:i64,
-    expected:i64,who:&str,tags:&str,target:&str,path:&str)->Reply{
-    let invalid=Error::UnprocessableContent;
-    let issue=work::get(db,v.user.id,repo.id,number).map_err(failure)?;
-    let target=target.trim();
-    let pr=match target.strip_prefix('#') {Some(raw)=>positive(raw)?,None=>0};
-    let target=target.strip_prefix("branch:").unwrap_or(target);
-    let unchanged=pr==issue.pr && (pr>0 || target==issue.branch);
-    let branch=if unchanged {issue.branch} else if pr>0 {
-        forge_pull::get(db,v.user.id,repo.id,pr).map_err(|_|Error::UnprocessableContent)?.head_ref
-    } else {String::from(target)};
-    let oid=if unchanged || branch.is_empty(){String::new()}else{
-        let store=forge_git::repo_path(&v.state.root,repo.id).map_err(|_|Error::ServiceUnavailable)?;
-        forge_git::resolve(&store,&branch).map_err(|_|invalid)?
+fn metadata_target(state: &State, db: &mut fang_sqlite::Connection, viewer: i64, repo: i64, number: i64,
+    target: &str) -> Result<(String, String, i64), Error> {
+    let issue = work::get(db, viewer, repo, number).map_err(failure)?;
+    let target = target.trim();
+    let pr = match target.strip_prefix('#') { Some(raw) => positive(raw)?, None => 0 };
+    let target = target.strip_prefix("branch:").unwrap_or(target);
+    let unchanged = pr == issue.pr && (pr > 0 || target == issue.branch);
+    let branch = if unchanged { issue.branch } else if pr > 0 {
+        forge_pull::get(db, viewer, repo, pr).map_err(|_| Error::UnprocessableContent)?.head_ref
+    } else { String::from(target) };
+    let oid = if unchanged || branch.is_empty() { String::new() } else {
+        let store = forge_git::repo_path(&state.root, repo).map_err(|_| Error::ServiceUnavailable)?;
+        forge_git::resolve(&store, &branch).map_err(|_| Error::UnprocessableContent)?
     };
-    work::set_metadata(db,v.user.id,repo.id,number,expected,who.trim(),tags,&branch,&oid,pr).map_err(failure)?;
-    go(path)
+    Ok((branch, oid, pr))
 }
 
-pub fn page(v: &Viewer,repo: &Repo,req: &Request,path: &str,post: bool) -> Reply {
-    if post {
-        if !repo.write { return Err(Error::Forbidden); }
-        if cursor(req,b"repo_id")? != repo.id { return Err(Error::Conflict); }
-    }
-    let viewer=v.user.id;
-    let root=base(repo);
-    let before=cursor(req,b"before")?;
-    let board=path.ends_with("/board") || cursor(req,b"board")?==1;
-    let mut db=work::open(&v.state.db).map_err(failure)?;
-    if path.ends_with("/board") && post { return Err(Error::BadRequest); }
-    let cfg=work::board(&mut db,viewer,repo.id).map_err(failure)?;
-    if path.ends_with("/issues") || path.ends_with("/board") {
-        if post {
-            let Action::Write(Some(title),body,None)=action(req,true)? else {return Err(Error::BadRequest);};
-            let path=if board { format!("{}/issues?board=1",root) } else { format!("{}/issues",root) };
-            return match work::create(&mut db,viewer,repo.id,&title,&body) {
-                Ok(number)=>go(&detail(&root,number,board,0,0)),
-                Err(e)=>retry(v,e,&path,repo.id,Some(&title),&body,None),
-            };
+struct Form {
+    board: bool,
+    before: i64,
+    number: Option<i64>,
+    after: i64,
+    action: Action,
+}
+
+fn form(req: &Request, create: bool) -> Result<Form, Error> {
+    Ok(Form {
+        before: cursor(req, b"before")?,
+        board: cursor(req, b"board")? == 1,
+        number: if create { None } else { Some(positive(param(req, b"number")?)?) },
+        after: if create { 0 } else { cursor(req, b"after")? },
+        action: action(req, create)?,
+    })
+}
+
+fn project(req: &Request) -> Result<(String, String), Error> {
+    let owner = param(req, b"owner")?;
+    let name = param(req, b"project")?;
+    if !forge_access::valid_project_path(owner, name) { return Err(Error::NotFound); }
+    Ok((owner.to_string(), name.to_string()))
+}
+
+// Retain only the session digest and bounded fields. Defer parse errors so
+// authorization and the project generation check still take precedence.
+struct Mutation {
+    identity: BrowserIdentity,
+    project: Result<(String, String), Error>,
+    repo_id: Result<i64, Error>,
+    form: Result<Form, Error>,
+}
+
+struct PendingReply {
+    display: Display,
+    sender: Option<CompletionSender>,
+}
+
+impl Drop for PendingReply {
+    fn drop(&mut self) {
+        // A refused or expired job never reaches the worker. Give it one
+        // terminal response. Once dispatch takes the sender it owns the reply.
+        if let Some(sender) = self.sender.take() {
+            deliver(sender, self.display, Err(Error::ServiceUnavailable));
         }
-        let items=work::list(&mut db,viewer,repo.id,before).map_err(failure)?;
-        return index(v,repo,&items,&cfg,board,before);
     }
+}
 
-    let number=positive(param(req,b"number")?)?;
-    let after=cursor(req,b"after")?;
-    if post {
-        let item=detail(&root,number,board,before,after);
-        return match action(req,false)? {
-            Action::Metadata(expected,who,tags,target)=>save_metadata(v,repo,&mut db,number,expected,&who,&tags,&target,&item),
-            Action::RemoveComment(id)=>{
-                work::delete_comment(&mut db,viewer,repo.id,number,id).map_err(failure)?;
-                go(&item)
-            },
-            Action::Write(None,body,None) => match work::comment(&mut db,viewer,repo.id,number,&body) {
-                Ok(())=>go(&item),Err(e)=>retry(v,e,&item,repo.id,None,&body,None),
-            },
-            Action::Write(Some(title),body,Some(expected)) => match work::edit_issue(&mut db,viewer,repo.id,number,expected,&title,&body) {
-                Ok(())=>go(&item),Err(e)=>retry(v,e,&item,repo.id,Some(&title),&body,Some(expected)),
-            },
-            Action::Move(version,stage)=> match work::move_issue(&mut db,viewer,repo.id,number,version,&stage) {
-                Ok(()) if board=>go(&collection(&root,true,before)),
-                Ok(())=>go(&item),
-                Err(work::Error::Conflict)=>{
-                    let current=work::get(&mut db,viewer,repo.id,number).map_err(failure)?;
-                    let message=format!("{} #{} · {}: {}",s(v.en,"Задача изменена","Issue changed"),number,
-                        s(v.en,"Текущая колонка","Current column"),label(v.en,&cfg,&current.stage));
-                    feedback(v,Status::Conflict,&message,&item,&moves(v.en,&cfg,&item,repo.id,&current))
-                }
-                Err(e)=>Err(failure(e)),
-            },
-            Action::Delete(expected,typed)=>{
-                if repo.owner!=v.user.name {return Err(Error::Forbidden);}
-                if typed!=number {return Err(Error::UnprocessableContent);}
-                work::delete_issue(&mut db,viewer,repo.id,number,expected).map_err(failure)?;
-                go(&collection(&root,board,before))
+pub(crate) struct Write {
+    reply: PendingReply,
+    mutation: Mutation,
+}
+
+fn parse(state: &State, req: &Request, create: bool) -> Result<Mutation, Error> {
+    web::check_origin(state, req)?;
+    let identity = state.access.browser_identity(web::session(req)?).map_err(web::access)?;
+    Ok(Mutation {
+        identity,
+        project: project(req),
+        repo_id: cursor(req, b"repo_id"),
+        form: form(req, create),
+    })
+}
+
+fn apply(state: &State, display: Display, mutation: Mutation, sender: &CompletionSender,
+    context: &JobContext<'_>) -> MutationReply {
+    let Mutation { identity, project, repo_id, form } = mutation;
+    let user = state.access.browser_user(&identity).map_err(web::access)?;
+    let (owner, name) = project?;
+    let repo = state.access.browser_repo(&identity, &owner, &name).map_err(web::repo_error)?;
+    if !repo.write { return Err(Error::Forbidden); }
+    if repo_id? != repo.id { return Err(Error::Conflict); }
+    let Form { board, before, number, after, action } = form?;
+    let viewer = user.id;
+    let root = base(&repo);
+    let mut db = work::open(&state.db).map_err(failure)?;
+    if context.is_cancelled() || sender.is_cancelled() { return Err(Error::ServiceUnavailable); }
+
+    let Some(number) = number else {
+        let Action::Write(Some(title), body, None) = action else { return Err(Error::BadRequest); };
+        return match work::create(&mut db, viewer, repo.id, &title, &body) {
+            Ok(number) => Ok(Outcome::Redirect(detail(&root, number, board, 0, 0))),
+            Err(e) => {
+                let path = if board { format!("{}/issues?board=1", root) } else { format!("{}/issues", root) };
+                retry(display, e, &path, repo.id, Some(&title), &body, None)
             }
-            _=>Err(Error::BadRequest),
         };
-    }
-    let issue=work::get(&mut db,viewer,repo.id,number).map_err(failure)?;
-    let thread=work::comments(&mut db,viewer,repo.id,number,after).map_err(failure)?;
-    let more=match thread.last() {
-        Some(last) if thread.len()==work::PAGE_SIZE=>!work::comments(&mut db,viewer,repo.id,number,last.id).map_err(failure)?.is_empty(),
-        _=>false,
     };
-    issue_page(v,repo,&issue,&cfg,&thread,board,before,after,more)
+
+    let item = detail(&root, number, board, before, after);
+    match action {
+        Action::Metadata(expected, who, tags, target) => {
+            let (branch, oid, pr) = metadata_target(state, &mut db, viewer, repo.id, number, &target)?;
+            // Resolving a Git ref can take time. Recheck the session before writing.
+            let current = state.access.browser_repo(&identity, &owner, &name).map_err(web::repo_error)?;
+            if !current.write { return Err(Error::Forbidden); }
+            if current.id != repo.id { return Err(Error::Conflict); }
+            if context.is_cancelled() || sender.is_cancelled() { return Err(Error::ServiceUnavailable); }
+            work::set_metadata(&mut db, viewer, repo.id, number, expected, who.trim(), &tags, &branch, &oid, pr)
+                .map_err(failure)?;
+            Ok(Outcome::Redirect(item))
+        }
+        Action::RemoveComment(id) => {
+            work::delete_comment(&mut db, viewer, repo.id, number, id).map_err(failure)?;
+            Ok(Outcome::Redirect(item))
+        }
+        Action::Write(None, body, None) => match work::comment(&mut db, viewer, repo.id, number, &body) {
+            Ok(()) => Ok(Outcome::Redirect(item)),
+            Err(e) => retry(display, e, &item, repo.id, None, &body, None),
+        },
+        Action::Write(Some(title), body, Some(expected)) =>
+            match work::edit_issue(&mut db, viewer, repo.id, number, expected, &title, &body) {
+                Ok(()) => Ok(Outcome::Redirect(item)),
+                Err(e) => retry(display, e, &item, repo.id, Some(&title), &body, Some(expected)),
+            },
+        Action::Move(version, stage) => match work::move_issue(&mut db, viewer, repo.id, number, version, &stage) {
+            Ok(()) if board => Ok(Outcome::Redirect(collection(&root, true, before))),
+            Ok(()) => Ok(Outcome::Redirect(item)),
+            Err(work::Error::Conflict) => {
+                let current = work::get(&mut db, viewer, repo.id, number).map_err(failure)?;
+                let cfg = work::board(&mut db, viewer, repo.id).map_err(failure)?;
+                let en = display.en;
+                let message = format!("{} #{} · {}: {}", s(en, "Задача изменена", "Issue changed"), number,
+                    s(en, "Текущая колонка", "Current column"), label(en, &cfg, &current.stage));
+                feedback(display, Status::Conflict, &message, &item, &moves(en, &cfg, &item, repo.id, &current))
+            }
+            Err(e) => Err(failure(e)),
+        },
+        Action::Delete(expected, typed) => {
+            if repo.owner != user.name { return Err(Error::Forbidden); }
+            if typed != number { return Err(Error::UnprocessableContent); }
+            work::delete_issue(&mut db, viewer, repo.id, number, expected).map_err(failure)?;
+            Ok(Outcome::Redirect(collection(&root, board, before)))
+        }
+        _ => Err(Error::BadRequest),
+    }
+}
+
+fn deliver(mut sender: CompletionSender, display: Display, result: MutationReply) {
+    if sender.is_cancelled() { return; }
+    let (status, html) = match result {
+        Ok(Outcome::Redirect(location)) => {
+            if sender.see_other(location.as_bytes()) {
+                let _ = sender.publish();
+                return;
+            }
+            views::problem_bytes(display, Error::Internal)
+        }
+        Ok(Outcome::Html(status, bytes)) if bytes.len() <= WRITE_CAP => (status, bytes),
+        Ok(Outcome::Html(_, _)) => views::problem_bytes(display, Error::Internal),
+        Err(e) => views::problem_bytes(display, e),
+    };
+    if !sender.set_status(status) || sender.content_type(b"text/html; charset=utf-8").is_err() { return; }
+    // Fang charges retained capacity for a moved buffer, initialized bytes for a copy.
+    let ready = if html.capacity() <= WRITE_CAP { sender.set_body_owned(html) } else { sender.append(&html) };
+    if ready { let _ = sender.publish(); }
+}
+
+pub(crate) fn limits() -> CompletionConfig {
+    // Fang 0.3.0 charges a draft and wire body plus fixed metadata per grant.
+    CompletionConfig { extra_count: WRITES, initialized_bytes: WRITES * (2 * WRITE_CAP + 16_512) }
+}
+
+pub(crate) fn mount(router: &mut RouterBuilder, state: Arc<State>) -> io::Result<Executor<Write>> {
+    let worker_state = state.clone();
+    let config = ExecutorConfig { workers: 1, max_queued: WRITES - 1, max_cost: WRITES as u64 };
+    let writer = Executor::new(config, move |job: Write, context: &JobContext<'_>| {
+        let Write { mut reply, mutation } = job;
+        if context.is_cancelled() { return; }
+        let Some(sender) = reply.sender.take() else { return; };
+        if sender.is_cancelled() { return; }
+        let result = apply(&worker_state, reply.display, mutation, &sender, context);
+        deliver(sender, reply.display, result);
+    }).map_err(|_| invalid("Cannot start issue writer"))?;
+    for route in ["/:owner/:project/issues", "/:owner/:project/issues/:number"] {
+        let shared = state.clone();
+        let submitter = writer.submitter();
+        let policy = web::content_policy(&state.origin, "POST", route);
+        let create = route.ends_with("/issues");
+        router.add_pattern_with_completion_policy(b"POST", route.as_bytes(), WRITE_CAP, CompletionChallenge::Bearer,
+            &[(b"Cache-Control", web::PRIVATE_CACHE), (b"Content-Security-Policy", policy.as_bytes())],
+            move |req, _, sender| {
+                let display = i18n::display(req);
+                let mutation = match parse(&shared, req, create) {
+                    Ok(mutation) => mutation,
+                    Err(e) => {
+                        deliver(sender, display, Err(e));
+                        return Ok(());
+                    }
+                };
+                let reply = PendingReply { display, sender: Some(sender) };
+                let mut job = Write { reply, mutation };
+                // A contended try-lock returns the unaccepted job. Never wait here
+                // or retry a full queue, a closed executor or an accepted mutation.
+                for attempt in 0..4 {
+                    match submitter.try_submit(job, 1, Duration::from_secs(30)) {
+                        Ok(_) => return Ok(()),
+                        Err(SubmissionError::Contended(returned, _)) if attempt < 3 => job = returned,
+                        Err(_) => return Ok(()),
+                    }
+                }
+                Ok(())
+            }, &[]).map_err(invalid)?;
+    }
+    Ok(writer)
 }

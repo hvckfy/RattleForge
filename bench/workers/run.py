@@ -1,8 +1,8 @@
 """Loopback-only Git/MCP, Actions and diagnostic sink measurements on Linux."""
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing, contextmanager
 from functools import partial
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
@@ -14,6 +14,7 @@ import platform
 import resource
 import secrets
 import socket
+import sqlite3
 import ssl
 import statistics
 import subprocess
@@ -180,6 +181,45 @@ def check_burst(factory, requests):
     check(once(factory, "heartbeat", requests["heartbeat"]) == "ok", "Heartbeat after history burst")
 
 
+def check_issue_writes(root, factory, cookie):
+    """Keep the writer busy until the queue has refused the excess POSTs."""
+    owner = Browser()
+    owner.cookie = cookie
+    generation = project_generation(owner)
+    issues = PRIVATE + "/issues"
+    item = issues + "/1"
+    owner.request(project_target(issues, generation), {"title": "Writer probe"}, redirect=item)
+    path = project_target(item, generation)
+    headers = {"Cookie": cookie, "Origin": ORIGIN, "Content-Type": "application/x-www-form-urlencoded"}
+    capacity = 8
+    count = 2 * capacity
+    gate = Barrier(count, timeout=10)
+
+    def comment(marker):
+        gate.wait()
+        return once(factory, "comment", ("POST", path, ("body=" + marker).encode(), headers, 303))
+
+    with closing(sqlite3.connect(root / "forge.db", isolation_level=None)) as db:
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                jobs = {pool.submit(comment, f"comment-{i}"): f"comment-{i}" for i in range(count)}
+                for refused, job in enumerate(as_completed(jobs, timeout=10), 1):
+                    check(job.result() == "503", "Unexpected reply while SQLite writer is held")
+                    if refused == count - capacity:
+                        break
+                Browser().request("/login")
+            finally:
+                db.rollback()
+        results = Counter(job.result() for job in jobs)
+        print(json.dumps({"issue_writes": dict(results)}), flush=True)
+        check(results["ok"] > 0 and set(results) == {"ok", "503"}, "Unexpected write admission")
+        expected = Counter(marker for job, marker in jobs.items() if job.result() == "ok")
+        saved = Counter(row[0] for row in db.execute("SELECT body FROM rf_issue_comments"))
+        check(saved == expected, "Missing, duplicate or refused comment stored")
+    owner.request(path, {"body": "Recovered"}, redirect=item)
+
+
 def summarize(samples, errors, elapsed):
     values = sorted(samples)
     check(values, "At least one request category made no progress")
@@ -275,6 +315,7 @@ def main():
     parser.add_argument("--pairs", type=int, default=2, choices=range(1, 33), metavar="N")
     parser.add_argument("--tls", action="store_true")
     parser.add_argument("--check-burst", action="store_true", help="Check 32 simultaneous history reads after timing")
+    parser.add_argument("--check-writes", action="store_true", help="Check bounded issue writes on the candidate")
     args = parser.parse_args()
     binaries = {"candidate": args.binary.resolve(strict=True)}
     if args.baseline:
@@ -303,6 +344,8 @@ def main():
                     if args.check_burst:
                         check_burst(factory, requests)
                     runner_post("finish?id=1&attempt=1&success=1", 204, runner)
+                    if args.check_writes and label == "candidate":
+                        check_issue_writes(root, factory, cookie)
     if failed:
         raise SystemExit("One or more requests failed, inspect the error counts")
 

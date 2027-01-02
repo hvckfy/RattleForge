@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 pub type Reply = Result<Response, Error>;
 const COOKIE: &[u8] = b"__Host-rf";
+pub(crate) const PRIVATE_CACHE: &[u8] = b"private, no-store";
 
 pub struct Viewer<'a> {
     pub state: &'a State,
@@ -23,6 +24,20 @@ pub fn access(e: forge_access::Error) -> Error {
         forge_access::Error::Denied => Error::Forbidden,
         forge_access::Error::Unavailable => Error::ServiceUnavailable,
     }
+}
+
+pub(crate) fn repo_error(e: forge_access::Error) -> Error {
+    match e {
+        forge_access::Error::Unavailable => Error::ServiceUnavailable,
+        _ => Error::NotFound,
+    }
+}
+
+pub(crate) fn check_origin(state: &State, req: &Request) -> Result<(), Error> {
+    if req.unique_header(b"Origin").map_err(|_| Error::Forbidden)? != Some(state.origin.as_bytes()) {
+        return Err(Error::Forbidden);
+    }
+    Ok(())
 }
 
 pub fn value(fields: &TextValues, name: &str) -> Result<String, Error> {
@@ -93,11 +108,7 @@ fn authenticate(state: &State, req: &Request, path: &str) -> Reply {
 
 fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
     let post = req.method() == b"POST";
-    if post {
-        if req.unique_header(b"Origin").map_err(|_| Error::Forbidden)? != Some(state.origin.as_bytes()) {
-            return Err(Error::Forbidden);
-        }
-    }
+    if post { check_origin(state, req)?; }
     let display = crate::i18n::display(req);
     if path == "/preferences" { return crate::i18n::save(req); }
     if path == "/register" || path == "/login" {
@@ -162,11 +173,7 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
     let _members_guard = if path.ends_with("/members") {
         Some(state.creation.lock().map_err(|_| Error::ServiceUnavailable)?)
     } else { None };
-    let repo = state.access.repo(token, param(req, b"owner")?, param(req, b"project")?)
-        .map_err(|e| match e {
-            forge_access::Error::Unavailable => Error::ServiceUnavailable,
-            _ => Error::NotFound,
-        })?;
+    let repo = state.access.repo(token, param(req, b"owner")?, param(req, b"project")?).map_err(repo_error)?;
     if path.ends_with("/settings/board") { return crate::board::page(&viewer,&repo,req,post); }
     if path.ends_with("/favorite") {return crate::account_ui::favorite(&viewer,&repo,req);}
     if path.ends_with("/settings") { return crate::settings::repository(&viewer,&repo,req,post); }
@@ -186,7 +193,7 @@ fn dispatch(state: &State, req: &Request, path: &str) -> Reply {
         return crate::actions::page(&viewer, &repo, req, path, post);
     }
     if path.contains("/issues") || path.ends_with("/board") {
-        return issues::page(&viewer, &repo, req, path, post);
+        return issues::page(&viewer, &repo, req, path);
     }
     Err(Error::NotFound)
 }
@@ -196,10 +203,25 @@ pub(crate) fn protect(reply: Reply, display: crate::i18n::Display, policy: &str)
         Ok(r) => r,
         Err(e) => views::problem(display,e)?,
     };
-    response.add_header(b"Cache-Control", b"private, no-store").map_err(|_| Error::Internal)?;
+    response.add_header(b"Cache-Control", PRIVATE_CACHE).map_err(|_| Error::Internal)?;
     response.add_header(b"Content-Security-Policy", policy.as_bytes())
         .map_err(|_| Error::Internal)?;
     Ok(response)
+}
+
+pub(crate) fn content_policy(origin: &str, method: &str, path: &str) -> String {
+    let editor = method == "GET" && (path.ends_with("/explore") || path.ends_with("/runners")
+        || path == "/server-runners" || path.ends_with("/releases") || path.contains("/issues")
+        || path.ends_with("/board") || path.contains("/pulls") || path == "/notifications"
+        || path == "/:owner/:project/actions" || path == "/:owner/:project/actions/:number"
+        || path == "/:owner/:project/edit");
+    let mut policy = String::from("default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+    if editor {
+        policy.push_str("; script-src 'self'; connect-src 'self'");
+    } else if path != "/login" && path != "/register" {
+        policy.push_str(&format!("; script-src {}/navigation.js", origin));
+    }
+    policy
 }
 
 pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
@@ -221,20 +243,13 @@ pub fn mount(app: &mut App, state: Arc<State>) -> io::Result<()> {
         "/:owner/:project/issues/:number", "/:owner/:project/pulls", "/:owner/:project/pulls/:number",
         "/:owner/:project/actions", "/:owner/:project/actions/:number", "/:owner/:project/runners"];
     let post = ["/personal","/:owner/:project/favorite","/:owner/:project/pulls/:number/close","/notifications","/:owner/:project/explore","/:owner/:project/releases","/mcp-token","/password","/:owner/:project/edit","/:owner/:project/settings","/:owner/:project/settings/board","/preferences", "/activity", "/register", "/login", "/join", "/logout", "/users", "/tokens", "/revoke", "/ssh", "/new", "/runners", "/server-runners",
-        "/:owner/:project/members", "/:owner/:project/issues", "/:owner/:project/issues/:number",
+        "/:owner/:project/members",
         "/:owner/:project/pulls", "/:owner/:project/pulls/:number/comment", "/:owner/:project/pulls/:number/merge",
         "/:owner/:project/actions", "/:owner/:project/actions/:number", "/:owner/:project/runners"];
     for (method, routes) in [("GET", &get[..]), ("POST", &post[..])] {
         for &path in routes {
             let shared = state.clone();
-            let editor = method == "GET" && (path.ends_with("/explore") || path.ends_with("/runners") || path == "/server-runners" || path.ends_with("/releases") || path.contains("/issues") || path.ends_with("/board") || path.contains("/pulls") || path == "/notifications" || path == "/:owner/:project/actions" || path == "/:owner/:project/actions/:number" || path == "/:owner/:project/edit");
-            let mut policy = String::from("default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
-            if editor {
-                policy.push_str("; script-src 'self'; connect-src 'self'");
-            } else if path != "/login" && path != "/register" {
-                // Account pages only need the menu helper, never arbitrary scripts or fetch.
-                policy.push_str(&format!("; script-src {}/navigation.js", state.origin));
-            }
+            let policy = content_policy(&state.origin, method, path);
             app.route(method.as_bytes(), path.as_bytes(), move |req, _| protect(dispatch(&shared, req, path), crate::i18n::display(req), &policy))?;
         }
     }

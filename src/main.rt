@@ -59,6 +59,7 @@ struct State {
     mcp: Option<forge_access::McpAccountAuth>,
     actions: forge_actions::Actions,
     creation: Mutex<()>,
+    readmes: projects::Readmes,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -153,6 +154,7 @@ fn run() -> io::Result<()> {
     }
     let limits = transfer_limits::Limits::from_env()?;
     let state = Arc::new(State {
+        readmes: projects::Readmes::new(),
         files: storage::Store::new(&data, &db, &limits)?,
         git_transfers: forge_git_http::Transfers::new(&limits)?,
         origin, ssh_host, db, root: format!("{}/repos", data), access, mcp, actions, creation: Mutex::new(()),
@@ -177,6 +179,7 @@ fn run() -> io::Result<()> {
     automation::mount(&mut app,state.clone())?;
     releases::mount(&mut app,state.clone())?;
     mcp::mount(&mut app, state.clone())?;
+    let issue_writer = issues::mount(&mut app.0, state.clone())?;
     web::mount(&mut app, state)?;
     let router = app.0.build().map_err(invalid)?;
     let stop = AtomicBool::new(false);
@@ -185,11 +188,12 @@ fn run() -> io::Result<()> {
     } else {
         TcpListener::bind("127.0.0.1:8080").and_then(|listener| {
             let limits = ReadyHttpConfig { connections: CONNECTIONS, max_requests: 16,
-                handshake_timeout: Duration::from_secs(5), completion: None };
+                handshake_timeout: Duration::from_secs(5), completion: Some(issues::limits()) };
             fang::run_ready_http1(&listener, &router, &stop, &config, limits, |stream| Ok(stream))
         })
     };
     drop(router);
+    issue_writer.shutdown();
     events.shutdown();
     browse_workers.shutdown();
     file_workers.shutdown();

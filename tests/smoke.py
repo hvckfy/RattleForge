@@ -451,6 +451,9 @@ def discussion(owner, member):
     ids = parse_qs(urlsplit(write_issues).query).get("repo_id", [])
     check(len(ids) == 1 and ids[0].isdigit(), "Missing project identity")
     write_item = item + "?repo_id=" + ids[0]
+    Browser().request(write_issues, {"title": "Anonymous"}, status=403)
+    owner.request(write_issues, {"title": "No origin"}, origin=None, status=403)
+    owner.request(project_target(issues, str(int(ids[0]) + 1)), {"title": "Stale project"}, status=409)
     owner.request(write_issues, {"title": "Issue <one>", "body": "Первая строка\r\nA & B"},
                   multiline=True, redirect=item)
     page = owner.request(item)
@@ -481,8 +484,8 @@ def discussion(owner, member):
     check_repository_nav(read_view, False)
     check('name="delete_version"' not in read_view and 'issue-actions' not in read_view,
           "Read-only issue exposes mutation controls")
-    member.request(issues, {"title": "Denied"}, status=403)
-    member.request(item, {"body": "Denied"}, status=403)
+    member.request(write_issues, {"title": "Denied"}, status=403)
+    member.request(write_item, {"body": "Denied"}, status=403)
     member.request(item, {"version": version, "stage": "done"}, status=403)
     join(owner, member, "write")
     writer_view = member.request(item + "?board=1")
@@ -511,6 +514,17 @@ def discussion(owner, member):
     member.request(write_item, {"version": Controls(page).value("version"), "stage": "todo"}, redirect=item)
     check("К работе" in owner.request(issues), "Reopening an issue failed")
 
+    version = Controls(owner.request(item)).value("edit_version")
+    edit = {"edit_version": version, "title": "Edited <issue>", "body": "New & saved"}
+    member.request(write_item, edit, origin="https://other.example", status=403)
+    detail = item + "?board=1&before=2&after=0"
+    member.request(project_target(detail, ids[0]), edit, multiline=True, redirect=detail)
+    draft = owner.request(write_item, dict(edit, body="Stale <draft>"), multiline=True, status=409)
+    check("Stale &lt;draft&gt;" in draft and 'name="edit_version"' not in draft, "Unsafe stale issue retry")
+    page = owner.request(item)
+    check("Edited &lt;issue&gt;" in page and "New &amp; saved" in page and "Stale &lt;draft&gt;" not in page,
+          "Issue edit missing or overwritten by a stale submission")
+
 
 def review(owner, member, root):
     pulls = PRIVATE + "/pulls"
@@ -526,6 +540,7 @@ def review(owner, member, root):
     owner.request(project_target(item + "/comment", generation), {"body": "General reply"}, multiline=True, redirect=item)
 
     (root / "client" / "review.txt").write_text("Changed after review\n", encoding="utf-8")
+    (root / "client" / "README.md").write_text("# Revised <project>\n", encoding="utf-8")
     git(root, "commit", "-am", "Revised proposal")
     git(root, "push", "origin", "feature/next")
     latest = git(root, "rev-parse", "HEAD").decode()
@@ -543,6 +558,11 @@ def review(owner, member, root):
     owner.request(project_target(updated + "/merge", generation), {}, redirect=updated)
     check(git(root, "ls-remote", "origin", "refs/heads/main").split()[0].decode() == latest,
           "Target did not fast-forward to the reviewed commit")
+    page = owner.request(PRIVATE)
+    check("Revised &lt;project&gt;" in page and "Test &lt;project&gt;" not in page, "Stale README after merge")
+    snapshot = owner.request(PRIVATE + "?sha=" + base)
+    check("Test &lt;project&gt;" in snapshot and "Revised &lt;project&gt;" not in snapshot,
+          "Snapshot used the default branch README")
     check("<strong>Влит</strong>" in member.request(updated) and "Revised proposal" in owner.request(PRIVATE + "/commits"),
           "Merged history and review status disagree")
     member.request(project_target(updated + "/comment", generation), note, multiline=True, status=409)
@@ -705,11 +725,15 @@ def actions(owner, member, root, server_pid):
 
 
 def revoke(owner, member):
-    owner.request(project_target(PRIVATE + "/members", project_generation(owner)), {"remove": "bob", "confirm_remove": "yes"}, redirect=PRIVATE + "/members")
-    for path in (PRIVATE, PRIVATE + "/issues", PRIVATE + "/issues/1", PRIVATE + "/board",
+    generation = project_generation(owner)
+    check("Revised &lt;project&gt;" in member.request(PRIVATE), "Member cannot see updated README")
+    owner.request(project_target(PRIVATE + "/members", generation), {"remove": "bob", "confirm_remove": "yes"},
+                  redirect=PRIVATE + "/members")
+    check("Revised &lt;project&gt;" not in member.request(PRIVATE, status=404), "README leaked after revocation")
+    for path in (PRIVATE + "/issues", PRIVATE + "/issues/1", PRIVATE + "/board",
                  PRIVATE + "/pulls", PRIVATE + "/pulls/1", PRIVATE + "/actions/1"):
         member.request(path, status=404)
-    member.request(PRIVATE + "/issues/1", {"body": "After revocation"}, status=404)
+    member.request(project_target(PRIVATE + "/issues/1", generation), {"body": "After revocation"}, status=404)
     member.request(PRIVATE + "/pulls/1/merge", {}, status=404)
     activity(member, 0)
     check(PRIVATE not in member.request("/"), "Revoked repository is still visible")

@@ -42,5 +42,5 @@ fn listen(config: ServerConfig) -> io::Result<HttpsServer> {
 }
 
 pub fn serve(config: ServerConfig, router: &Router, stop: &AtomicBool) -> io::Result<()> {
-    listen(config)?.run_ready(router, stop, None)
+    listen(config)?.run_ready(router, stop, Some(crate::issues::limits()))
 }
