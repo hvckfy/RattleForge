@@ -39,19 +39,32 @@ pub fn mutation_path(path: &str, repo_id: i64) -> String {
 }
 
 pub fn document(d: Display, status: Status, title: &str, body: &str) -> Reply {
+    Response::html(status, document_bytes(d, title, body))
+}
+
+pub(crate) fn document_bytes(d: Display, title: &str, body: &str) -> Vec<u8> {
     let html = format!(r#"<!doctype html><html lang="{}" data-theme="{}"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{} · RattleForge</title><link rel="icon" type="image/svg+xml" href="/forge-mark.svg"><link rel="stylesheet" href="/style.css"></head><body>{}</body></html>"#, if d.en {"en"} else {"ru"}, d.theme, h(title), body);
-    Response::html(status, html.into_bytes())
+    html.into_bytes()
 }
 
 const BRAND: &str = r#"<a class="brand" href="/"><svg viewBox="0 0 24 24" width="23" height="23" aria-hidden="true"><path fill="currentColor" d="M2 2h21l-4.1 5H2zm0 7.4h15.1l-4 5H2zm0 7.4h9L5.1 23H2z"/></svg>RattleForge</a>"#;
 
 fn public(d: Display, status: Status, title: &str, body: &str, back: &str, invite: &str) -> Reply {
-    document(d, status, title, &format!(r#"<main class="auth">{}<h1>{}</h1>{}{}</main>"#, BRAND, h(title), body, crate::i18n::form_return(d,back,invite)))
+    Response::html(status, public_bytes(d, title, body, back, invite))
+}
+
+fn public_bytes(d: Display, title: &str, body: &str, back: &str, invite: &str) -> Vec<u8> {
+    document_bytes(d, title, &format!(r#"<main class="auth">{}<h1>{}</h1>{}{}</main>"#, BRAND, h(title), body, crate::i18n::form_return(d,back,invite)))
 }
 
 pub fn problem(d: Display,e: Error) -> Reply {
+    let (status, bytes) = problem_bytes(d, e);
+    Response::html(status, bytes)
+}
+
+pub(crate) fn problem_bytes(d: Display, e: Error) -> (Status, Vec<u8>) {
     let en = d.en;
     let (status, message) = match e {
         Error::BadRequest => (Status::BadRequest, crate::i18n::s(en, "Проверьте параметры запроса", "Check the request parameters")),
@@ -63,7 +76,7 @@ pub fn problem(d: Display,e: Error) -> Reply {
         Error::ServiceUnavailable => (Status::ServiceUnavailable, crate::i18n::s(en, "Сервис временно недоступен", "Service temporarily unavailable")),
         Error::Internal => (Status::InternalServerError, crate::i18n::s(en, "Не удалось выполнить операцию", "The operation could not be completed")),
     };
-    public(d, status, message, crate::i18n::s(en, r#"<a href="/">К репозиториям</a> · <a href="/login">Войти</a>"#, r#"<a href="/">Back to repositories</a> · <a href="/login">Sign in</a>"#),"login","")
+    (status, public_bytes(d, message, crate::i18n::s(en, r#"<a href="/">К репозиториям</a> · <a href="/login">Войти</a>"#, r#"<a href="/">Back to repositories</a> · <a href="/login">Sign in</a>"#),"login",""))
 }
 
 pub fn login(d: Display,join: &str, failed: bool) -> Reply {

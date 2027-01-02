@@ -451,6 +451,9 @@ def discussion(owner, member):
     ids = parse_qs(urlsplit(write_issues).query).get("repo_id", [])
     check(len(ids) == 1 and ids[0].isdigit(), "Missing project identity")
     write_item = item + "?repo_id=" + ids[0]
+    Browser().request(write_issues, {"title": "Anonymous"}, status=403)
+    owner.request(write_issues, {"title": "No origin"}, origin=None, status=403)
+    owner.request(project_target(issues, str(int(ids[0]) + 1)), {"title": "Stale project"}, status=409)
     owner.request(write_issues, {"title": "Issue <one>", "body": "Первая строка\r\nA & B"},
                   multiline=True, redirect=item)
     page = owner.request(item)
@@ -481,8 +484,8 @@ def discussion(owner, member):
     check_repository_nav(read_view, False)
     check('name="delete_version"' not in read_view and 'issue-actions' not in read_view,
           "Read-only issue exposes mutation controls")
-    member.request(issues, {"title": "Denied"}, status=403)
-    member.request(item, {"body": "Denied"}, status=403)
+    member.request(write_issues, {"title": "Denied"}, status=403)
+    member.request(write_item, {"body": "Denied"}, status=403)
     member.request(item, {"version": version, "stage": "done"}, status=403)
     join(owner, member, "write")
     writer_view = member.request(item + "?board=1")
@@ -510,6 +513,17 @@ def discussion(owner, member):
     check(page.index("Готово") < page.index("Issue &lt;one&gt;"), "Card in the wrong column")
     member.request(write_item, {"version": Controls(page).value("version"), "stage": "todo"}, redirect=item)
     check("К работе" in owner.request(issues), "Reopening an issue failed")
+
+    version = Controls(owner.request(item)).value("edit_version")
+    edit = {"edit_version": version, "title": "Edited <issue>", "body": "New & saved"}
+    member.request(write_item, edit, origin="https://other.example", status=403)
+    detail = item + "?board=1&before=2&after=0"
+    member.request(project_target(detail, ids[0]), edit, multiline=True, redirect=detail)
+    draft = owner.request(write_item, dict(edit, body="Stale <draft>"), multiline=True, status=409)
+    check("Stale &lt;draft&gt;" in draft and 'name="edit_version"' not in draft, "Unsafe stale issue retry")
+    page = owner.request(item)
+    check("Edited &lt;issue&gt;" in page and "New &amp; saved" in page and "Stale &lt;draft&gt;" not in page,
+          "Issue edit missing or overwritten by a stale submission")
 
 
 def review(owner, member, root):

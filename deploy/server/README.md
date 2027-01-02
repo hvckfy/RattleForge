@@ -161,6 +161,20 @@ separate worker pools. Reads of the repository tree, file view and commit
 list share four workers with room for 32 queued requests and a 30-second
 job deadline. A saturated pool can return HTTP 503.
 
+Browser POSTs to the issue list and issue detail use a separate writer.
+One job runs at a time and up to seven can wait. The 30-second job deadline
+includes queue time. The server checks the session, write permission and
+repository ID after dequeue. A full queue or an expired waiting job returns
+HTTP 503 while the connection is still available. After a lost connection,
+refresh the issue before resubmitting a change that may have committed.
+SQLite still uses its existing journal settings. An exclusive database
+lock can delay other requests that need the database.
+
+The [worker probe](../../bench/workers/README.md) can exercise write
+overload on a disposable instance. The two issue POST routes share up to
+eight Fang completion slots with a 400 KiB response limit each, including
+space for an escaped draft. The form body limit is 64 KiB.
+
 Set optional limits in the server environment and restart. Fang Config
 reads the eleven listed overrides once at startup. An invalid override
 stops startup and reports the variable name. Use positive
